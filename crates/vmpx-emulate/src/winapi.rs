@@ -2736,6 +2736,14 @@ impl WinApiHook {
                 self.note(&format!("RECENT-{i:02} {c}"));
             }
             let ra = mem.read_uint(cpu.regs[RSP], 8).unwrap_or(0);
+            // `VMPX_MSGBOX_OK` models the box as dismissed with IDOK (1) and
+            // resumes, to observe whether the box is fatal (the protector then
+            // aborts) or advisory (it continues). Diagnostic/observed tier.
+            if std::env::var_os("VMPX_MSGBOX_OK").is_some() {
+                self.note(&format!("MSGBOX-OK {func} text={text:?} from={:#x} (resumed IDOK)", ev.from));
+                cpu.regs[RAX] = 1;
+                return Self::resume(ev, cpu, mem);
+            }
             self.note(&format!(
                 "UNMODELED {func} text={text:?} caption={cap:?} from={:#x} stack_ret={ra:#x} (run stopped)",
                 ev.from

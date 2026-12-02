@@ -579,7 +579,11 @@ pub fn detonate_with(
     let book = winapi.address_book();
     let audit = winapi.audit();
     let mut oep = OepHook::wrapping(winapi, Rc::clone(&facts));
-    if opts.lifecycle.is_some() {
+    // The lifecycle driver needs to run past OEP; `VMPX_OEP_KEEP_RUNNING` also lets
+    // a plain detonation continue past the OEP hand-off (e.g. to observe a VM entry
+    // the recovered program code reaches only after unpacking), without the XPLM
+    // lifecycle machinery. An external hook/budget then owns the stop.
+    if opts.lifecycle.is_some() || std::env::var_os("VMPX_OEP_KEEP_RUNNING").is_some() {
         oep = oep.keep_running();
     }
 

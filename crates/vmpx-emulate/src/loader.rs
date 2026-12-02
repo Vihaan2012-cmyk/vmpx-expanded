@@ -265,7 +265,15 @@ fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
     mem.poke(PROCESS_HEAP + HEAP_FLAGS, &HEAP_GROWABLE.to_le_bytes())?;
     mem.poke(PROCESS_HEAP + HEAP_FORCE_FLAGS, &0u32.to_le_bytes())?;
     mem.poke(peb + PEB_PROCESS_HEAP, &PROCESS_HEAP.to_le_bytes())?;
-    mem.poke(peb + PEB_IMAGE_BASE, &image_base.to_le_bytes())?;
+    // PEB.ImageBaseAddress is the MAIN EXE's base. For a DLL detonated on its own
+    // (no host EXE) it must NOT equal the DLL's base, or a protector keying on
+    // "am I the main module?" misidentifies the DLL as the EXE. `VMPX_PEB_IMAGEBASE`
+    // overrides it with a synthetic host-EXE base for this case.
+    let peb_image_base = std::env::var("VMPX_PEB_IMAGEBASE")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(image_base);
+    mem.poke(peb + PEB_IMAGE_BASE, &peb_image_base.to_le_bytes())?;
     mem.poke(peb + PEB_LDR, &ldr.to_le_bytes())?;
     // Optional protect-run command line: build an RTL_USER_PROCESS_PARAMETERS so the
     // CRT's argv/__wargv (which reads PEB.ProcessParameters.CommandLine, NOT
