@@ -1,7 +1,7 @@
 ﻿// User-function devirt coverage: measures the EXPORTED virtualized functions
 // (export -> [jmp ->] `push <seed>; call <wrapper>` stub), not the VMProtect
 // runtime scaffold that `discover_vm_entries` / `xpl_coverage` sweeps.
-// Static only. Per-entry wall-clock cap via XPL_ENTRY_TIMEOUT_SECS (default 60).
+// Static only. Per-entry wall-clock cap via VMPX_ENTRY_TIMEOUT_SECS (default 60).
 //
 // Usage: xpl_user_coverage IMAGE [INSTRUCTION_LIMIT]
 
@@ -178,7 +178,7 @@ fn main() {
     let image_path = args.get(1).expect("usage: xpl_user_coverage IMAGE [INSTRUCTION_LIMIT]");
     let instruction_limit: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(100_000);
     let timeout = Duration::from_secs(
-        std::env::var("XPL_ENTRY_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
+        std::env::var("VMPX_ENTRY_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60),
     );
     let t0 = Instant::now();
 

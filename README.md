@@ -212,8 +212,8 @@ the number just gets worse, never an error:
 | `report` | `--serve-ro` | read-only image bytes go unresolved, so fewer than half the entries reach a complete control-flow graph |
 | `decompile` | `VMPX_DECOMPILE_SERVE_RO=1` (no `--serve-ro` flag here) | CFG reads incomplete; one line instead of code |
 | `--dynamic` | `--volatility-snapshot <snap>` | silent zero — bare detonation never finishes init |
-| building that snapshot | `xpl_init_steps` example + `XPL_SNAPSHOT_OUT`, and raise `XPL_STACK_KB` | 8 MiB default overflows the guest stack → truncated snapshot |
-| the init folds | leave `XPL_NOACCEL` / `XPL_NOLZMA` **unset** | the LZMA init never finishes |
+| building that snapshot | `xpl_init_steps` example + `VMPX_SNAPSHOT_OUT`, and raise `VMPX_STACK_KB` | 8 MiB default overflows the guest stack → truncated snapshot |
+| the init folds | leave `VMPX_NOACCEL` / `VMPX_NOLZMA` **unset** | the LZMA init never finishes |
 | `VMPX_INSTRUCTION_LIMIT` | a multiplier, not an absolute | base is 512 on `report`, 100000 on `decompile` |
 
 ### Emulator throughput, and why a step is not the unit

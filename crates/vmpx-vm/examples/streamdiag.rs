@@ -19,6 +19,7 @@ fn opcode_of(stream: &RecoveredEntryStream, index: usize) -> Option<u64> {
         .bootstrap
         .codec
         .table
+        .as_ref()
         .map_or(1, |table| table.opcode_width.bytes() as usize);
     let bytes = &stream.decode.decode.instructions.get(index)?.encoded_bytes;
     let tail = bytes.get(bytes.len().checked_sub(width)?..)?;

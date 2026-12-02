@@ -21,6 +21,7 @@ pub struct Structurer<'a> {
     done: HashSet<NodeId>,
     entered: HashSet<NodeId>,
     loops: Vec<LoopCtx>,
+    start: std::time::Instant,
 }
 
 fn succs(b: &LBlock) -> Vec<NodeId> {
@@ -94,6 +95,7 @@ impl<'a> Structurer<'a> {
             done: HashSet::new(),
             entered: HashSet::new(),
             loops: Vec::new(),
+            start: std::time::Instant::now(),
         }
     }
 
@@ -163,6 +165,9 @@ impl<'a> Structurer<'a> {
             all.iter().map(|x| (*x, all.clone())).collect();
         pdom.insert(EXIT, BTreeSet::from([EXIT]));
         loop {
+            if self.start.elapsed().as_secs() >= 12 {
+                return None; // deadline: bail to goto-form rather than hang
+            }
             let mut changed = false;
             for x in &nodes {
                 let mut it = succ_of(*x).into_iter().map(|s| pdom[&s].clone());
@@ -195,6 +200,12 @@ impl<'a> Structurer<'a> {
     }
 
     fn chain(&mut self, start: NodeId, merge: Option<NodeId>) -> Result<Vec<Stmt>, String> {
+        // Budget: pathological control flow can make the recursive structuring
+        // (each level recomputing post-dominators) blow up. When the work exceeds
+        // this bound, bail to the honest goto-form fallback instead of hanging.
+        if self.start.elapsed().as_secs() >= 12 {
+            return Err("structuring time budget exceeded".to_owned());
+        }
         let mut out = Vec::new();
         let mut n = start;
         loop {

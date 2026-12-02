@@ -4487,6 +4487,7 @@ impl Walker<'_, '_> {
         let static_table = dispatch
             .codec
             .table
+            .as_ref()
             .is_some_and(|table| table.table_base.is_some());
         if !dispatch.vip_rebased_before_source && !static_table {
             return Err("branch dispatch does not read from the rebased VIP".to_owned());

@@ -400,42 +400,69 @@ fn flags_are_modeled_or_marked_clobbered() {
     let inc = ok(|a| a.inc(eax).unwrap());
     assert!(!inc.flags.contains_key(&Flag::Cf));
     let shl = ok(|a| a.shl(eax, 1).unwrap());
-    assert!(matches!(shl.flags[&Flag::Cf], FlagState::Clobbered));
+    // CF is now modeled exactly: the bit shifted out (bit 31 for shl eax,1).
+    let FlagState::Value(cf) = &shl.flags[&Flag::Cf] else {
+        panic!("shl cf modeled")
+    };
+    for seed in SEEDS {
+        let a0 = inp(seed, Gpr::Rax) as u32;
+        assert_eq!(eval_expr(cf, seed), u64::from(a0 >> 31));
+    }
+    // OF is now modeled for a count of exactly 1: for shl, msb(result) XOR cf =
+    // bit30(a0) XOR bit31(a0).
+    let FlagState::Value(of) = &shl.flags[&Flag::Of] else {
+        panic!("shl of modeled at count 1")
+    };
+    for seed in SEEDS {
+        let a0 = inp(seed, Gpr::Rax) as u32;
+        assert_eq!(eval_expr(of, seed), u64::from(((a0 >> 30) ^ (a0 >> 31)) & 1));
+    }
     let mov = ok(|a| a.mov(eax, ecx).unwrap());
     assert!(mov.flags.is_empty());
 }
 
 #[test]
-fn pushfq_pushes_an_opaque_value_and_popfq_unknows_the_flags() {
-    // RFLAGS carries bits this lifter does not model, so the pushed value is a
-    // free term: rsp moves by 8 and the slot holds something no evaluation can
-    // pin down.
+fn pushfq_packs_the_flags_and_popfq_restores_them() {
+    // `pushf` packs the live modeled flags into an rflags word at their bit
+    // positions: rsp moves by 8 and the slot holds a concrete function of the
+    // flag inputs (no longer an opaque term).
     let sem = ok(|a| a.pushfq().unwrap());
     assert_eq!(sem.writes.len(), 1);
     assert_eq!(sem.writes[0].address, rsp_off(-8));
-    assert_eq!(
-        eval_with(&sem.writes[0].value, &|name| input_value(0, name)),
-        None
-    );
+    assert!(eval_with(&sem.writes[0].value, &|name| input_value(0, name)).is_some());
 
-    // `popfq` restores whatever that was, so every modeled flag is unknown and
-    // a later read of one refuses rather than inventing a value.
+    // `pushf`/`popf` round-trips the flags: each modeled flag is restored to a
+    // concrete value equal to its entry value (bit b in {0,1} reads back as b),
+    // which is how VMProtect's junk-guard bracket preserves them.
     let round = ok(|a| {
         a.pushfq().unwrap();
         a.popfq().unwrap();
     });
     assert_eq!(round.regs[&Gpr::Rsp], input("rsp_in"));
-    for flag in [Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of] {
-        assert!(matches!(round.flags[&flag], FlagState::Clobbered), "{flag:?}");
+    for (flag, name) in [
+        (Flag::Cf, "cf_in"),
+        (Flag::Pf, "pf_in"),
+        (Flag::Af, "af_in"),
+        (Flag::Zf, "zf_in"),
+        (Flag::Sf, "sf_in"),
+        (Flag::Of, "of_in"),
+    ] {
+        let FlagState::Value(e) = &round.flags[&flag] else {
+            panic!("{flag:?} should be a restored value");
+        };
+        for b in [0u64, 1] {
+            let got = eval_with(e, &|n| if n == name { b } else { 0 });
+            assert_eq!(got, Some(b), "{flag:?} restore of {b}");
+        }
     }
-    assert!(matches!(
-        lift(|a| {
-            a.pushfq().unwrap();
-            a.popfq().unwrap();
-            a.adc(rax, rcx).unwrap();
-        }),
-        Err(LiftError::Unsupported { .. })
-    ));
+
+    // A flag consumer after the bracket now lifts (the carry is available),
+    // where before the restore made it refuse.
+    ok(|a| {
+        a.pushfq().unwrap();
+        a.popfq().unwrap();
+        a.adc(rax, rcx).unwrap();
+    });
 }
 
 #[test]
@@ -454,10 +481,6 @@ fn unmodeled_instructions_fail_closed_naming_the_instruction() {
         }
     }
     assert!(matches!(
-        lift(|a| a.mov(rax, qword_ptr(0x28).fs()).unwrap()),
-        Err(LiftError::Unsupported { .. })
-    ));
-    assert!(matches!(
         lift_bytes(&NativeAlgebra, &[0xEB, 0x00], 0),
         Err(LiftError::Unsupported { .. })
     ));
@@ -475,6 +498,23 @@ fn rip_relative_is_an_absolute_address() {
         sem.reads[0].address,
         NativeAlgebra.constant(Width::W64, 0x1006 + 0x20)
     );
+}
+
+#[test]
+fn fs_gs_segment_access_is_modeled_with_a_base_intrinsic() {
+    // gs:[0x28] now lifts to a read whose address adds a segment_base_gs intrinsic
+    // (previously refused as Unsupported). The evaluator binds the base per thread.
+    let sem = lift(|a| a.mov(rax, qword_ptr(0x28).gs()).unwrap()).unwrap();
+    assert_eq!(sem.reads.len(), 1);
+    let addr = &sem.reads[0].address;
+    // the base is opaque to a plain input/mem eval, but naming it is enough: the
+    // address must reference the gs segment-base intrinsic.
+    assert!(
+        format!("{addr:?}").contains("segment_base_gs"),
+        "gs address missing base intrinsic: {addr:?}"
+    );
+    // fs is modeled too.
+    assert!(lift(|a| a.mov(rax, qword_ptr(0x28).fs()).unwrap()).is_ok());
 }
 
 fn w_of(bits: u32) -> Width {
@@ -709,11 +749,20 @@ fn adc_consumes_an_in_block_carry_and_memory_destination() {
         let want = old.wrapping_add(c).wrapping_add(input_value(seed, "cf_in"));
         assert_eq!(eval_expr(&mem.writes[0].value, seed), want);
     }
-    let shifted = lift(|a| {
+    // A constant-count shift now models CF exactly (the bit shifted out), so a
+    // following adc in a carry-chain consumes it instead of failing closed.
+    let shifted = ok(|a| {
         a.shl(eax, 1).unwrap();
         a.adc(ebx, ecx).unwrap();
     });
-    assert!(matches!(shifted, Err(LiftError::Unsupported { .. })));
+    for seed in SEEDS {
+        let eax0 = inp(seed, Gpr::Rax) as u32;
+        let (ebx0, ecx0) = (inp(seed, Gpr::Rbx) as u32, inp(seed, Gpr::Rcx) as u32);
+        let cf = eax0 >> 31;
+        let want = ebx0.wrapping_add(ecx0).wrapping_add(cf);
+        assert_eq!(reg(&shifted, seed, Gpr::Rbx), u64::from(want));
+    }
+    // imul CF stays genuinely unmodeled, so a following sbb still fails closed.
     let multiplied = lift(|a| {
         a.imul_2(eax, ecx).unwrap();
         a.sbb(ebx, ecx).unwrap();
@@ -836,19 +885,19 @@ fn cmov_setcc_read_entry_flags_fold_constants_and_fail_closed() {
         sem.regs[&Gpr::Rdx],
         zext64(trunc(Width::W32, input("rcx_in")))
     );
-    // `shl` clobbers CF, so `cmovb` SELECTS on a flag whose computation was not
-    // modeled. That is a selection, not a branch: the condition becomes a free
-    // term and the block lifts, with a destination no evaluation can pin down.
-    // Control flow is untouched -- a conditional jump on a clobbered flag still
-    // fails closed.
+    // `imul` clobbers CF (unmodeled), so `cmovb` SELECTS on a flag whose
+    // computation was not modeled. That is a selection, not a branch: the
+    // condition becomes a free term and the block lifts, with a destination no
+    // evaluation can pin down. Control flow is untouched -- a conditional jump on
+    // a clobbered flag still fails closed.
     let get = |name: &str| input_value(0, name);
     let cmov = ok(|a| {
-        a.shl(eax, 1).unwrap();
+        a.imul_2(eax, ecx).unwrap();
         a.cmovb(ebx, ecx).unwrap();
     });
     assert_eq!(eval_with(&cmov.regs[&Gpr::Rbx], &get), None);
     let set = ok(|a| {
-        a.shl(eax, 1).unwrap();
+        a.imul_2(eax, ecx).unwrap();
         a.sete(dl).unwrap();
     });
     assert_eq!(eval_with(&set.regs[&Gpr::Rdx], &get), None);
@@ -1104,11 +1153,16 @@ fn variable_count_shifts_and_rotates_match_hardware() {
         let sem = ok(build);
         assert!(sem.written.contains(&Gpr::Rbx));
         let rotate = m == "rol" || m == "ror";
-        for flag in [Flag::Cf, Flag::Of] {
-            assert!(
-                matches!(sem.flags[&flag], FlagState::Clobbered),
-                "{m}{bits}"
-            );
+        // OF stays clobbered (defined only for count==1). CF is MODELED for every
+        // variable shift/rotate at every width now: SHL/SHR zero-extend the work value,
+        // SAR sign-extends it so a count > width reads the replicated sign bit = the
+        // hardware CF. A variable shift/rotate carry feeds a following adc/sbb in VMProtect.
+        assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered), "{m}{bits} of");
+        let cf_modeled = true;
+        if cf_modeled {
+            assert!(matches!(sem.flags[&Flag::Cf], FlagState::Value(_)), "{m}{bits} cf modeled");
+        } else {
+            assert!(matches!(sem.flags[&Flag::Cf], FlagState::Clobbered), "{m}{bits} cf clobbered");
         }
         assert_eq!(sem.flags.contains_key(&Flag::Zf), !rotate);
         for seed in 0..8 {
@@ -1131,6 +1185,27 @@ fn variable_count_shifts_and_rotates_match_hardware() {
                     Some(want),
                     "{m}{bits} count {count}"
                 );
+                // Verify the modeled rotate CF against hardware for counts below
+                // the width (where the architectural 5/6-bit mask and the width
+                // mask agree). ROL: CF = LSB of result; ROR: CF = MSB; count 0
+                // leaves CF = cf_in.
+                if cf_modeled && count < u64::from(bits) {
+                    let FlagState::Value(cf) = &sem.flags[&Flag::Cf] else { unreachable!() };
+                    let want_cf = if count == 0 {
+                        get("cf_in") & 1
+                    } else if m == "rol" {
+                        want & 1
+                    } else if m == "ror" {
+                        (want >> (bits - 1)) & 1
+                    } else if m == "shl" {
+                        // last bit out = bit (bits-count) of the source
+                        (b0 >> (u64::from(bits) - count)) & 1
+                    } else {
+                        // shr/sar: bit (count-1) of the source
+                        (b0 >> (count - 1)) & 1
+                    };
+                    assert_eq!(eval_with(cf, &get), Some(want_cf), "{m}{bits} cf count {count}");
+                }
             }
         }
     }

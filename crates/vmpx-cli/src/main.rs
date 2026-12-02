@@ -93,6 +93,13 @@ enum Command {
         /// default proof-gated `output` path is never affected.
         #[arg(long, requires = "experimental")]
         strip: bool,
+        /// Treat the input as protected even when detection finds no strong
+        /// evidence (VMProtect 3 with renamed sections + dynamic IAT can evade the
+        /// signature heuristics). Overrides a `NoStrongEvidence` verdict so entry
+        /// discovery and the devirt/experimental pipeline run instead of
+        /// short-circuiting the file as conventional.
+        #[arg(long)]
+        force: bool,
     },
     /// Run the static analysis chain and print an honest tiered report: N1
     /// CFG-complete, N2 PROVEN (no assumptions), N3 proven-equivalent, and the
@@ -237,6 +244,20 @@ enum Command {
         /// proven constant against the image (rdtsc reads, .vmp2 checksum).
         #[arg(long, default_value = "named")]
         fold: String,
+        /// RECOMPILABLE path: faithful in-order x86->C translation (no symbolic
+        /// refusals, 0 opaque, calls wired, compiles). With --native --rva it
+        /// emits that function's call-closure; with --native and no --rva it
+        /// emits the ENTIRE image (every exception-table function).
+        #[arg(long = "emit-direct", visible_alias = "recompilable")]
+        emit_direct: bool,
+        /// Max functions to pull into the direct-recompile call-closure.
+        #[arg(long = "closure-limit", default_value_t = 24)]
+        closure_limit: usize,
+        /// Dynamic assist: detonate in the contained emulator to capture the
+        /// concrete VIP after VM_ENTER and seed it, so a VM entry whose VIP static
+        /// recovery can't resolve (VMP3 stack-switch / register init) still lifts.
+        #[arg(long)]
+        dynamic: bool,
     },
     /// One command: analyse a mapped VMProtect image and produce a clean PE --
     /// strip, directory rebuild, OEP, native relocation, guard devirtualization,
@@ -276,6 +297,10 @@ enum Command {
         /// Embed DWARF debug symbols (named functions + ranges) in the clean PE.
         #[arg(long = "emit-dwarf")]
         emit_dwarf: bool,
+        /// Treat the input as protected even when detection finds no strong
+        /// evidence (same as `VMPX_FORCE=1`): process it instead of refusing.
+        #[arg(long)]
+        force: bool,
     },
     /// Devirtualize several images at once, as `INPUT OUTPUT` pairs, running the
     /// same pipeline as `auto` on each concurrently (so their single-threaded
@@ -1072,6 +1097,7 @@ fn main() -> Result<()> {
             dynamic,
             dump_pe,
             strip,
+            force,
         } => {
             if input == output {
                 bail!("refusing to overwrite the input file");
@@ -1124,6 +1150,7 @@ fn main() -> Result<()> {
                 &input_data,
                 decoded_lift,
                 dynamic,
+                force,
             )?;
             println!(
                 "[clean] protection={:?} layout={:?} vm_entries={} routines={} blockers={}",
@@ -1442,6 +1469,9 @@ fn main() -> Result<()> {
             readable,
             dialect,
             fold,
+            emit_direct,
+            closure_limit,
+            dynamic,
         } => decompile_cmd::run(decompile_cmd::Options {
             input,
             only: function,
@@ -1456,6 +1486,9 @@ fn main() -> Result<()> {
                 dialect
             },
             fold,
+            emit_direct,
+            closure_limit,
+            dynamic,
         })?,
         Command::Auto {
             input,
@@ -1469,6 +1502,7 @@ fn main() -> Result<()> {
             detonate_steps,
             save_snapshot,
             emit_dwarf,
+            force,
         } => auto_cmd::run(auto_cmd::Options {
             input,
             output,
@@ -1482,6 +1516,7 @@ fn main() -> Result<()> {
             save_snapshot,
             emit_dwarf,
             guard_threads: None,
+            force,
         })
         .map_err(|error| anyhow::anyhow!(error))?,
         Command::Batch {

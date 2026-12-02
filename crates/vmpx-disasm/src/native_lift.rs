@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use iced_x86::{
     ConditionCode, Decoder, DecoderOptions, Formatter, Instruction, InstructionInfoFactory,
-    IntelFormatter, Mnemonic, OpAccess, OpKind, Register,
+    IntelFormatter, Mnemonic, OpAccess, OpKind, Register, RflagsBits,
 };
 use thiserror::Error;
 
@@ -331,6 +331,14 @@ pub struct LiftOptions {
     /// names it). The relaxation is labeled: a block that used it carries
     /// [`BlockSemantics::assumes_stack_disjoint`].
     pub entry_args_disjoint_from_frame: bool,
+    /// Graceful degradation: a load that may alias an earlier store yields an honest
+    /// `unmodeled_aliased_load(addr, ip)` opaque value instead of failing the block.
+    /// The aliasing load's own value is then unknown (honest), but every independent
+    /// register/flag the block computes stays exact — so a block whose `cmp`/`test`
+    /// does not touch the aliasing memory still gets a real branch condition. Never
+    /// for a consumer that must prove x86 equivalence (it loses that load's value);
+    /// only for the readable decompile, whose roundtrip check compares IR to IR.
+    pub opaque_unprovable_load: bool,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -668,6 +676,17 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     fn read_reg(&self, reg: Register) -> R<A::Expr> {
+        // Segment registers hold a 16-bit SELECTOR we don't model (the segment BASE
+        // used for addressing is handled in `mem_address`). Return an opaque selector
+        // intrinsic so `mov [mem],fs` etc. lift instead of refusing the block.
+        if matches!(
+            reg,
+            Register::FS | Register::GS | Register::CS | Register::DS | Register::ES | Register::SS
+        ) {
+            return Ok(self
+                .alg
+                .intrinsic(Width::W16, &format!("segment_selector_{reg:?}"), Vec::new()));
+        }
         let (gpr, width, high) = gpr_info(reg)?;
         let full = self.regs[gpr as usize].clone();
         if high {
@@ -725,9 +744,15 @@ impl<'a, A: Algebra> Lifter<'a, A> {
 
     /// Returns the symbolic address plus the (symbolic base, displacement) key.
     fn mem_address(&self, inst: &Instruction, deref: bool) -> R<(A::Expr, MemKey<A::Expr>)> {
-        if deref && matches!(inst.segment_prefix(), Register::FS | Register::GS) {
-            return unsupported("FS/GS segment-relative access");
-        }
+        let seg = if deref {
+            match inst.segment_prefix() {
+                Register::GS => Some("segment_base_gs"),
+                Register::FS => Some("segment_base_fs"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut sym: Option<A::Expr> = None;
         let mut disp = inst.memory_displacement64().cast_signed();
         let mut clean = true;
@@ -767,7 +792,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             disp = disp.wrapping_add(constant.cast_signed());
             sym = None;
         }
-        let address = match &sym {
+        let mut address = match &sym {
             Some(base) if disp == 0 => base.clone(),
             Some(base) => self.bin(
                 BinOp::Add,
@@ -776,6 +801,16 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             )?,
             None => self.k(Width::W64, disp.cast_unsigned()),
         };
+        // FS/GS: add a segment-base intrinsic so the access is modeled faithfully
+        // (the evaluator binds segment_base_gs/_fs to the thread's TEB base) instead
+        // of being refused. The base makes the address derived, never a stack frame.
+        let mut frame = frame;
+        if let Some(name) = seg {
+            let base = self.alg.intrinsic(Width::W64, name, Vec::new());
+            address = self.bin(BinOp::Add, address, base)?;
+            clean = false;
+            frame = false;
+        }
         let frame = frame && sym.is_some();
         let arg_in = !frame
             && inst.memory_index() == Register::None
@@ -918,6 +953,20 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                         && let Some(value) = self.compose_overlapping_load(&address, key, width)?
                     {
                         return Ok(value);
+                    }
+                    if self.options.opaque_unprovable_load {
+                        // Honest-opaque: this load's value is unknown, but the rest
+                        // of the block (flags, independent regs) stays exact. Keyed
+                        // ONLY by the instruction IP (a stable constant) — including
+                        // the address expression would give the differential check's
+                        // `intrinsic_key` two different hashes once a transform
+                        // rewrites that address, seeding the unknown twice and
+                        // inventing a mismatch. The IP uniquely names the load.
+                        return Ok(self.alg.intrinsic(
+                            width,
+                            "unmodeled_aliased_load",
+                            vec![self.k(Width::W64, self.current_ip)],
+                        ));
                     }
                     return Err(Reason::Aliasing(
                         "load may alias or partially overlap an earlier store".into(),
@@ -1131,6 +1180,43 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         }
     }
 
+    /// The architectural bit position of each modeled flag in the rflags word.
+    const RFLAGS_BITS: [(Flag, u8); 6] = [
+        (Flag::Cf, 0),
+        (Flag::Pf, 2),
+        (Flag::Af, 4),
+        (Flag::Zf, 6),
+        (Flag::Sf, 7),
+        (Flag::Of, 11),
+    ];
+
+    /// Pack the live modeled flags into an rflags word at their bit positions.
+    /// Used by `pushf`. The constant base is bit 1 (reserved, always 1) PLUS bit 9
+    /// (IF, the interrupt flag): user-mode code cannot clear IF, so on real silicon
+    /// a pushf always has IF=1 (rflags base 0x202). VMProtect folds the pushf'd word
+    /// into its VM key/decode, so a missing IF bit corrupts every downstream value.
+    fn pack_rflags(&mut self) -> R<A::Expr> {
+        let mut acc = self.k(Width::W64, 0x202);
+        for (flag, bit) in Self::RFLAGS_BITS {
+            let fv = self.flag_value(flag)?;
+            let fv64 = self.resize(Resize::ZeroExtend, Width::W64, fv)?;
+            let shifted = self.bin(BinOp::Shl, fv64, self.k(Width::W64, u64::from(bit)))?;
+            acc = self.bin(BinOp::Or, acc, shifted)?;
+        }
+        Ok(acc)
+    }
+
+    /// Restore each modeled flag from its bit of `word`. Used by `popf`.
+    fn unpack_rflags(&mut self, word: &A::Expr) -> R<()> {
+        for (flag, bit) in Self::RFLAGS_BITS {
+            let shifted = self.bin(BinOp::Shr, word.clone(), self.k(Width::W64, u64::from(bit)))?;
+            let masked = self.bin(BinOp::And, shifted, self.k(Width::W64, 1))?;
+            let flag8 = self.resize(Resize::Truncate, Width::W8, masked)?;
+            self.set_flag(flag, flag8);
+        }
+        Ok(())
+    }
+
     fn flag_value(&self, flag: Flag) -> R<A::Expr> {
         match self.flags.get(&flag) {
             Some(FlagState::Value(value)) => Ok(value.clone()),
@@ -1254,6 +1340,86 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     #[allow(clippy::too_many_lines)]
+    /// Graceful degradation for an instruction the lifter does not model: mark
+    /// exactly the state it writes (the EFLAGS in `rflags_modified`, and its
+    /// written registers) as honestly opaque, and preserve everything else —
+    /// so a `cmp`/`test` whose flag the instruction does not touch (e.g. any
+    /// SSE/x87 op, `cli`) survives, and the block lifts instead of being refused.
+    /// Writes are read from iced's authoritative instruction info, so this is a
+    /// faithful over-approximation. Refuses only when the instruction writes
+    /// memory (an opaque store to an unknown address would desync the memory
+    /// model) or the stack pointer. Opt-in; never on a proof path.
+    fn degrade_unmodeled(&mut self, inst: &Instruction) -> R<()> {
+        let writes = |a: OpAccess| {
+            matches!(
+                a,
+                OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+            )
+        };
+        let (mem_write, regs) = {
+            let info = self.info.info(inst);
+            let mem_write = info.used_memory().iter().any(|m| writes(m.access()));
+            let regs: Vec<Register> = info
+                .used_registers()
+                .iter()
+                .filter(|u| writes(u.access()))
+                .map(iced_x86::UsedRegister::register)
+                .collect();
+            (mem_write, regs)
+        };
+        if mem_write {
+            // The instruction WRITES memory but we don't model its value. Emit an
+            // OPAQUE store (`unmodeled_store(ip)`) to the destination instead of
+            // refusing the whole block: the write happens, its value is honestly
+            // unknown. If the destination address itself can't be formed (e.g. a
+            // segment base), fall back to refusing.
+            let ip_v = self.k(Width::W64, self.current_ip);
+            let width = match inst.memory_size().size() {
+                1 => Width::W8,
+                2 => Width::W16,
+                4 => Width::W32,
+                _ => Width::W64,
+            };
+            let v = self.alg.intrinsic(width, "unmodeled_store", vec![ip_v]);
+            if self.store_mem(inst, v).is_err() {
+                return unsupported(format!("unmodeled `{:?}` writes memory", inst.mnemonic()));
+            }
+        }
+        let modified = inst.rflags_modified();
+        for (bit, flag) in [
+            (RflagsBits::CF, Flag::Cf),
+            (RflagsBits::PF, Flag::Pf),
+            (RflagsBits::AF, Flag::Af),
+            (RflagsBits::ZF, Flag::Zf),
+            (RflagsBits::SF, Flag::Sf),
+            (RflagsBits::OF, Flag::Of),
+        ] {
+            if modified & bit != 0 {
+                self.clobber(&[flag]);
+            }
+        }
+        let ip = self.k(Width::W64, self.current_ip);
+        for reg in regs {
+            if reg == Register::RSP {
+                return unsupported(format!("unmodeled `{:?}` writes rsp", inst.mnemonic()));
+            }
+            if let Ok((_, width, _)) = gpr_info(reg) {
+                let v = self
+                    .alg
+                    .intrinsic(width, &format!("unmodeled_{reg:?}"), vec![ip.clone()]);
+                self.write_reg(reg, v)?;
+            } else if reg.is_xmm() && self.options.model_xmm {
+                let idx = (reg as usize).wrapping_sub(Register::XMM0 as usize);
+                if idx < 16 {
+                    let lo = self.alg.intrinsic(Width::W64, "unmodeled_xmm_lo", vec![ip.clone()]);
+                    let hi = self.alg.intrinsic(Width::W64, "unmodeled_xmm_hi", vec![ip.clone()]);
+                    self.set_xmm(idx, lo, hi);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn exec(&mut self, inst: &Instruction) -> R<()> {
         if inst.has_lock_prefix() || inst.has_rep_prefix() || inst.has_repne_prefix() {
             return unsupported("lock/rep prefix");
@@ -1385,11 +1551,13 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             // The site's IP is an argument so two `pushfq` sites are distinct
             // terms while the same site is equal to itself across a recovered /
             // recompiled pair.
+            // Store a FAITHFUL rflags word (the live flag bits packed at their
+            // architectural positions) rather than an opaque term, so a matching
+            // `popf` can restore the exact flags — VMProtect brackets junk that
+            // clobbers flags with `pushf`/`popf`, and this round-trips them.
             Mnemonic::Pushfq => {
                 let width = Width::W64;
-                let value = self
-                    .alg
-                    .intrinsic(width, "rflags_opaque", vec![self.k(width, inst.ip())]);
+                let value = self.pack_rflags()?;
                 let off = self
                     .tracked_rsp()?
                     .checked_sub(i64::from(width.bytes()))
@@ -1399,19 +1567,20 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 self.store_at(address, key, value);
                 Ok(())
             }
-            // The restored flags are whatever that free term held, so every
-            // modeled flag becomes unknown. Reading one afterwards refuses at
-            // the read, which is the existing treatment for a clobbered flag.
+            // Restore each modeled flag from its bit of the loaded word. When the
+            // word is the one a prior `pushf` stored (store-to-load forwarded),
+            // the flags are recovered exactly; otherwise each bit is an honest
+            // function of whatever value the stack slot holds.
             Mnemonic::Popfq => {
                 let width = Width::W64;
                 let off = self.tracked_rsp()?;
                 let (address, key) = self.stack_slot(off)?;
-                let _ = self.load_at(address, &key, width)?;
+                let word = self.load_at(address, &key, width)?;
                 let new = off
                     .checked_add(i64::from(width.bytes()))
                     .map_or_else(|| unsupported("rsp offset overflow"), Ok)?;
                 self.set_rsp(new)?;
-                self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+                self.unpack_rflags(&word)?;
                 Ok(())
             }
             Mnemonic::Push => {
@@ -1654,6 +1823,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 Ok(())
             }
             m if self.options.model_xmm && sse::handles(inst, m) => self.exec_sse(inst, m),
+            _ if self.options.opaque_unprovable_load => self.degrade_unmodeled(inst),
             other => unsupported(format!("mnemonic {other:?} is not modeled")),
         }
     }
@@ -1842,6 +2012,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             return Ok(());
         }
         let rotate = matches!(mnemonic, Mnemonic::Rol | Mnemonic::Ror);
+        let value0 = value.clone();
         let result = match mnemonic {
             Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr if masked >= bits => self.k(width, 0),
             // `sal` is encodingwise identical to `shl`.
@@ -1862,12 +2033,75 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 }
             }
         };
+        // CF is the last bit shifted/rotated out -- exact for a constant count, so
+        // model it (a later `adc`/`sbb` in a mutation carry-chain reads it). SHL:
+        // bit (bits-n) of the source; SHR/SAR: bit (n-1); ROL: LSB of the result;
+        // ROR: MSB of the result. Other flags stay clobbered (OF is defined only at
+        // count 1; PF/AF/ZF/SF are value-derived and not needed by the carry-chain).
+        let cf = match mnemonic {
+            Mnemonic::Shl | Mnemonic::Sal => Some(self.flag_bit(&value0, bits - masked, width)?),
+            Mnemonic::Shr | Mnemonic::Sar => Some(self.flag_bit(&value0, masked - 1, width)?),
+            Mnemonic::Rol => Some(self.flag_bit(&result, 0, width)?),
+            Mnemonic::Ror => Some(self.flag_bit(&result, bits - 1, width)?),
+            _ => None,
+        };
+        match cf {
+            Some(cf) => self.set_flag(Flag::Cf, cf),
+            None => self.clobber(&[Flag::Cf]),
+        }
         if rotate {
-            self.clobber(&[Flag::Cf, Flag::Of]);
+            // rotates leave ZF/SF/PF unchanged; OF is defined only for a masked count
+            // of 1 (undefined otherwise, but real CPUs produce a deterministic value
+            // VMProtect branches on, e.g. `ror r,imm; cmovno`). ROL: OF = MSB(result)
+            // XOR LSB(result) (= MSB XOR CF). ROR: OF = MSB(result) XOR bit(MSB-1).
+            if masked == 1 {
+                let msb = self.flag_bit(&result, bits - 1, width)?;
+                let other = match mnemonic {
+                    Mnemonic::Rol => self.flag_bit(&result, 0, width)?,
+                    _ => self.flag_bit(&result, bits - 2, width)?,
+                };
+                let of = self.bin(BinOp::Xor, msb, other)?;
+                self.set_flag(Flag::Of, of);
+            } else {
+                self.clobber(&[Flag::Of]);
+            }
         } else {
-            self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+            // shifts with a non-zero count DEFINE ZF/SF/PF from the result (same as
+            // any value-derived flag); only AF is undefined and OF is count-1-only.
+            let zf = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+            let sf = self.alg.intrinsic(Width::W8, "sf", vec![result.clone()]);
+            let pf = self.alg.intrinsic(Width::W8, "pf", vec![result.clone()]);
+            self.set_flag(Flag::Zf, zf);
+            self.set_flag(Flag::Sf, sf);
+            self.set_flag(Flag::Pf, pf);
+            // OF is DEFINED only for a count of exactly 1 (undefined otherwise). The
+            // self-VM's mutation branches on it (`shl r,1; jno`), so model it:
+            // SHL = msb(result) XOR cf (= top two source bits differ); SHR = msb of
+            // the original; SAR = 0.
+            if masked == 1 {
+                let of = match mnemonic {
+                    Mnemonic::Shl | Mnemonic::Sal => {
+                        let cf_bit = self.flag_bit(&value0, bits - 1, width)?;
+                        let msb_res = self.flag_bit(&result, bits - 1, width)?;
+                        self.bin(BinOp::Xor, cf_bit, msb_res)?
+                    }
+                    Mnemonic::Shr => self.flag_bit(&value0, bits - 1, width)?,
+                    _ => self.k(Width::W8, 0), // Sar: OF = 0
+                };
+                self.set_flag(Flag::Of, of);
+                self.clobber(&[Flag::Af]);
+            } else {
+                self.clobber(&[Flag::Af, Flag::Of]);
+            }
         }
         self.write_operand(inst, 0, result)
+    }
+
+    /// Bit `idx` of `value` as a W8 flag expression (`(value >> idx) & 1`).
+    fn flag_bit(&self, value: &A::Expr, idx: u64, width: Width) -> R<A::Expr> {
+        let shifted = self.bin(BinOp::Shr, value.clone(), self.k(width, idx))?;
+        let masked = self.bin(BinOp::And, shifted, self.k(width, 1))?;
+        self.resize(Resize::Truncate, Width::W8, masked)
     }
 
     /// Count unknown at lift time. x86 masks it to 5 bits (6 for 64-bit); the lifted
@@ -1890,6 +2124,8 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         };
         let count = self.resize(Resize::ZeroExtend, work, count)?;
         let count = self.bin(BinOp::And, count, self.k(work, u64::from(work.bits() - 1)))?;
+        let count_c = count.clone();
+        let value0 = value.clone();
         let result = if work == width {
             let op = match mnemonic {
                 Mnemonic::Shl | Mnemonic::Sal => BinOp::Shl,
@@ -1898,7 +2134,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 Mnemonic::Rol => BinOp::Rol,
                 _ => BinOp::Ror,
             };
-            self.bin(op, value, count)?
+            self.bin(op, value, count.clone())?
         } else {
             let (op, ext) = match mnemonic {
                 Mnemonic::Shl | Mnemonic::Sal => (BinOp::Shl, Resize::ZeroExtend),
@@ -1906,13 +2142,81 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 _ => (BinOp::Sar, Resize::SignExtend),
             };
             let wide = self.resize(ext, work, value)?;
-            let shifted = self.bin(op, wide, count)?;
+            let shifted = self.bin(op, wide, count.clone())?;
             self.resize(Resize::Truncate, width, shifted)?
         };
+        // x86 DEFINES the affected flags from the result when the (masked) count
+        // is nonzero and leaves them UNCHANGED when it is zero. The lift cannot
+        // prove which at build time, so model each defined flag as a select on
+        // `count != 0`: sound for a symbolic count, and -- crucially -- it folds
+        // to the exact hardware flag once a concrete count is substituted (the
+        // self-VM shifts/rotates by concrete runtime counts).
+        // cond = (count != 0) as a W8 0/1: (count | -count) carries the sign bit
+        // iff count is nonzero.
+        let negc = self.un(UnOp::Neg, count.clone())?;
+        let orc = self.bin(BinOp::Or, count, negc)?;
+        let top = self.bin(BinOp::Shr, orc, self.k(work, u64::from(work.bits() - 1)))?;
+        let cond = self.resize(Resize::Truncate, Width::W8, top)?;
+        let mask = self.un(UnOp::Neg, cond)?; // 0xFF if count!=0 else 0x00
+        let select_into = |slf: &mut Self, fl: Flag, new: A::Expr| -> R<()> {
+            slf.free_clobbered_flags = true;
+            let old = slf.flag_value(fl)?;
+            slf.free_clobbered_flags = false;
+            let diff = slf.bin(BinOp::Xor, old.clone(), new)?;
+            let picked = slf.bin(BinOp::And, diff, mask.clone())?;
+            let val = slf.bin(BinOp::Xor, old, picked)?;
+            slf.set_flag(fl, val);
+            Ok(())
+        };
         if rotate {
-            self.clobber(&[Flag::Cf, Flag::Of]);
+            // ROL: CF = LSB of the result; ROR: CF = MSB. OF (count==1 only) stays
+            // clobbered. Modeling CF matters: VMProtect feeds a variable rotate's
+            // carry straight into a following adc/sbb.
+            let cf_new = match mnemonic {
+                Mnemonic::Rol => self.flag_bit(&result, 0, width)?,
+                _ => self.flag_bit(&result, u64::from(width.bits() - 1), width)?,
+            };
+            select_into(self, Flag::Cf, cf_new)?;
+            self.clobber(&[Flag::Of]);
         } else {
-            self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+            let zf_new = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+            let sf_new = self.alg.intrinsic(Width::W8, "sf", vec![result.clone()]);
+            let pf_new = self.alg.intrinsic(Width::W8, "pf", vec![result.clone()]);
+            select_into(self, Flag::Zf, zf_new)?;
+            select_into(self, Flag::Sf, sf_new)?;
+            select_into(self, Flag::Pf, pf_new)?;
+            // CF = the last bit shifted out -- VMProtect feeds a variable shift's carry
+            // into a following adc/sbb (e.g. `sar r,cl; adc rip,0` or `sar cx,cl; sbb`).
+            // SHL: bit (width-count) of the source; SHR/SAR: bit (count-1). Modeled at
+            // every width now. For an 8/16-bit operand the shift runs in a W32 work
+            // width; SHL/SHR ZERO-extend value0 (an index >= width then reads 0 = CF 0,
+            // matching hardware when count >= width); SAR SIGN-extends value0 so a
+            // count > width reads the replicated sign bit = the hardware CF. AF/OF stay
+            // clobbered.
+            let model_cf = true;
+            if model_cf {
+                let bits = u64::from(width.bits());
+                let src = if work == width {
+                    value0.clone()
+                } else if mnemonic == Mnemonic::Sar {
+                    self.resize(Resize::SignExtend, work, value0.clone())?
+                } else {
+                    self.resize(Resize::ZeroExtend, work, value0.clone())?
+                };
+                let idx = match mnemonic {
+                    Mnemonic::Shl | Mnemonic::Sal => {
+                        self.bin(BinOp::Sub, self.k(work, bits), count_c.clone())?
+                    }
+                    _ => self.bin(BinOp::Sub, count_c.clone(), self.k(work, 1))?,
+                };
+                let sh = self.bin(BinOp::Shr, src, idx)?;
+                let bit = self.bin(BinOp::And, sh, self.k(work, 1))?;
+                let cf_new = self.resize(Resize::Truncate, Width::W8, bit)?;
+                select_into(self, Flag::Cf, cf_new)?;
+                self.clobber(&[Flag::Af, Flag::Of]);
+            } else {
+                self.clobber(&[Flag::Cf, Flag::Af, Flag::Of]);
+            }
         }
         self.write_operand(inst, 0, result)
     }

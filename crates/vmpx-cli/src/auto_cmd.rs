@@ -54,6 +54,11 @@ pub struct Options {
     /// Guard-devirtualization worker threads. `None` uses the machine default (or
     /// `VMPX_GUARD_THREADS`); `batch` sets it so concurrent files divide the cores.
     pub guard_threads: Option<usize>,
+    /// Treat the input as protected even when detection finds no strong evidence
+    /// (same effect as `VMPX_FORCE=1`): process it instead of refusing. For a
+    /// suspected detector false negative (VMProtect 3 with renamed sections +
+    /// dynamic IAT).
+    pub force: bool,
 }
 
 /// Options for the `batch` subcommand.
@@ -1073,14 +1078,20 @@ pub fn run(o: Options) -> Result<(), String> {
     // mangling it. `VMPX_FORCE=1` overrides for a suspected detector false
     // negative.
     if report.verdict == vmpx_detect::DetectionVerdict::NoStrongEvidence
+        && !o.force
         && std::env::var_os("VMPX_FORCE").is_none()
     {
         log.warn(
             "no strong VMProtect evidence -- refusing to strip sections or relocate \
              the entry (that would corrupt a clean PE). Nothing to devirtualize; \
-             set VMPX_FORCE=1 to process anyway.",
+             pass --force (or set VMPX_FORCE=1) to process anyway.",
         );
         return Err("not a VMProtect image (NoStrongEvidence); nothing to devirtualize".to_owned());
+    }
+    let forced_protection = report.verdict == vmpx_detect::DetectionVerdict::NoStrongEvidence
+        && (o.force || std::env::var_os("VMPX_FORCE").is_some());
+    if forced_protection {
+        log.warn("--force: processing as protected despite NoStrongEvidence verdict");
     }
 
     // --- auto settings ---

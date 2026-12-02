@@ -124,6 +124,7 @@ pub(crate) fn bootstrap_global_table(
     bootstrap
         .codec
         .table
+        .as_ref()
         .and_then(|table| table.table_base)
         .zip(bootstrap.table_register)
         .map(|(base, register)| GlobalTableBase { register, base })

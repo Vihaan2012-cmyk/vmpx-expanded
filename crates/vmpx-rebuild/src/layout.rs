@@ -70,6 +70,11 @@ pub struct RelayoutReport {
     pub size_of_headers: u32,
     pub sections: Vec<SectionLayout>,
     pub zero_fill_sections: usize,
+    /// A protected image's Authenticode signature is already invalid (it was
+    /// signed before protection, and relayout moves its sections anyway), and
+    /// the certificate table lives outside every section, so relayout drops it:
+    /// the directory entry is zeroed and the trailing bytes are not re-emitted.
+    pub dropped_security_directory: bool,
 }
 
 /// Rewrites an RVA-layout image into a conventional file layout.
@@ -116,9 +121,10 @@ pub fn relayout_conventional(input: &[u8]) -> Result<(Vec<u8>, RelayoutReport), 
             max: MAX_SECTIONS,
         });
     }
-    if pe.directory(IMAGE_DIRECTORY_ENTRY_SECURITY).is_some() {
-        return Err(LayoutError::SecurityDirectoryPresent);
-    }
+    // The certificate table is not relocatable, but a relaid-out image can never
+    // carry a valid signature anyway (the sections move). Drop it rather than
+    // refuse: zero the directory entry below and never re-emit the trailing bytes.
+    let dropped_security_directory = pe.directory(IMAGE_DIRECTORY_ENTRY_SECURITY).is_some();
 
     let headers_end = section_table_end(&pe)?;
     let size_of_headers = align_u32(
@@ -263,6 +269,28 @@ pub fn relayout_conventional(input: &[u8]) -> Result<(Vec<u8>, RelayoutReport), 
         size_of_headers,
         "SizeOfHeaders",
     )?;
+
+    if dropped_security_directory {
+        // PE32+ data directory starts at optional-header offset 112; the security
+        // entry is index 4 (offset 112 + 4*8 = 144). Zero its RVA and size so the
+        // loader, the reparse below, and validate_for_loader see no certificate.
+        let security_entry = optional_offset
+            .checked_add(144)
+            .ok_or(LayoutError::Overflow {
+                what: "security-directory entry offset",
+            })?;
+        write_u32(&mut output, security_entry, 0, "security-directory RVA")?;
+        write_u32(
+            &mut output,
+            security_entry
+                .checked_add(4)
+                .ok_or(LayoutError::Overflow {
+                    what: "security-directory size offset",
+                })?,
+            0,
+            "security-directory size",
+        )?;
+    }
 
     let section_table_offset = optional_offset
         .checked_add(u64::from(pe.coff.size_of_optional_header))
@@ -414,6 +442,7 @@ pub fn relayout_conventional(input: &[u8]) -> Result<(Vec<u8>, RelayoutReport), 
             size_of_headers,
             sections: layouts,
             zero_fill_sections,
+            dropped_security_directory,
         },
     ))
 }

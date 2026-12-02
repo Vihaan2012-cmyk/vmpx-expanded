@@ -392,6 +392,27 @@ impl ConcreteBootstrapMachine {
     }
 }
 
+/// Builds a bootstrap trace, preferring the linear direct-jump trace. When it
+/// stalls before a register-indirect dispatch (a data-dependent decode loop the
+/// linear walker cannot execute) and the semantic fallback is enabled, run the
+/// loop semantically to the dispatch instead. The semantic trace follows computed
+/// arms and breaks loops after one iteration, so it is a labelled fallback.
+fn bootstrap_trace(
+    pe: &PeImage<'_>,
+    start: Rva,
+    limits: DirectJumpTraceLimits,
+) -> Result<vmpx_disasm::DirectJumpTrace, BootstrapRecoveryError> {
+    let linear = trace_direct_jump_fragments(pe, start, limits)?;
+    if terminal_handler_register(&linear).is_none()
+        && crate::semantic_bootstrap::semantic_bootstrap_enabled()
+        && let Some(semantic) = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, start, 200_000)
+        && terminal_handler_register(&semantic).is_some()
+    {
+        return Ok(semantic);
+    }
+    Ok(linear)
+}
+
 /// Recognizes the terminal dispatch of a bootstrap trace.
 ///
 /// Protector bootstraps dispatch either with an indirect branch through a
@@ -494,7 +515,7 @@ fn evaluate_initial_state(
     let call_target = entry
         .call_target
         .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
-    let trace = trace_direct_jump_fragments(pe, call_target, limits)?;
+    let trace = bootstrap_trace(pe, call_target, limits)?;
     let mut machine = ConcreteBootstrapMachine::new(seed);
     let mut reached_load = false;
     for decoded in trace.instructions() {
@@ -585,7 +606,7 @@ pub fn recover_bootstrap_dispatch(
         .call_target
         .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
     let dispatch_trace_start = entry.bootstrap_rva.unwrap_or(call_target);
-    let trace = trace_direct_jump_fragments(pe, dispatch_trace_start, limits)?;
+    let trace = bootstrap_trace(pe, dispatch_trace_start, limits)?;
     let Some(handler) = terminal_handler_register(&trace) else {
         return Ok((
             BootstrapDispatchReport {
@@ -621,7 +642,7 @@ pub fn recover_bootstrap_dispatch(
             {
                 let candidate_start =
                     role_trace_start(&trace, vip, rolling_key, bytecode_direction);
-                let candidate_trace = trace_direct_jump_fragments(pe, candidate_start, limits)?;
+                let candidate_trace = bootstrap_trace(pe, candidate_start, limits)?;
                 let slice = backward_slice_handler_trace(
                     &candidate_trace,
                     &HandlerSliceConfig {
@@ -638,7 +659,7 @@ pub fn recover_bootstrap_dispatch(
                     RegisterDispatchProofLimits::default(),
                 )?;
                 for candidate in extraction.candidates {
-                    let table = candidate.codec.table;
+                    let table = candidate.codec.table.as_ref();
                     let handler_override = table.and_then(|table| table.table_base);
                     let mut initial_state = match evaluate_initial_state(
                         pe,
@@ -776,6 +797,14 @@ pub fn recover_bootstrap_dispatch(
     // assignment (VMProtect's mutation-saturated decode), consult the installed
     // symbolic recovery to surface the MBA-folded decode codec for the operator.
     // Unproven (follows opaque-predicate arms); a diagnostic only, never a proof.
+    // Semantic-codec diagnostic: when the pattern-matcher models no codec for a
+    // recognized dispatch (e.g. this self-VM's keyed self-indexed table load),
+    // report the executed decode so the operator sees the real codec shape.
+    if recovered.is_empty() && crate::semantic_bootstrap::semantic_bootstrap_enabled() {
+        if let Some(summary) = crate::semantic_bootstrap::semantic_codec_summary(&trace, handler) {
+            diagnostics.push(format!("semantic-codec (executed decode): {summary}"));
+        }
+    }
     if recovered.is_empty() && crate::symbolic_hook::symbolic_decode_enabled() {
         let key_candidates: Vec<Register> =
             X64_GPRS.into_iter().filter(|register| *register != handler).collect();
@@ -785,6 +814,15 @@ pub fn recover_bootstrap_dispatch(
             diagnostics.push(format!(
                 "symbolic-decode fallback recovered a candidate decode codec (unproven): {codec:?}"
             ));
+        }
+    }
+    if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+        eprintln!(
+            "[bootstrap-debug] handler={handler:?} recovered={} rejected={rejected}",
+            recovered.len()
+        );
+        for s in rejection_samples.iter().take(12) {
+            eprintln!("[bootstrap-debug] reject: {s}");
         }
     }
     let selected = (recovered.len() == 1).then(|| recovered.remove(0));

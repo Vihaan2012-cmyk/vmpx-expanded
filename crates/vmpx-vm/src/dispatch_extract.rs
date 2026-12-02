@@ -1185,6 +1185,7 @@ fn attempt_table_indexed_candidate(
                 entry_width,
                 stride,
                 table_base: handler_rebase,
+                keyed: None,
             }),
         },
         confidence: 100,
@@ -2402,7 +2403,7 @@ mod tests {
         let [candidate] = report.candidates.as_slice() else {
             panic!("expected one table-indexed candidate: {report:?}");
         };
-        let table = candidate.codec.table.expect("table-indexed dispatch");
+        let table = candidate.codec.table.as_ref().expect("table-indexed dispatch");
         assert_eq!(table.opcode_width, BitWidth::W8);
         assert_eq!(table.entry_width, BitWidth::W32);
         assert_eq!(table.stride, 4);

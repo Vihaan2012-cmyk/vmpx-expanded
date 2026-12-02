@@ -85,6 +85,14 @@ pub(crate) struct Options {
     pub dialect: String,
     /// Fold level: "named" (default) or "proven".
     pub fold: String,
+    /// RECOMPILABLE path: faithful in-order x86->C translation.
+    pub emit_direct: bool,
+    /// Max functions in the direct-recompile call-closure.
+    pub closure_limit: usize,
+    /// Dynamic assist: detonate in the contained emulator to capture the concrete
+    /// VIP after VM_ENTER and seed it for entries whose VIP static recovery can't
+    /// resolve (the VMP3 stack-switch / register-init case).
+    pub dynamic: bool,
 }
 
 /// Import slots from the image's own import directory, so the decompiler can
@@ -139,6 +147,13 @@ fn go(o: &Options) -> Result<()> {
     let bytes = std::fs::read(&o.input).context("read input")?;
     if o.native {
         return native(o, &bytes);
+    }
+    // Dynamic assist: run the contained software emulator to capture the concrete
+    // VIP after VM_ENTER (static can't resolve the VIP in rdi when the VM switches
+    // stacks / inits registers from stack slots), and seed it so register-pushing
+    // entry stubs whose VIP static analysis leaves as `None` get a concrete start.
+    if o.dynamic {
+        seed_from_detonation(&o.input, &bytes);
     }
     let mapped = crate::equiv_gate::load_pe(&bytes)?;
     let pe = PeImage::parse(&mapped).context("image failed reparse")?;
@@ -454,6 +469,55 @@ fn print_tree(n: &vmpx_vmlift::RNode, depth: usize) {
 
 fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     let pe = PeImage::parse(bytes).context("not a supported PE")?;
+    // RECOMPILABLE path: faithful in-order x86->C translation of the call-closure.
+    if o.emit_direct {
+        // No --rva seed => whole-exe mode: translate every function in the image.
+        if o.rvas.is_empty() {
+            let opts = vmpx_decompile::direct::DirectOptions {
+                closure_limit: o.closure_limit,
+                all: true,
+                ..Default::default()
+            };
+            match vmpx_decompile::direct::emit_direct(&pe, bytes, 0, opts) {
+                Ok(u) => {
+                    print!("{}", u.text);
+                    let unh = if u.unhandled.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        u.unhandled.iter().cloned().collect::<Vec<_>>().join(",")
+                    };
+                    eprintln!(
+                        "// direct(all): functions={} boundary_stubs={} call_sites={} imports_bound={} data_objects={} unhandled={unh}",
+                        u.functions, u.boundary_stubs, u.call_sites, u.imports_bound, u.data_objects
+                    );
+                }
+                Err(e) => eprintln!("// direct(all): {e}"),
+            }
+            return Ok(());
+        }
+        let opts = vmpx_decompile::direct::DirectOptions {
+            closure_limit: o.closure_limit,
+            ..Default::default()
+        };
+        for rva in &o.rvas {
+            match vmpx_decompile::direct::emit_direct(&pe, bytes, *rva, opts) {
+                Ok(u) => {
+                    print!("{}", u.text);
+                    let unh = if u.unhandled.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        u.unhandled.iter().cloned().collect::<Vec<_>>().join(",")
+                    };
+                    println!(
+                        "// direct: seed={rva:#x} functions={} boundary_stubs={} call_sites={} imports_bound={} data_objects={} unhandled={unh}",
+                        u.functions, u.boundary_stubs, u.call_sites, u.imports_bound, u.data_objects
+                    );
+                }
+                Err(e) => println!("// direct {rva:#x}: {e}"),
+            }
+        }
+        return Ok(());
+    }
     // Explicit RVAs take precedence over the export scan: decompile exactly
     // those native functions (e.g. the mutated natives that `auto` relocates).
     if !o.rvas.is_empty() {
@@ -465,7 +529,15 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
             // stack-disjoint relaxation lifts blocks PROVEN_FP refuses only on a
             // possible load/store alias (the dominant not-lifted cause on mutated
             // engine code); blocks that use it carry `assumes_stack_disjoint`.
-            let relaxed = CfgOptions { assume_stack_disjoint: true, ..CfgOptions::PROVEN_FP };
+            // Graceful degradation on a may-alias load (honest opaque value) keeps the
+            // block's independent flags, recovering branch conditions the aliasing
+            // refusal would otherwise sink. Sound for the readable decompile: the
+            // roundtrip check compares IR to IR, and the opaque load is self-evident.
+            let relaxed = CfgOptions {
+                assume_stack_disjoint: true,
+                opaque_unprovable_load: true,
+                ..CfgOptions::PROVEN_FP
+            };
             let cfg = match recover_native_cfg_pe_with(&pe, Rva(*rva), relaxed) {
                 Ok(c) => c,
                 Err(e) => {
@@ -516,4 +588,50 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--dynamic`: detonate the input in the contained software emulator to observe
+/// the concrete VIP after VM_ENTER, and set it as the seed override so a VM entry
+/// whose VIP static recovery leaves unresolved (register-pushing stub, stack
+/// switch) can be lifted from the concrete start. Best-effort and Observed-tier:
+/// any failure is logged and leaves static recovery unchanged.
+fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8]) {
+    let Ok(input_pe) = PeImage::parse(bytes) else {
+        eprintln!("// [dynamic] input PE parse failed; skipping detonation seed");
+        return;
+    };
+    let mut warns = Vec::new();
+    let export_reference =
+        crate::clean::dynamic_export_reference(&input_path.display().to_string(), &mut warns);
+    let base = vmpx_emulate::DetonateOptions::default();
+    let max_steps = std::env::var("VMPX_DYNAMIC_MAXSTEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(base.max_steps);
+    let opts = vmpx_emulate::DetonateOptions {
+        export_reference,
+        max_steps,
+        vm_discover: true,
+        ..base
+    };
+    match vmpx_emulate::detonate(&input_pe, &opts) {
+        Ok(result) => match result.observed.branch_targets.first().map(|bt| bt.site_vip) {
+            Some(vip) => {
+                eprintln!(
+                    "// [dynamic] seeding VIP {vip:#x} ({} edges, {} discovered VMs, {} steps)",
+                    result.observed.branch_targets.len(),
+                    result.discovered.len(),
+                    result.steps,
+                );
+                crate::decoded_splice::set_seed_override(Some(vip));
+            }
+            None => eprintln!(
+                "// [dynamic] no VM dispatch observed to seed (steps={}, stop={:?}, discovered={})",
+                result.steps,
+                result.stop,
+                result.discovered.len(),
+            ),
+        },
+        Err(e) => eprintln!("// [dynamic] detonation could not start: {e:?}"),
+    }
 }

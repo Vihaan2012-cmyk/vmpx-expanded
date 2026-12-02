@@ -131,7 +131,7 @@ impl<A: Algebra> Lifter<'_, A> {
         Self::xmm_idx(inst.op_register(0))
     }
 
-    fn set_xmm(&mut self, idx: usize, lo: A::Expr, hi: A::Expr) {
+    pub(super) fn set_xmm(&mut self, idx: usize, lo: A::Expr, hi: A::Expr) {
         self.xmm[idx] = (lo, hi);
         self.xmm_written.insert(u8::try_from(idx).unwrap_or(u8::MAX));
     }

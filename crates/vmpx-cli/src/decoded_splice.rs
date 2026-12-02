@@ -337,6 +337,14 @@ pub(crate) fn with_seed_override<R>(seed: Option<u64>, f: impl FnOnce() -> R) ->
     result
 }
 
+/// Persistently set the seed override for this thread (used by `decompile
+/// --dynamic`: the concrete VIP captured from the contained emulator seeds a
+/// register-pushing VM entry whose VIP static analysis cannot resolve — exactly
+/// the "VIP in rdi only known after VM_ENTER" case). `None` clears it.
+pub(crate) fn set_seed_override(seed: Option<u64>) {
+    SEED_OVERRIDE.set(seed);
+}
+
 pub(crate) fn with_entry_input<R>(
     pe: &PeImage<'_>,
     rva: Rva,

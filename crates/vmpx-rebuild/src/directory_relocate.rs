@@ -704,7 +704,12 @@ pub fn rebuild_tls_directory(
     let word = |offset: usize| {
         u32::from_le_bytes(header[offset..offset + 4].try_into().expect("4 bytes"))
     };
+    // A null VA (0) is a genuinely absent field, not a pointer below the base:
+    // an image can declare TLS with no raw-data template and/or no callbacks.
     let to_rva = |va: u64| -> Result<Rva, DirectoryRelocateError> {
+        if va == 0 {
+            return Ok(Rva(0));
+        }
         va.checked_sub(image_base)
             .and_then(|rva| u32::try_from(rva).ok())
             .map(Rva)
@@ -722,9 +727,13 @@ pub fn rebuild_tls_directory(
             "TLS raw data ends before it starts".to_owned(),
         ));
     }
-    let raw = at
-        .slice(raw_start, (raw_end.0 - raw_start.0) as usize)?
-        .to_vec();
+    // No template when either bound is null; the rebuild synthesizes an empty one.
+    let raw = if raw_start.0 == 0 || raw_end.0 == 0 {
+        Vec::new()
+    } else {
+        at.slice(raw_start, (raw_end.0 - raw_start.0) as usize)?
+            .to_vec()
+    };
 
     let in_removed = |rva: Rva| {
         at.pe.sections.iter().any(|section| {
@@ -733,22 +742,26 @@ pub fn rebuild_tls_directory(
     };
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    for slot in 0_u32.. {
-        let entry = Rva(callbacks_rva.0.saturating_add(slot.saturating_mul(8)));
-        let value = u64::from_le_bytes(at.slice(entry, 8)?.try_into().expect("8 bytes"));
-        if value == 0 {
-            break;
-        }
-        let target = to_rva(value)?;
-        if in_removed(target) {
-            dropped.push(target);
-        } else {
-            kept.push(value);
-        }
-        if slot > 1024 {
-            return Err(DirectoryRelocateError::Malformed(
-                "TLS callback array is unterminated".to_owned(),
-            ));
+    // A null callback array means no callbacks; walking from RVA 0 would read the
+    // PE header as if it were callback pointers.
+    if callbacks_rva.0 != 0 {
+        for slot in 0_u32.. {
+            let entry = Rva(callbacks_rva.0.saturating_add(slot.saturating_mul(8)));
+            let value = u64::from_le_bytes(at.slice(entry, 8)?.try_into().expect("8 bytes"));
+            if value == 0 {
+                break;
+            }
+            let target = to_rva(value)?;
+            if in_removed(target) {
+                dropped.push(target);
+            } else {
+                kept.push(value);
+            }
+            if slot > 1024 {
+                return Err(DirectoryRelocateError::Malformed(
+                    "TLS callback array is unterminated".to_owned(),
+                ));
+            }
         }
     }
 
@@ -1229,7 +1242,11 @@ pub fn rebuild_all_directories(
             let word = |offset: usize| {
                 u32::from_le_bytes(header[offset..offset + 4].try_into().expect("4 bytes"))
             };
+            // A null VA (0) is an absent TLS field, not a pointer below the base.
             let to_rva = |va: u64| -> Result<Rva, DirectoryRelocateError> {
+                if va == 0 {
+                    return Ok(Rva(0));
+                }
                 va.checked_sub(image_base)
                     .and_then(|rva| u32::try_from(rva).ok())
                     .map(Rva)
@@ -1245,28 +1262,33 @@ pub fn rebuild_all_directories(
                     "TLS raw data ends before it starts".to_owned(),
                 ));
             }
-            let raw = at
-                .slice(raw_start, (raw_end.0 - raw_start.0) as usize)?
-                .to_vec();
+            let raw = if raw_start.0 == 0 || raw_end.0 == 0 {
+                Vec::new()
+            } else {
+                at.slice(raw_start, (raw_end.0 - raw_start.0) as usize)?
+                    .to_vec()
+            };
             let callbacks = to_rva(quad(24))?;
             let (mut kept, mut dropped) = (Vec::new(), Vec::new());
-            for slot in 0_u32.. {
-                let entry = Rva(callbacks.0.saturating_add(slot.saturating_mul(8)));
-                let value =
-                    u64::from_le_bytes(at.slice(entry, 8)?.try_into().expect("8 bytes"));
-                if value == 0 {
-                    break;
-                }
-                let target = to_rva(value)?;
-                if in_removed(target) {
-                    dropped.push(target);
-                } else {
-                    kept.push(value);
-                }
-                if slot > 1024 {
-                    return Err(DirectoryRelocateError::Malformed(
-                        "TLS callback array is unterminated".to_owned(),
-                    ));
+            if callbacks.0 != 0 {
+                for slot in 0_u32.. {
+                    let entry = Rva(callbacks.0.saturating_add(slot.saturating_mul(8)));
+                    let value =
+                        u64::from_le_bytes(at.slice(entry, 8)?.try_into().expect("8 bytes"));
+                    if value == 0 {
+                        break;
+                    }
+                    let target = to_rva(value)?;
+                    if in_removed(target) {
+                        dropped.push(target);
+                    } else {
+                        kept.push(value);
+                    }
+                    if slot > 1024 {
+                        return Err(DirectoryRelocateError::Malformed(
+                            "TLS callback array is unterminated".to_owned(),
+                        ));
+                    }
                 }
             }
             Some((

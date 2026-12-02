@@ -229,7 +229,7 @@ fn stack_check_postlude_reaches_the_proven_dispatch_head() {
     let postlude = candidate.postlude.expect("postlude-reached dispatch");
     assert_ne!(postlude.stack_check_start, candidate.encoded_load);
     assert_eq!(candidate.handler_rebase, Some(Va(TABLE_VA)));
-    let table = candidate.codec.table.expect("table-indexed dispatch");
+    let table = candidate.codec.table.as_ref().expect("table-indexed dispatch");
     assert_eq!(table.table_base, Some(Va(TABLE_VA)));
     assert_eq!(table.stride, 4);
     assert_eq!(report.status, RecoveryStatus::Recovered, "{report:#?}");
@@ -348,7 +348,7 @@ fn stack_check_postlude_with_global_table_base_recovers_unbound() {
         candidate.table_register.is_some(),
         "the table register is recovered for the global binding"
     );
-    let table = candidate.codec.table.expect("table-indexed dispatch");
+    let table = candidate.codec.table.as_ref().expect("table-indexed dispatch");
     assert_eq!(
         table.table_base, None,
         "the table base is left unbound for the bootstrap anchor"

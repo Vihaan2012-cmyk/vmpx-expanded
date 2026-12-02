@@ -924,7 +924,7 @@ pub fn rebuild_dumped_pe(input_path: &str, input: &[u8]) -> Result<DumpPeOutcome
 #[allow(clippy::too_many_lines)]
 #[allow(dead_code)]
 pub fn analyze_clean(input_path: &str, input: &[u8]) -> Result<CleanReport> {
-    analyze_clean_with_image(input_path, input, false, false).map(|(report, _, _)| report)
+    analyze_clean_with_image(input_path, input, false, false, false).map(|(report, _, _)| report)
 }
 
 /// Runs the same analysis and additionally returns the conventional-layout
@@ -942,9 +942,18 @@ pub fn analyze_clean_with_image(
     input: &[u8],
     decoded_lift: bool,
     dynamic: bool,
+    force: bool,
 ) -> Result<(CleanReport, Option<Vec<u8>>, Option<Vec<u8>>)> {
     let input_pe = PeImage::parse(input).context("clean input is not a supported PE")?;
-    let protection = detect_vmprotect(&input_pe);
+    let mut protection = detect_vmprotect(&input_pe);
+    // `--force`: the user asserts the input IS protected even when detection finds
+    // no strong evidence (e.g. VMProtect 3 with renamed sections + dynamic IAT that
+    // evades the signature heuristics). Override the verdict so discovery and the
+    // devirt/experimental pipeline proceed instead of short-circuiting as a
+    // conventional file. Everything downstream still runs on its own evidence.
+    if force && protection.verdict == DetectionVerdict::NoStrongEvidence {
+        protection.verdict = DetectionVerdict::VmprotectLikely;
+    }
     let (mapped, unpack_report) = match protection.image_layout {
         ImageLayout::PackedVirtualSections => {
             let result = unpack_to_mapped_image(input, UnpackLimits::default())?;

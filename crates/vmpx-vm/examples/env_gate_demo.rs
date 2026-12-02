@@ -4,7 +4,7 @@
 // labeled fork entered the CFG, with the code reachable only behind them.
 //
 // Usage: env_gate_demo IMAGE ENTRY_RVA [ENTRY_RVA...]   (hex, e.g. 0x1201a5)
-// env XPL_ENTRY_TIMEOUT_SECS overrides the per-entry wall budget (default 300).
+// env VMPX_ENTRY_TIMEOUT_SECS overrides the per-entry wall budget (default 300).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +19,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let bytes = std::fs::read(&args[1]).expect("read image");
     let pe = PeImage::parse(&bytes).expect("parse image");
-    let secs = std::env::var("XPL_ENTRY_TIMEOUT_SECS")
+    let secs = std::env::var("VMPX_ENTRY_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(300);

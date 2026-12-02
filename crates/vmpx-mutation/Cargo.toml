@@ -17,3 +17,6 @@ workspace = true
 [dev-dependencies]
 # examples only: the relocator writes a rebuilt image.
 vmpx-rebuild = { path = "../vmpx-rebuild" }
+# symbolic_stream example: SMT/MBA opaque-predicate folding.
+vmpx-demutate = { path = "../vmpx-demutate" }
+vmpx-tournament = { path = "../vmpx-tournament" }

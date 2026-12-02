@@ -70,13 +70,18 @@ pub struct DecodedDispatch {
 /// `table_base` is the dispatch anchor; when a native `lea` established it
 /// statically it is recorded here, otherwise the decode uses the dispatch
 /// state's handler as the table base (supplied as a handler anchor).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct TableIndexedDispatch {
     pub opcode_width: BitWidth,
     pub entry_width: BitWidth,
     pub stride: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table_base: Option<Va>,
+    /// Keyed-table-indexed dispatch (VMProtect protecting itself): the table
+    /// entry is transformed with the rolling key before it updates the handler,
+    /// unlike the keyless table dispatch (`None`). See `decode_table_indexed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyed: Option<KeyedTransformCodec>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -307,7 +312,7 @@ impl RelativeDispatchCodec {
         state: RelativeDispatchState,
         direction: BytecodeDirection,
     ) -> Result<DecodedDispatch, BytecodeDecodeError> {
-        if let Some(table) = self.table {
+        if let Some(table) = &self.table {
             return self.decode_table_indexed(pe, state, direction, table);
         }
         let (displacement_address, vip) =
@@ -344,7 +349,7 @@ impl RelativeDispatchCodec {
         pe: &PeImage<'_>,
         state: RelativeDispatchState,
         direction: BytecodeDirection,
-        table: TableIndexedDispatch,
+        table: &TableIndexedDispatch,
     ) -> Result<DecodedDispatch, BytecodeDecodeError> {
         // The opcode byte is the only stream-consuming read; the table entry is
         // static data addressed by the table base, not the VIP.
@@ -367,7 +372,18 @@ impl RelativeDispatchCodec {
                 })?;
         let encoded_entry = read_bytes(pe, entry_address, table.entry_width.bytes())?;
         let entry_value = little_endian_value(&encoded_entry);
-        let signed_displacement = sign_extend_to_i64(entry_value, table.entry_width);
+        // Keyless table dispatch uses the raw entry; a keyed table (VMProtect's
+        // self-protection) transforms the entry with the rolling key first, and
+        // threads the updated key forward.
+        let (displacement_value, rolling_key_after) = match &table.keyed {
+            None => (entry_value, state.rolling_key),
+            Some(codec) => {
+                let decoded = codec.decode(entry_value, state.rolling_key)?;
+                (decoded.decoded, decoded.key_after)
+            }
+        };
+        let displacement_width = table.keyed.as_ref().map_or(table.entry_width, |c| c.width);
+        let signed_displacement = sign_extend_to_i64(displacement_value, displacement_width);
         let handler = table_base
             .checked_add_signed(signed_displacement)
             .ok_or_else(|| BytecodeDecodeError::Address {
@@ -377,11 +393,11 @@ impl RelativeDispatchCodec {
         Ok(DecodedDispatch {
             state_before: state,
             encoded_displacement: encoded_opcode,
-            displacement: entry_value,
+            displacement: displacement_value,
             signed_displacement,
             state_after: RelativeDispatchState {
                 vip,
-                rolling_key: state.rolling_key,
+                rolling_key: rolling_key_after,
                 handler,
             },
         })

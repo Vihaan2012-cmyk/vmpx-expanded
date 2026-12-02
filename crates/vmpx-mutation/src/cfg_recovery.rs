@@ -125,6 +125,11 @@ pub struct CfgOptions {
     /// nothing branches back to the entry). Blocks that used it carry
     /// [`NativeBlock::assumes_stack_disjoint`].
     pub entry_args_disjoint: bool,
+    /// Graceful degradation (see [`vmpx_disasm::LiftOptions::opaque_unprovable_load`]):
+    /// a may-alias load becomes an honest opaque value instead of refusing the block,
+    /// so independent flags/regs (and thus branch conditions) are still recovered.
+    /// Only for the readable decompile; never a consumer that proves x86 equivalence.
+    pub opaque_unprovable_load: bool,
 }
 
 impl CfgOptions {
@@ -135,6 +140,7 @@ impl CfgOptions {
         model_calls: false,
         defer_frame_alias: false,
         entry_args_disjoint: false,
+        opaque_unprovable_load: false,
     };
     /// [`Self::PROVEN`] plus the SSE scalar floating-point slice and call terminators.
     pub const PROVEN_FP: Self = Self {
@@ -143,6 +149,7 @@ impl CfgOptions {
         model_calls: true,
         defer_frame_alias: false,
         entry_args_disjoint: false,
+        opaque_unprovable_load: false,
     };
     /// [`Self::PROVEN_FP`] plus deferred frame-alias obligations; the consumer must
     /// discharge `BlockSemantics::deferred_alias` for every block it executes.
@@ -162,6 +169,7 @@ impl CfgOptions {
         model_calls: false,
         defer_frame_alias: false,
         entry_args_disjoint: false,
+        opaque_unprovable_load: false,
     };
 }
 
@@ -177,6 +185,7 @@ impl From<CfgOptions> for LiftOptions {
             assume_stack_disjoint: o.assume_stack_disjoint,
             model_xmm: o.model_xmm,
             defer_frame_alias: o.defer_frame_alias,
+            opaque_unprovable_load: o.opaque_unprovable_load,
             ..Self::default()
         }
     }
@@ -320,9 +329,19 @@ pub struct CfgLimits {
 
 impl Default for CfgLimits {
     fn default() -> Self {
+        // Env overrides let us probe whether oversized mutated functions can be
+        // recovered + simplified at all (VMPX_CFG_MAX_BLOCKS / VMPX_CFG_MAX_INSNS).
+        let blocks = std::env::var("VMPX_CFG_MAX_BLOCKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let insns = std::env::var("VMPX_CFG_MAX_INSNS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
         Self {
-            max_blocks: 4096,
-            max_instructions: 65_536,
+            max_blocks: blocks,
+            max_instructions: insns,
         }
     }
 }
@@ -538,8 +557,14 @@ pub fn recover_native_cfg_opts(
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
     let mut work = vec![entry];
     leaders.insert(entry);
+    // A devirt tool must never hang: bail on pathological control flow
+    // (branch/cmove-dense dispatch trees) rather than spinning.
+    let deadline = std::time::Instant::now();
 
     while let Some(leader) = work.pop() {
+        if deadline.elapsed().as_secs() >= 25 {
+            return Err(CfgError::LimitExceeded);
+        }
         let mut ip = leader;
         loop {
             if instrs.contains_key(&ip) || bad.contains_key(&ip) {
@@ -598,6 +623,9 @@ pub fn recover_native_cfg_opts(
     let mut blocks = BTreeMap::new();
     let mut edges = Vec::new();
     for &start in &leaders {
+        if deadline.elapsed().as_secs() >= 25 {
+            return Err(CfgError::LimitExceeded);
+        }
         let mut ip = start;
         let mut body = Vec::new();
         let mut terminator = loop {
@@ -695,6 +723,69 @@ pub fn recover_native_cfg_opts(
                 terminator,
             },
         );
+    }
+    // Coalesce single-predecessor fall-through chains: when A falls through to B
+    // and B's only predecessor is A, merge them (re-lift the combined instruction
+    // range). This lands a compare and its branch in one block, recovering
+    // conditions that were otherwise split across the edge (the opaque-condition
+    // cause). Only accepted when the merged lift still succeeds, so it never
+    // regresses a block that lifted on its own.
+    let mut tried: BTreeSet<(u64, u64)> = BTreeSet::new();
+    loop {
+        let mut preds: BTreeMap<u64, usize> = BTreeMap::new();
+        for (_, t, _) in &edges {
+            *preds.entry(*t).or_default() += 1;
+        }
+        let mut pick = None;
+        for (a, blk) in &blocks {
+            if let Terminator::FallThrough(b) = blk.terminator {
+                if b != entry && b != *a && blocks.contains_key(&b)
+                    && preds.get(&b) == Some(&1) && !tried.contains(&(*a, b))
+                {
+                    pick = Some((*a, b));
+                    break;
+                }
+            }
+        }
+        let Some((a, b)) = pick else { break };
+        tried.insert((a, b));
+        let bend = blocks[&b].end;
+        let mut body: Vec<Instruction> = Vec::new();
+        let mut ip = a;
+        while ip < bend {
+            let Some(ins) = instrs.get(&ip) else { break };
+            body.push(*ins);
+            ip = ins.next_ip();
+        }
+        let mut lift_options: LiftOptions = options.into();
+        lift_options.entry_args_disjoint_from_frame =
+            options.entry_args_disjoint && a == entry && !entry_is_branch_target;
+        let (semantics, body_refusal) = match lift_block_with(&VmAlgebra, &body, lift_options) {
+            Ok(sem) => (Some(sem), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        if semantics.is_none() {
+            continue; // don't regress a chain whose merge the lifter can't model
+        }
+        let bterm = blocks[&b].terminator.clone();
+        blocks.remove(&b);
+        edges.retain(|(s, _, _)| *s != a && *s != b);
+        match &bterm {
+            Terminator::FallThrough(t) => edges.push((a, *t, EdgeKind::FallThrough)),
+            Terminator::Jump(t) => edges.push((a, *t, EdgeKind::Jump)),
+            Terminator::CondJump { taken, not_taken, .. } => {
+                edges.push((a, *taken, EdgeKind::Taken));
+                edges.push((a, *not_taken, EdgeKind::NotTaken));
+            }
+            Terminator::Call { next, .. } => edges.push((a, *next, EdgeKind::FallThrough)),
+            Terminator::Return | Terminator::TailCall { .. } | Terminator::Unsupported(_) => {}
+        }
+        let blk = blocks.get_mut(&a).expect("merged block");
+        blk.end = bend;
+        blk.assumes_stack_disjoint = semantics.as_ref().is_some_and(|s| s.assumes_stack_disjoint);
+        blk.semantics = semantics;
+        blk.body_refusal = body_refusal;
+        blk.terminator = bterm;
     }
     let assumes_stack_disjoint = blocks.values().any(|b| b.assumes_stack_disjoint);
     Ok(NativeCfg {

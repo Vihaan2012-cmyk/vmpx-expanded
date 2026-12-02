@@ -1,0 +1,744 @@
+//! Semantic bootstrap trace: concretely execute a VM-entry bootstrap (registers +
+//! accurate flags + image-backed bytecode reads) through its decode/decrypt LOOP to
+//! the register-indirect dispatch, which the linear [`DirectJumpTrace`] cannot do
+//! (it stalls at the data-dependent loop predicate). The decode loop's counter is
+//! runtime state, so rather than require it, this breaks any loop after ONE
+//! iteration: at a branch whose flag-decided arm re-enters an already-executed
+//! instruction, it takes the exit arm. The recorded instruction sequence reaches the
+//! `jmp reg` / `push reg; ret` dispatch, which the existing role recovery consumes.
+//!
+//! Gated: only consulted as a fallback when the linear trace does not terminate in a
+//! register-indirect branch (see `recover_bootstrap_dispatch`).
+use std::collections::{HashMap, HashSet};
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use vmpx_disasm::{
+    DecodedInstruction, DirectJumpFragment, DirectJumpTrace, DirectJumpTraceStop,
+    DirectJumpTraceStopKind,
+};
+use vmpx_pe::{PeImage, Rva, Va};
+
+/// Opt-in gate: the semantic bootstrap trace follows computed arms and breaks
+/// loops, so it is a labelled fallback, not a proof. Enabled with
+/// `VMPX_SEMANTIC_BOOTSTRAP=1`.
+pub(crate) fn semantic_bootstrap_enabled() -> bool {
+    std::env::var("VMPX_SEMANTIC_BOOTSTRAP").is_ok_and(|v| v == "1")
+}
+
+/// A `cmovcc` (conditional move) of any condition.
+fn is_cmov(m: Mnemonic) -> bool {
+    format!("{m:?}").starts_with("Cmov")
+}
+/// A `setcc` (set byte on condition) of any condition.
+fn is_setcc(m: Mnemonic) -> bool {
+    let n = format!("{m:?}");
+    n.starts_with("Set") && n != "Setssbsy"
+}
+
+/// Recover a readable description of the dispatch codec by data-flow over the
+/// semantic trace: the single update to the handler register, the delta register
+/// it adds, and the chain of ops decoding that delta back to the VIP-indexed
+/// bytecode load. This is concrete and sound (it reports the executed decode),
+/// surfaced as an operator diagnostic when the pattern-matcher models no codec.
+pub(crate) fn semantic_codec_summary(trace: &DirectJumpTrace, handler: Register) -> Option<String> {
+    use iced_x86::{InstructionInfoFactory, OpAccess};
+    let ins: Vec<&DecodedInstruction> = trace.instructions().collect();
+    let mut factory = InstructionInfoFactory::new();
+    let writes = |fac: &mut InstructionInfoFactory, di: &DecodedInstruction, r: Register| {
+        fac.info(&di.instruction).used_registers().iter().any(|u| {
+            u.register().full_register() == r.full_register()
+                && matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite)
+        })
+    };
+    // last write to the handler register = the dispatch update.
+    let upd_idx = (0..ins.len()).rev().find(|&i| writes(&mut factory, ins[i], handler))?;
+    let upd = &ins[upd_idx].instruction;
+    // the delta register is the handler update's source register operand.
+    let delta = (0..upd.op_count())
+        .find(|&o| upd.op_kind(o) == OpKind::Register && upd.op_register(o).full_register() != handler.full_register())
+        .map(|o| upd.op_register(o).full_register())?;
+    // walk back collecting ops that write the delta, stopping after the one that
+    // reads memory (the VIP-indexed encoded load).
+    let mut chain: Vec<String> = Vec::new();
+    let mut load_site = None;
+    for i in (0..upd_idx).rev() {
+        if writes(&mut factory, ins[i], delta) {
+            let di = ins[i];
+            chain.push(format!("{:#x}: {}", di.va.0, di.instruction));
+            let reads_mem = (0..di.instruction.op_count())
+                .any(|o| di.instruction.op_kind(o) == OpKind::Memory);
+            if reads_mem {
+                load_site = Some(di.va.0);
+                break;
+            }
+        }
+    }
+    chain.reverse();
+    let load = load_site?;
+    Some(format!(
+        "dispatch: {handler:?} += {delta:?} via `{}`; delta decoded from VIP-indexed load @{:#x}:\n    {}",
+        upd.to_string(),
+        load,
+        chain.join("\n    ")
+    ))
+}
+
+fn mask(bytes: u32) -> u64 {
+    if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 }
+}
+fn msb(bytes: u32) -> u64 {
+    1u64 << (bytes * 8 - 1)
+}
+
+struct Exec<'a> {
+    pe: &'a PeImage<'a>,
+    regs: HashMap<Register, u64>,
+    scratch: HashMap<u64, u8>,
+    rsp: u64,
+    rip: u64,
+    cf: bool,
+    zf: bool,
+    sf: bool,
+    of: bool,
+    pf: bool,
+}
+
+impl<'a> Exec<'a> {
+    fn new(pe: &'a PeImage<'a>, entry_va: u64) -> Self {
+        Exec {
+            pe,
+            regs: HashMap::new(),
+            scratch: HashMap::new(),
+            rsp: 0x7000_0000,
+            rip: entry_va,
+            cf: false,
+            zf: false,
+            sf: false,
+            of: false,
+            pf: false,
+        }
+    }
+
+    fn image_read(&self, va: u64, size: u32) -> Option<u64> {
+        let rva = self.pe.optional.image_base.checked_rva_of(Va(va))?;
+        let off = usize::try_from(self.pe.rva_to_file_offset(rva).ok()?.0).ok()?;
+        let data = self.pe.data();
+        let mut v = 0u64;
+        for i in 0..size as usize {
+            v |= u64::from(*data.get(off + i)?) << (i * 8);
+        }
+        Some(v)
+    }
+    fn read_mem(&self, va: u64, size: u32) -> u64 {
+        if let Some(v) = self.image_read(va, size) {
+            return v;
+        }
+        let mut v = 0u64;
+        for i in 0..u64::from(size) {
+            v |= u64::from(*self.scratch.get(&(va + i)).unwrap_or(&0)) << (i * 8);
+        }
+        v
+    }
+    fn write_mem(&mut self, va: u64, size: u32, val: u64) {
+        for i in 0..u64::from(size) {
+            self.scratch
+                .insert(va + i, u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
+        }
+    }
+
+    fn reg(&self, r: Register) -> u64 {
+        if r == Register::None {
+            return 0;
+        }
+        let full = r.full_register();
+        if full == Register::RSP {
+            return self.rsp;
+        }
+        let v = *self.regs.get(&full).unwrap_or(&0);
+        let shift = u64::from(matches!(
+            r,
+            Register::AH | Register::BH | Register::CH | Register::DH
+        )) * 8;
+        (v >> shift) & mask(u32::try_from(r.size()).unwrap_or(8))
+    }
+    fn set_reg(&mut self, r: Register, val: u64) {
+        let full = r.full_register();
+        if full == Register::RSP {
+            self.rsp = val;
+            return;
+        }
+        let sz = u32::try_from(r.size()).unwrap_or(8);
+        if sz >= 4 {
+            self.regs.insert(full, val & mask(sz));
+        } else {
+            let shift = if matches!(r, Register::AH | Register::BH | Register::CH | Register::DH) {
+                8
+            } else {
+                0
+            };
+            let lane = mask(sz) << shift;
+            let prev = *self.regs.get(&full).unwrap_or(&0);
+            self.regs.insert(full, (prev & !lane) | ((val << shift) & lane));
+        }
+    }
+
+    fn ea(&self, ins: &Instruction) -> u64 {
+        if ins.is_ip_rel_memory_operand() {
+            return ins.ip_rel_memory_address();
+        }
+        let base = self.reg(ins.memory_base());
+        let idx = self
+            .reg(ins.memory_index())
+            .wrapping_mul(u64::from(ins.memory_index_scale()));
+        base.wrapping_add(idx).wrapping_add(ins.memory_displacement64())
+    }
+    fn src(&self, ins: &Instruction, op: u32) -> u64 {
+        match ins.op_kind(op) {
+            OpKind::Register => self.reg(ins.op_register(op)),
+            OpKind::Memory => {
+                self.read_mem(self.ea(ins), u32::try_from(ins.memory_size().size()).unwrap_or(8))
+            }
+            OpKind::Immediate8 => u64::from(ins.immediate8()),
+            OpKind::Immediate8to16 => u64::from(ins.immediate8to16().cast_unsigned()),
+            OpKind::Immediate8to32 => u64::from(ins.immediate8to32().cast_unsigned()),
+            OpKind::Immediate8to64 => ins.immediate8to64().cast_unsigned(),
+            OpKind::Immediate16 => u64::from(ins.immediate16()),
+            OpKind::Immediate32 => u64::from(ins.immediate32()),
+            OpKind::Immediate32to64 => ins.immediate32to64().cast_unsigned(),
+            OpKind::Immediate64 => ins.immediate64(),
+            _ => 0,
+        }
+    }
+    fn op_size(&self, ins: &Instruction, op: u32) -> u32 {
+        match ins.op_kind(op) {
+            OpKind::Register => u32::try_from(ins.op_register(op).size()).unwrap_or(8),
+            OpKind::Memory => u32::try_from(ins.memory_size().size()).unwrap_or(8),
+            _ => 8,
+        }
+    }
+    fn store0(&mut self, ins: &Instruction, val: u64) {
+        match ins.op_kind(0) {
+            OpKind::Register => self.set_reg(ins.op_register(0), val),
+            OpKind::Memory => {
+                let a = self.ea(ins);
+                let s = u32::try_from(ins.memory_size().size()).unwrap_or(8);
+                self.write_mem(a, s, val);
+            }
+            _ => {}
+        }
+    }
+    fn set_pzs(&mut self, r: u64, sz: u32) {
+        self.zf = (r & mask(sz)) == 0;
+        self.sf = (r & msb(sz)) != 0;
+        self.pf = ((r & 0xff).count_ones() % 2) == 0;
+    }
+
+    /// Execute `ins` for its data effect (control flow handled by the driver).
+    #[allow(clippy::too_many_lines)]
+    fn exec_data(&mut self, ins: &Instruction, next: u64) {
+        let m = ins.mnemonic();
+        let sz = self.op_size(ins, 0);
+        match m {
+            Mnemonic::Mov => {
+                let v = self.src(ins, 1);
+                self.store0(ins, v);
+            }
+            Mnemonic::Movzx => {
+                let v = self.src(ins, 1) & mask(self.op_size(ins, 1));
+                self.store0(ins, v);
+            }
+            Mnemonic::Movsx | Mnemonic::Movsxd => {
+                let ssz = self.op_size(ins, 1);
+                let v = self.src(ins, 1);
+                let s = if v & msb(ssz) != 0 { v | !mask(ssz) } else { v & mask(ssz) };
+                self.store0(ins, s);
+            }
+            Mnemonic::Lea => {
+                let a = self.ea(ins);
+                self.set_reg(ins.op_register(0), a);
+            }
+            Mnemonic::Push => {
+                let v = self.src(ins, 0);
+                self.rsp = self.rsp.wrapping_sub(8);
+                let r = self.rsp;
+                self.write_mem(r, 8, v);
+            }
+            Mnemonic::Pop => {
+                let r = self.rsp;
+                let v = self.read_mem(r, 8);
+                self.rsp = self.rsp.wrapping_add(8);
+                self.store0(ins, v);
+            }
+            Mnemonic::Pushfq => {
+                self.rsp = self.rsp.wrapping_sub(8);
+                let f = self.pack_flags();
+                let r = self.rsp;
+                self.write_mem(r, 8, f);
+            }
+            Mnemonic::Popfq => {
+                let r = self.rsp;
+                let f = self.read_mem(r, 8);
+                self.rsp = self.rsp.wrapping_add(8);
+                self.unpack_flags(f);
+            }
+            Mnemonic::Add | Mnemonic::Adc => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                let c = u64::from(m == Mnemonic::Adc && self.cf);
+                let r = a.wrapping_add(b).wrapping_add(c);
+                self.cf = (r & mask(sz)) < (a & mask(sz)) || (c == 1 && (b & mask(sz)) == mask(sz));
+                self.of = ((!(a ^ b)) & (a ^ r) & msb(sz)) != 0;
+                self.set_pzs(r, sz);
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Sub | Mnemonic::Sbb | Mnemonic::Cmp => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                let c = u64::from(m == Mnemonic::Sbb && self.cf);
+                let r = a.wrapping_sub(b).wrapping_sub(c);
+                self.cf = (a & mask(sz)) < (b & mask(sz)).wrapping_add(c);
+                self.of = ((a ^ b) & (a ^ r) & msb(sz)) != 0;
+                self.set_pzs(r, sz);
+                if m != Mnemonic::Cmp {
+                    self.store0(ins, r & mask(sz));
+                }
+            }
+            Mnemonic::And | Mnemonic::Or | Mnemonic::Xor | Mnemonic::Test => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                let r = match m {
+                    Mnemonic::And | Mnemonic::Test => a & b,
+                    Mnemonic::Or => a | b,
+                    _ => a ^ b,
+                };
+                self.cf = false;
+                self.of = false;
+                self.set_pzs(r, sz);
+                if m != Mnemonic::Test {
+                    self.store0(ins, r & mask(sz));
+                }
+            }
+            Mnemonic::Not => {
+                let a = self.src(ins, 0);
+                self.store0(ins, !a & mask(sz));
+            }
+            Mnemonic::Neg => {
+                let a = self.src(ins, 0);
+                let r = 0u64.wrapping_sub(a);
+                self.cf = (a & mask(sz)) != 0;
+                self.of = (a & r & msb(sz)) != 0;
+                self.set_pzs(r, sz);
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Inc => {
+                let a = self.src(ins, 0);
+                let r = a.wrapping_add(1);
+                self.of = ((!(a ^ 1)) & (a ^ r) & msb(sz)) != 0;
+                self.set_pzs(r, sz);
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Dec => {
+                let a = self.src(ins, 0);
+                let r = a.wrapping_sub(1);
+                self.of = ((a ^ 1) & (a ^ r) & msb(sz)) != 0;
+                self.set_pzs(r, sz);
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Bswap => {
+                let a = self.reg(ins.op_register(0));
+                let v = if sz == 4 {
+                    u64::from(u32::try_from(a & u64::from(u32::MAX)).unwrap_or(0).swap_bytes())
+                } else {
+                    a.swap_bytes()
+                };
+                self.set_reg(ins.op_register(0), v);
+            }
+            Mnemonic::Rol | Mnemonic::Ror => {
+                let a = self.src(ins, 0) & mask(sz);
+                let bits = sz * 8;
+                let n = u32::try_from(self.src(ins, 1) & if bits == 64 { 63u64 } else { 31u64 })
+                    .unwrap_or(0);
+                let v = if n == 0 {
+                    a
+                } else if m == Mnemonic::Rol {
+                    ((a << n) | (a >> (bits - n))) & mask(sz)
+                } else {
+                    ((a >> n) | (a << (bits - n))) & mask(sz)
+                };
+                if n > 0 {
+                    self.cf = if m == Mnemonic::Rol { v & 1 != 0 } else { v & msb(sz) != 0 };
+                }
+                self.store0(ins, v);
+            }
+            Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar => {
+                let a = self.src(ins, 0) & mask(sz);
+                let bits = sz * 8;
+                let n = u32::try_from(self.src(ins, 1) & if bits == 64 { 63u64 } else { 31u64 })
+                    .unwrap_or(0);
+                let v = match m {
+                    Mnemonic::Shl | Mnemonic::Sal => (a << n) & mask(sz),
+                    Mnemonic::Shr => a >> n,
+                    _ => {
+                        let s = if a & msb(sz) != 0 { a | !mask(sz) } else { a };
+                        (((s as i64) >> n) as u64) & mask(sz)
+                    }
+                };
+                if n > 0 && n <= bits {
+                    self.cf = match m {
+                        Mnemonic::Shl | Mnemonic::Sal => (a >> (bits - n)) & 1 != 0,
+                        _ => (a >> (n - 1)) & 1 != 0,
+                    };
+                }
+                self.set_pzs(v, sz);
+                self.store0(ins, v);
+            }
+            Mnemonic::Bt => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1) & 63;
+                self.cf = (a >> b) & 1 != 0;
+            }
+            Mnemonic::Xadd => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                let r = a.wrapping_add(b);
+                self.cf = (r & mask(sz)) < (a & mask(sz));
+                self.set_pzs(r, sz);
+                let s = ins.op_register(1);
+                self.set_reg(s, a & mask(sz));
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1) & u64::from(sz * 8 - 1);
+                self.cf = (a >> b) & 1 != 0;
+                let bit = 1u64 << b;
+                let r = match m {
+                    Mnemonic::Bts => a | bit,
+                    Mnemonic::Btr => a & !bit,
+                    _ => a ^ bit,
+                };
+                self.store0(ins, r & mask(sz));
+            }
+            Mnemonic::Xchg => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                self.store0(ins, b);
+                // op1 is a register (xchg r/m, r): write a back to it.
+                if ins.op_kind(1) == OpKind::Register {
+                    self.set_reg(ins.op_register(1), a & mask(self.op_size(ins, 1)));
+                }
+            }
+            Mnemonic::Mul | Mnemonic::Imul if ins.op_count() == 3 => {
+                // imul r, r/m, imm
+                let b = self.src(ins, 1);
+                let c = self.src(ins, 2);
+                self.store0(ins, b.wrapping_mul(c) & mask(sz));
+            }
+            Mnemonic::Imul if ins.op_count() == 2 => {
+                let a = self.src(ins, 0);
+                let b = self.src(ins, 1);
+                self.store0(ins, a.wrapping_mul(b) & mask(sz));
+            }
+            Mnemonic::Stc => self.cf = true,
+            Mnemonic::Clc => self.cf = false,
+            Mnemonic::Cmc => self.cf = !self.cf,
+            // conditional move / set-byte: decode via the instruction's own CC.
+            _ if is_cmov(m) => {
+                if self.cond(ins.condition_code()) {
+                    let v = self.src(ins, 1);
+                    self.store0(ins, v & mask(sz));
+                }
+            }
+            _ if is_setcc(m) => {
+                let v = u64::from(self.cond(ins.condition_code()));
+                self.store0(ins, v);
+            }
+            Mnemonic::Call => {
+                // position-independence `call $+5`: push the return address.
+                self.rsp = self.rsp.wrapping_sub(8);
+                let r = self.rsp;
+                self.write_mem(r, 8, next);
+            }
+            _ => { /* unmodeled: best-effort no-op on data */ }
+        }
+    }
+
+    fn cond(&self, c: iced_x86::ConditionCode) -> bool {
+        use iced_x86::ConditionCode as C;
+        match c {
+            C::b => self.cf,
+            C::ae => !self.cf,
+            C::e => self.zf,
+            C::ne => !self.zf,
+            C::be => self.cf || self.zf,
+            C::a => !self.cf && !self.zf,
+            C::s => self.sf,
+            C::ns => !self.sf,
+            C::p => self.pf,
+            C::np => !self.pf,
+            C::l => self.sf != self.of,
+            C::ge => self.sf == self.of,
+            C::le => self.zf || (self.sf != self.of),
+            C::g => !self.zf && (self.sf == self.of),
+            C::o => self.of,
+            C::no => !self.of,
+            _ => false,
+        }
+    }
+    fn pack_flags(&self) -> u64 {
+        u64::from(self.cf)
+            | (u64::from(self.pf) << 2)
+            | (u64::from(self.zf) << 6)
+            | (u64::from(self.sf) << 7)
+            | (u64::from(self.of) << 11)
+    }
+    fn unpack_flags(&mut self, f: u64) {
+        self.cf = f & 1 != 0;
+        self.pf = (f >> 2) & 1 != 0;
+        self.zf = (f >> 6) & 1 != 0;
+        self.sf = (f >> 7) & 1 != 0;
+        self.of = (f >> 11) & 1 != 0;
+    }
+}
+
+fn decode_at(pe: &PeImage<'_>, va: u64) -> Option<(Instruction, Vec<u8>)> {
+    let base = pe.optional.image_base.0;
+    let rva = Rva(u32::try_from(va.checked_sub(base)?).ok()?);
+    let off = usize::try_from(pe.rva_to_file_offset(rva).ok()?.0).ok()?;
+    let data = pe.data();
+    let bytes = data.get(off..(off + 16).min(data.len()))?.to_vec();
+    let mut dec = Decoder::with_ip(64, &bytes, va, DecoderOptions::NONE);
+    let ins = dec.decode();
+    let len = ins.len();
+    Some((ins, bytes[..len].to_vec()))
+}
+
+/// Runtime VM register seed for stream decoding. The VIP/key/handler-base of a
+/// virtualized function are CONSTANTS for that function (the bytecode is fixed;
+/// only the data it processes varies), so observing them once is sound for an
+/// all-inputs decode.
+#[derive(Clone, Debug)]
+pub struct VmSeed {
+    pub regs: Vec<(Register, u64)>,
+    /// Observed VM-stack/frame memory `(address, qword)` at the seed dispatch, so
+    /// the handlers read real operands instead of zero scratch.
+    pub mem: Vec<(u64, u64)>,
+    pub dispatch_reg: Register,
+    pub vip_reg: Register,
+    pub key_reg: Register,
+    pub vsp_reg: Register,
+}
+
+/// One decoded VM instruction: the handler the shared dispatch jumped to, with the
+/// VM state (VIP/key/VSP) observed at that dispatch.
+#[derive(Clone, Debug)]
+pub struct VmStreamStep {
+    pub handler: Va,
+    pub vip: u64,
+    pub key: u64,
+    pub vsp: u64,
+}
+
+/// Semantically stream-decode the VM program from the shared dispatch at
+/// `dispatch_va`, seeded with the runtime VM register state. Walks
+/// handler -> shared dispatch -> handler by EXECUTING each handler's own native
+/// decode code, so the self-indexed read `[vip+reg*8]` and data-dependent VIP
+/// advance are handled by execution -- no parametric codec needed (the sound
+/// realization of codec recovery for VMs the static model cannot parametrize).
+///
+/// Increment 1: concrete decode. Control flow that depends on symbolic VM-stack
+/// DATA (a VM conditional branch) follows the one arm the concrete state selects;
+/// branch forking to recover the full VmCfg is the next step.
+#[must_use]
+pub fn semantic_stream_decode(
+    pe: &PeImage<'_>,
+    dispatch_va: u64,
+    seed: &VmSeed,
+    max_handlers: usize,
+    max_steps: usize,
+) -> Vec<VmStreamStep> {
+    let mut e = Exec::new(pe, dispatch_va);
+    for &(r, v) in &seed.regs {
+        e.set_reg(r, v);
+    }
+    for &(addr, v) in &seed.mem {
+        e.write_mem(addr, 8, v);
+    }
+    e.rip = dispatch_va;
+    let debug = std::env::var("VMPX_STREAM_DEBUG").is_ok();
+    let mut steps: Vec<VmStreamStep> = Vec::new();
+    let mut total = 0usize;
+    while steps.len() < max_handlers {
+        let Some((ins, _)) = decode_at(pe, e.rip) else {
+            if debug { eprintln!("[stream] decode failed at rip={:#x} after {} steps, {} handlers", e.rip, total, steps.len()); }
+            break;
+        };
+        total += 1;
+        if total > max_steps {
+            break;
+        }
+        let flow = ins.flow_control();
+        if debug && (total < 60 || total % 500 == 0) {
+            eprintln!("[stream] {:#x}: {:?} {:?}", e.rip, flow, ins.mnemonic());
+        }
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        match flow {
+            FlowControl::IndirectBranch => {
+                // target of `jmp reg` / `jmp [mem]` = the operand's value.
+                let target = e.src(&ins, 0);
+                if e.rip == dispatch_va {
+                    // the shared VM dispatch: record the handler about to run.
+                    let handler = e.reg(seed.dispatch_reg);
+                    steps.push(VmStreamStep {
+                        handler: Va(handler),
+                        vip: e.reg(seed.vip_reg),
+                        key: e.reg(seed.key_reg),
+                        vsp: e.reg(seed.vsp_reg),
+                    });
+                    if handler == 0 || pe.optional.image_base.checked_rva_of(Va(handler)).is_none() {
+                        if debug { eprintln!("[stream] stop: handler out of image {handler:#x}"); }
+                        break;
+                    }
+                    e.rip = handler;
+                } else {
+                    // intra-handler computed jump (routes toward the dispatch): follow.
+                    if target == 0 || pe.optional.image_base.checked_rva_of(Va(target)).is_none() {
+                        if debug { eprintln!("[stream] stop: computed jmp target out of image {target:#x} @{:#x}", e.rip); }
+                        break;
+                    }
+                    e.rip = target;
+                }
+            }
+            FlowControl::IndirectCall => {
+                // an indirect call inside a handler (API / helper): push the return
+                // address and step over the callee.
+                e.rsp = e.rsp.wrapping_sub(8);
+                let r = e.rsp;
+                e.write_mem(r, 8, next);
+                e.rip = next;
+            }
+            FlowControl::Return => {
+                // VMProtect uses `push target; ret` as a computed jump. Pop it: if
+                // the target is in the VM image it is a dispatch, so continue; if it
+                // leaves the image it is a real return to native (vmexit).
+                let r = e.rsp;
+                let target = e.read_mem(r, 8);
+                e.rsp = e.rsp.wrapping_add(8);
+                if target != 0 && pe.optional.image_base.checked_rva_of(Va(target)).is_some() {
+                    e.rip = target;
+                } else {
+                    if debug { eprintln!("[stream] stop: RET to native {target:#x} after {} handlers", steps.len()); }
+                    break;
+                }
+            }
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let t = ins.near_branch64();
+                e.rip = if t != 0 { t } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                e.rip = if taken { ins.near_branch64() } else { next };
+            }
+            FlowControl::Call => {
+                e.exec_data(&ins, next);
+                let t = ins.near_branch64();
+                e.rip = if t != 0 { t } else { next };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+    }
+    steps
+}
+
+/// Execute the bootstrap at `start_va` to its register-indirect dispatch, breaking
+/// any decode loop after one iteration, and return the executed instruction
+/// sequence as a [`DirectJumpTrace`] terminating at the `jmp reg` / `ret`.
+pub fn semantic_bootstrap_trace(pe: &PeImage<'_>, start_rva: Rva, max_steps: usize) -> Option<DirectJumpTrace> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(start_rva.0))?;
+    let mut e = Exec::new(pe, start_va);
+    let mut instructions: Vec<DecodedInstruction> = Vec::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > max_steps {
+            return None;
+        }
+        let (ins, bytes) = decode_at(pe, e.rip)?;
+        let rva = Rva(u32::try_from(e.rip.checked_sub(base)?).ok()?);
+        instructions.push(DecodedInstruction {
+            rva,
+            va: Va(e.rip),
+            bytes,
+            instruction: ins,
+        });
+        let flow = ins.flow_control();
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        match flow {
+            FlowControl::IndirectBranch | FlowControl::Return | FlowControl::IndirectCall => {
+                // dispatch terminal: close the fragment.
+                let stop_kind = match flow {
+                    FlowControl::Return => DirectJumpTraceStopKind::Return,
+                    _ => DirectJumpTraceStopKind::IndirectBranch,
+                };
+                let start = instructions.first().map_or(start_rva, |i| i.rva);
+                let end = rva;
+                return Some(DirectJumpTrace {
+                    entry: start_rva,
+                    fragments: vec![DirectJumpFragment {
+                        start,
+                        end,
+                        instructions,
+                        next_fragment: None,
+                    }],
+                    stop: DirectJumpTraceStop {
+                        kind: stop_kind,
+                        at: rva,
+                        direct_target: None,
+                        fallthrough: None,
+                        detail: Some("semantic-bootstrap".to_owned()),
+                    },
+                    decoded_instructions: steps,
+                    conditional_continuations: Vec::new(),
+                });
+            }
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                let target = ins.near_branch64();
+                // Break loops: if the flag-decided arm re-enters an executed
+                // instruction, take the other (exit) arm instead.
+                let decided = if taken { target } else { next };
+                let other = if taken { next } else { target };
+                e.rip = if visited.contains(&decided) && !visited.contains(&other) {
+                    other
+                } else {
+                    decided
+                };
+            }
+            FlowControl::Call => {
+                // direct call: push return, continue into the target (the bootstrap
+                // uses `call $+5` as a PC-relative push; a real call also steps in).
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+        visited.insert(e.rip);
+    }
+}

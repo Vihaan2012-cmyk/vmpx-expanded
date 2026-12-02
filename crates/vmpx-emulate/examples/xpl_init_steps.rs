@@ -2,8 +2,8 @@
 //! usage: xpl_init_steps <mapped.bin> <max_steps> [csv_out]
 //! Runs TLS callbacks then DllMain(PROCESS_ATTACH) in 1M-step slices (no trace; memory stays flat),
 //! logging per-slice milestones: rip, .idata writes, first-seen Win32/XPLM imports.
-//! Env: XPL_PHASES=tls0,DllMain selects phases; XPL_NOREF=1 drops the export reference;
-//! XPL_STACK_KB overrides the guest stack (default 8 MiB).
+//! Env: VMPX_PHASES=tls0,DllMain selects phases; VMPX_NOREF=1 drops the export reference;
+//! VMPX_STACK_KB overrides the guest stack (default 8 MiB).
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -53,7 +53,7 @@ fn folds(prof: &vmpx_emulate::Prof) -> String {
 /// protector-loop folds) measured 90M steps/s against a 116M/s baseline with no
 /// step reduction at all, because those folds never matched this code.
 ///
-/// `XPL_PROFILE=<slice>` runs in slices of that many steps and records `rip`
+/// `VMPX_PROFILE=<slice>` runs in slices of that many steps and records `rip`
 /// between them. Reading a register between slices costs nothing per step, so
 /// the profile is free; at a 20k slice a 39B-step init yields ~2M samples.
 #[derive(Default)]
@@ -64,7 +64,7 @@ struct Profile {
 
 impl Profile {
     fn from_env() -> Self {
-        let slice = std::env::var("XPL_PROFILE")
+        let slice = std::env::var("VMPX_PROFILE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -263,7 +263,7 @@ fn main() {
     let mut csv = a.get(3).map(|p| std::fs::File::create(p).expect("csv"));
     let pe = PeImage::parse(&mapped).unwrap();
     let rep = pe.report();
-    let mut img = load(&pe, &LoadOptions { stack_size: std::env::var("XPL_STACK_KB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(8 << 20, |kb| kb << 10) }).unwrap();
+    let mut img = load(&pe, &LoadOptions { stack_size: std::env::var("VMPX_STACK_KB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(8 << 20, |kb| kb << 10) }).unwrap();
     let base = img.image_base;
     let sentinel = img.return_sentinel();
     let (initial_rsp, gs, entry) = (img.initial_rsp, img.gs_base, img.entry.unwrap());
@@ -285,7 +285,7 @@ fn main() {
             reference.insert(m, n);
         }
     }
-    if std::env::var_os("XPL_NOREF").is_some() {
+    if std::env::var_os("VMPX_NOREF").is_some() {
         reference.clear();
     }
     let mut winapi = WinApiHook::from_image(&img).with_export_reference(reference);
@@ -295,16 +295,16 @@ fn main() {
     winapi = winapi.with_xplm(Rc::new(RefCell::new(Xplm::new())));
     let audit = winapi.audit();
     let sh = Rc::new(RefCell::new(Shared::default()));
-    let memlog = std::env::var("XPL_MEMLOG").ok().and_then(|v| {
+    let memlog = std::env::var("VMPX_MEMLOG").ok().and_then(|v| {
         let (lo, hi) = v.split_once(':')?;
         Some((lo.parse::<u64>().ok()?, hi.parse::<u64>().ok()?))
     });
-    let jcclog = std::env::var("XPL_JCC").ok().and_then(|v| {
+    let jcclog = std::env::var("VMPX_JCC").ok().and_then(|v| {
         let (lo, hi) = v.split_once(':')?;
         Some((lo.parse::<u64>().ok()?, hi.parse::<u64>().ok()?))
     });
-    let watchset: Vec<u64> = std::env::var("XPL_WATCH").ok().map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
-    let watch = Watch { inner: winapi, stubs: img.import_stubs.clone(), sh: Rc::clone(&sh), idata, diag: std::env::var_os("XPL_DIAG").is_some(), memlog, jcclog, watch: watchset };
+    let watchset: Vec<u64> = std::env::var("VMPX_WATCH").ok().map(|v| v.split(',').filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+    let watch = Watch { inner: winapi, stubs: img.import_stubs.clone(), sh: Rc::clone(&sh), idata, diag: std::env::var_os("VMPX_DIAG").is_some(), memlog, jcclog, watch: watchset };
     println!("entry={entry:#x} tls={tls:x?} idata={idata:x?} max_steps={max_total}");
     let mut emu = img.prepare(entry, &[]).unwrap();
     // Match the detonation path, which sets `accelerate_protector_loops: true` by
@@ -314,39 +314,39 @@ fn main() {
     // iterations with one closed-form step, and the init is tens of BILLIONS of
     // steps, so this is a step-COUNT lever, not a step-rate one.
     //
-    // `XPL_NOACCEL=1` restores byte-by-byte interpretation for an A/B.
-    emu.accelerate_checksums = std::env::var_os("XPL_NOACCEL").is_none();
-    emu.accelerate_literals = std::env::var_os("XPL_NOLZMA").is_none();
+    // `VMPX_NOACCEL=1` restores byte-by-byte interpretation for an A/B.
+    emu.accelerate_checksums = std::env::var_os("VMPX_NOACCEL").is_none();
+    emu.accelerate_literals = std::env::var_os("VMPX_NOLZMA").is_none();
     // Load-bearing, not an observer: `WinApiHook` IMPLEMENTS the Win32/XPLM
     // emulation, so dropping it to save per-write dispatch stops the run at the
     // first API call (measured: 122 steps).
     emu.hook = Some(Box::new(watch));
-    emu.resolve_undefined_flags = std::env::var_os("XPL_NO_RESOLVE").is_none();
+    emu.resolve_undefined_flags = std::env::var_os("VMPX_NO_RESOLVE").is_none();
     // NOTE: pre-existing WIP — `Emulator::preserve_undef_flags` was never added to
     // the struct; re-enable once that field exists.
-    // emu.preserve_undef_flags = std::env::var_os("XPL_OLD_FLAGS").is_none();
+    // emu.preserve_undef_flags = std::env::var_os("VMPX_OLD_FLAGS").is_none();
     emu.record_trace = false;
 
-    if let Ok(inp) = std::env::var("XPL_SNAPSHOT_IN") {
+    if let Ok(inp) = std::env::var("VMPX_SNAPSHOT_IN") {
         let (c, m) = vmpx_emulate::snapshot::load(std::path::Path::new(&inp)).expect("snapshot load");
         println!("restored from {inp}: rip={:#x}", c.rip);
         emu.cpu = c;
         emu.mem = m;
         // TEB.DeallocationStack (x64 offset 0x1478) — the loader never sets it (=0).
         // If the recursion's base case compares rsp against it, 0 makes it never stop.
-        if let Some(v) = std::env::var("XPL_SET_DEALLOC").ok().and_then(|s| s.parse::<u64>().ok().or_else(|| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())) {
+        if let Some(v) = std::env::var("VMPX_SET_DEALLOC").ok().and_then(|s| s.parse::<u64>().ok().or_else(|| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())) {
             let dealloc = if v == 1 { img_stack.0 } else { v };
             let _ = emu.mem.poke(gs + 0x1478, &dealloc.to_le_bytes());
             println!("set TEB.DeallocationStack (gs+0x1478) = {dealloc:#x}");
         }
-        if let Some(mb) = std::env::var("XPL_EXTRA_STACK_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if let Some(mb) = std::env::var("VMPX_EXTRA_STACK_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
             let lo = (img_stack.0 - (mb << 20)) & !0xfff;
             match emu.mem.map(lo, img_stack.0 - lo, Perm::RW) {
                 Ok(()) => println!("extended stack: mapped [{lo:#x},{:#x}) = {mb} MB below stack_base", img_stack.0),
                 Err(e) => println!("stack extend failed: {e:?}"),
             }
         }
-        if std::env::var_os("XPL_TRACE_OUT").is_some() {
+        if std::env::var_os("VMPX_TRACE_OUT").is_some() {
             emu.record_trace = true;
         }
         let t = Instant::now();
@@ -473,7 +473,7 @@ fn main() {
         top.sort_by_key(|x| std::cmp::Reverse(*x.1));
         println!("top calls: {:?}", top.iter().take(12).collect::<Vec<_>>());
         drop(b);
-        if let Ok(out) = std::env::var("XPL_TRACE_OUT") {
+        if let Ok(out) = std::env::var("VMPX_TRACE_OUT") {
             let mut f = std::fs::File::create(&out).unwrap();
             for te in &emu.trace {
                 let _ = writeln!(f, "{:#x}\t{:?}\tea={:?}\tval={:?}\tvsp={:?}", te.rip, te.mnemonic, te.ea, te.value, te.vsp);
@@ -485,7 +485,7 @@ fn main() {
         // saved and every attempt had to restart from zero. The phase budget is
         // the binding cost -- 120B steps did not finish even the first TLS
         // callback -- so continuing has to be able to checkpoint.
-        if let Ok(path) = std::env::var("XPL_SNAPSHOT_OUT") {
+        if let Ok(path) = std::env::var("VMPX_SNAPSHOT_OUT") {
             let p = std::path::Path::new(&path);
             vmpx_emulate::snapshot::save(&emu.cpu, &emu.mem, p).expect("snapshot save");
             let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -502,7 +502,7 @@ fn main() {
         phases.push((format!("tls{i}"), *cb, vec![base, 1, 0]));
     }
     phases.push(("DllMain".into(), entry, vec![base, 1, 0]));
-    if let Ok(want) = std::env::var("XPL_PHASES") {
+    if let Ok(want) = std::env::var("VMPX_PHASES") {
         phases.retain(|(l, _, _)| want.split(',').any(|w| w == l));
     }
 
@@ -561,7 +561,7 @@ fn main() {
             break 'outer;
         }
     }
-    if let Ok(path) = std::env::var("XPL_SNAPSHOT_OUT") {
+    if let Ok(path) = std::env::var("VMPX_SNAPSHOT_OUT") {
         let p = std::path::Path::new(&path);
         vmpx_emulate::snapshot::save(&emu.cpu, &emu.mem, p).expect("snapshot save");
         let sz = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);

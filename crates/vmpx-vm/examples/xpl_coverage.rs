@@ -9,7 +9,7 @@
 //   SAMPLE   entries to sweep: a number for a sample, or "all" for the full
 //            image. OMITTED defaults to a SMALL memory-safe sample (50) so a
 //            naive run can never OOM; the full image is explicit opt-in ("all").
-//   env XPL_ENTRY_TIMEOUT_SECS  per-entry wall-clock cap (default 60, 0 = unbounded);
+//   env VMPX_ENTRY_TIMEOUT_SECS  per-entry wall-clock cap (default 60, 0 = unbounded);
 //            a capped entry is reported Incomplete with limit WallClock.
 //   THREADS  worker threads (default 4). Use 1 for a low-memory single-threaded
 //            run.
@@ -150,20 +150,20 @@ fn recover_one(
             // linear stream can decode before a clean boundary).
             instruction_limit,
             symbolic: vmpx_vm::SymbolicExecutionLimits {
-                serve_read_only_when_suppressed: std::env::var_os("XPL_SERVE_RO").is_some(),
-                prove_read_only_when_suppressed: std::env::var_os("XPL_NO_PROVEN_RO").is_none(),
+                serve_read_only_when_suppressed: std::env::var_os("VMPX_SERVE_RO").is_some(),
+                prove_read_only_when_suppressed: std::env::var_os("VMPX_NO_PROVEN_RO").is_none(),
                 ..vmpx_vm::SymbolicExecutionLimits::default()
             },
             ..EntryProfileRecoveryLimits::default()
         },
         max_wall_time,
-        max_profile_transitions: env_usize("XPL_MAX_TRANS", VmCfgLimits::default().max_profile_transitions),
-        max_transition_visits: env_usize("XPL_TRANS_VISITS", VmCfgLimits::default().max_transition_visits),
-        max_transition_instructions: env_usize("XPL_TRANS_INSTR", VmCfgLimits::default().max_transition_instructions),
+        max_profile_transitions: env_usize("VMPX_MAX_TRANS", VmCfgLimits::default().max_profile_transitions),
+        max_transition_visits: env_usize("VMPX_TRANS_VISITS", VmCfgLimits::default().max_transition_visits),
+        max_transition_instructions: env_usize("VMPX_TRANS_INSTR", VmCfgLimits::default().max_transition_instructions),
         ..VmCfgLimits::default()
     };
     set_branch_refusal_diagnostics(true);
-    let audit = std::env::var_os("XPL_SERVED_PAGES_OUT").is_some();
+    let audit = std::env::var_os("VMPX_SERVED_PAGES_OUT").is_some();
     vmpx_vm::set_served_page_audit(audit);
     let result = panic::catch_unwind(AssertUnwindSafe(|| match OBSERVED_SLOTS.get() {
         Some(observed) => vmpx_vm::recover_vm_cfg_with_observed_memory(pe, entry, limits, observed),
@@ -351,14 +351,14 @@ fn main() {
         .unwrap_or(2);
     // Optional dynamic-evidence veto: file of hex page numbers (VA >> 12), one per
     // line, that a run showed to change after load; never served.
-    if let Some(path) = std::env::var_os("XPL_VOLATILE_PAGES") {
-        let text = std::fs::read_to_string(path).expect("read XPL_VOLATILE_PAGES");
+    if let Some(path) = std::env::var_os("VMPX_VOLATILE_PAGES") {
+        let text = std::fs::read_to_string(path).expect("read VMPX_VOLATILE_PAGES");
         vmpx_vm::set_volatile_image_pages(text.lines().filter_map(|line| {
             u64::from_str_radix(line.trim().trim_start_matches("0x"), 16).ok()
         }));
     }
-    if let Some(path) = std::env::var_os("XPL_OBSERVED_SLOTS") {
-        let text = std::fs::read_to_string(path).expect("read XPL_OBSERVED_SLOTS");
+    if let Some(path) = std::env::var_os("VMPX_OBSERVED_SLOTS") {
+        let text = std::fs::read_to_string(path).expect("read VMPX_OBSERVED_SLOTS");
         let slots = text.lines().filter_map(|line| {
             let (start, hex) = line.split_once(' ')?;
             let bytes = (0..hex.len() / 2)
@@ -369,8 +369,8 @@ fn main() {
         });
         let _ = OBSERVED_SLOTS.set(vmpx_vm::ObservedMemory::from_slots(slots));
     }
-    if let Some(path) = std::env::var_os("XPL_VOLATILE_RANGES") {
-        let text = std::fs::read_to_string(path).expect("read XPL_VOLATILE_RANGES");
+    if let Some(path) = std::env::var_os("VMPX_VOLATILE_RANGES") {
+        let text = std::fs::read_to_string(path).expect("read VMPX_VOLATILE_RANGES");
         vmpx_vm::set_volatile_image_ranges(text.lines().filter_map(|line| {
             let mut parts = line.split_whitespace();
             let start = u64::from_str_radix(parts.next()?, 16).ok()?;
@@ -381,8 +381,8 @@ fn main() {
     // Per-block decode budget (4th arg). Default 512 keeps a naive run memory-safe;
     // raise it deliberately (with memory headroom) to reclaim InstructionLimit stalls.
     let instruction_limit: usize = args.get(4).and_then(|a| a.parse().ok()).unwrap_or(512);
-    // Per-entry wall-clock cap in seconds via XPL_ENTRY_TIMEOUT_SECS. Default 60; 0 = unbounded.
-    let max_wall_time = match std::env::var("XPL_ENTRY_TIMEOUT_SECS")
+    // Per-entry wall-clock cap in seconds via VMPX_ENTRY_TIMEOUT_SECS. Default 60; 0 = unbounded.
+    let max_wall_time = match std::env::var("VMPX_ENTRY_TIMEOUT_SECS")
         .ok()
         .and_then(|a| a.parse::<u64>().ok())
     {
@@ -1258,7 +1258,7 @@ fn main() {
         let _ = fn_has_nonx;
     }
 
-    if let Ok(path) = std::env::var("XPL_RAW_DUMP") {
+    if let Ok(path) = std::env::var("VMPX_RAW_DUMP") {
         let mut out = String::new();
         for r in &results {
             if let Outcome::Incomplete { raw, .. } = &r.outcome {
@@ -1280,7 +1280,7 @@ fn main() {
         std::fs::write(path, out).expect("write dump");
     }
 
-    if let Some(path) = std::env::var_os("XPL_SERVED_PAGES_OUT") {
+    if let Some(path) = std::env::var_os("VMPX_SERVED_PAGES_OUT") {
         let served = SERVED_PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = String::new();
         for (rva, start, end, kind) in served.iter() {

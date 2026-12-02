@@ -1727,7 +1727,7 @@ impl WinApiHook {
             }
             (_, "FlushInstructionCache") => Dispatch::Ret(1),
             (_, "GetCurrentProcess") => Dispatch::Ret(
-                std::env::var("XPL_GCP_RET").ok().and_then(|v| {
+                std::env::var("VMPX_GCP_RET").ok().and_then(|v| {
                     v.strip_prefix("0x").map_or_else(|| v.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok())
                 }).unwrap_or(0xFFFF_FFFF_FFFF_FFFF),
             ),

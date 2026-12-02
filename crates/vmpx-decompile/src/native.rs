@@ -48,12 +48,58 @@ fn sub_args(e: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
+/// The taken-condition as a 0/1 expression, built from the available flag
+/// expressions with the exact boolean combination the lifter's `condition` uses
+/// (`not` = xor-1 on a 0/1 flag; `or`/`xor` bitwise). `None` iff a flag the
+/// condition needs is absent. Used as `build_cond`'s sound fallback when a
+/// pretty comparison can't be recovered.
+fn flag_algebra(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Option<Expr> {
+    let one = Expr::constant(BitWidth::W8, 1);
+    let g = |f: Flag| flags.get(&f).cloned();
+    let not = |e: Expr| Expr::binary(BinaryOp::Xor, e, one.clone()).ok();
+    let or = |a: Expr, b: Expr| Expr::binary(BinaryOp::Or, a, b).ok();
+    let xor = |a: Expr, b: Expr| Expr::binary(BinaryOp::Xor, a, b).ok();
+    match cc {
+        "e" => g(Flag::Zf),
+        "ne" => not(g(Flag::Zf)?),
+        "b" | "c" | "nae" => g(Flag::Cf),
+        "ae" | "nb" | "nc" => not(g(Flag::Cf)?),
+        "be" | "na" => or(g(Flag::Cf)?, g(Flag::Zf)?),
+        "a" | "nbe" => not(or(g(Flag::Cf)?, g(Flag::Zf)?)?),
+        "s" => g(Flag::Sf),
+        "ns" => not(g(Flag::Sf)?),
+        "o" => g(Flag::Of),
+        "no" => not(g(Flag::Of)?),
+        "p" | "pe" => g(Flag::Pf),
+        "np" | "po" => not(g(Flag::Pf)?),
+        "l" | "nge" => xor(g(Flag::Sf)?, g(Flag::Of)?),
+        "ge" | "nl" => not(xor(g(Flag::Sf)?, g(Flag::Of)?)?),
+        "le" | "ng" => or(g(Flag::Zf)?, xor(g(Flag::Sf)?, g(Flag::Of)?)?),
+        "g" | "nle" => not(or(g(Flag::Zf)?, xor(g(Flag::Sf)?, g(Flag::Of)?)?)?),
+        _ => None,
+    }
+}
+
 /// Builds the branch condition of `cc` from the flag expressions defined by the
 /// block (all over block-entry values).
 fn build_cond(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Cond {
-    let opaque = |why: &str| Cond::Opaque {
-        desc: format!("cc_{cc}[{why}]"),
-        args: flags.values().cloned().collect(),
+    // When a pretty comparison can't be recovered, fall back to the exact flag
+    // algebra (the same boolean combination the lifter's `condition` builds)
+    // as a truthy test `combo != 0`. Sound (the flag expressions are exact and
+    // evaluator-supported) and far more readable than an opaque blob. Only a
+    // genuinely-missing flag still yields opaque.
+    let fallback = |why: &str| match flag_algebra(cc, flags) {
+        Some(e) => Cond::Cmp {
+            op: Cmp::Ne,
+            a: e,
+            b: Expr::constant(BitWidth::W8, 0),
+        },
+        None => Cond::Opaque {
+            // Valid C identifier (prelude defines it); the reason is kept as a comment
+            // by the emitter. An unresolved branch flag -> an honest opaque predicate.
+            desc: format!("cc_{cc}_opaque /*{why}*/"),
+            args: flags.values().cloned().collect(),
+        },
     };
     let zf_r = flags
         .get(&Flag::Zf)
@@ -79,7 +125,7 @@ fn build_cond(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Cond {
     match cc {
         "e" | "ne" => {
             let Some(r) = zf_r else {
-                return opaque("zf undefined");
+                return fallback("zf undefined");
             };
             let op = if cc == "e" { Cmp::Eq } else { Cmp::Ne };
             match sub_pair(r) {
@@ -90,15 +136,15 @@ fn build_cond(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Cond {
         "b" | "ae" | "be" | "a" => {
             let (Some(args), Some(r)) = (cf_sub, zf_r) else {
                 if logic {
-                    return opaque("cf=0 after logic op");
+                    return fallback("cf=0 after logic op");
                 }
-                return opaque("cf/zf not from one sub/cmp");
+                return fallback("cf/zf not from one sub/cmp");
             };
             let (Some((a, b)), [ca, cb]) = (sub_pair(r), args) else {
-                return opaque("zf not a sub result");
+                return fallback("zf not a sub result");
             };
             if &a != ca || &b != cb {
-                return opaque("cf/zf operands differ");
+                return fallback("cf/zf operands differ");
             }
             let op = match cc {
                 "b" => Cmp::Ult,
@@ -117,27 +163,215 @@ fn build_cond(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Cond {
             };
             if logic {
                 let Some(r) = sf_r else {
-                    return opaque("sf undefined");
+                    return fallback("sf undefined");
                 };
                 return cmp(op_s, r, &zero(r));
             }
             let (Some(args), Some(r), Some(sr)) = (of_sub, zf_r, sf_r) else {
-                return opaque("of/sf/zf not from one sub/cmp");
+                return fallback("of/sf/zf not from one sub/cmp");
             };
             let (Some((a, b)), [oa, ob]) = (sub_pair(r), args) else {
-                return opaque("zf not a sub result");
+                return fallback("zf not a sub result");
             };
             if &a != oa || &b != ob || sr != r {
-                return opaque("of/sf operands differ");
+                return fallback("of/sf operands differ");
             }
             cmp(op_s, &a, &b)
         }
         "s" | "ns" => match sf_r {
             Some(r) => cmp(if cc == "s" { Cmp::Slt } else { Cmp::Sge }, r, &zero(r)),
-            None => opaque("sf undefined"),
+            None => fallback("sf undefined"),
         },
-        _ => opaque("unmodeled condition"),
+        _ => fallback("unmodeled condition"),
     }
+}
+
+/// True for a dependency name that is a genuine function input: a GP register
+/// entry value (`rax_in`…) or an XMM lane entry value (`xmm3_lo_in`/`xmm3_hi_in`).
+/// A flag over only these is an exact condition on the arguments; a carried
+/// flag-in (`cf_in`) or any other `_in` is not.
+fn is_input_dep(d: &str) -> bool {
+    let Some(stem) = d.strip_suffix("_in") else { return false };
+    Gpr::ALL.iter().any(|g| g.name() == stem)
+        || (stem.starts_with("xmm")
+            && (stem.ends_with("_lo") || stem.ends_with("_hi"))
+            && stem.trim_start_matches("xmm").trim_end_matches("_lo").trim_end_matches("_hi")
+                .chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Successor block ids of a terminator (for building the predecessor map).
+fn succs(t: &Terminator) -> Vec<NodeId> {
+    match t {
+        Terminator::FallThrough(s) | Terminator::Jump(s) => vec![*s],
+        Terminator::CondJump { taken, not_taken, .. } => vec![*taken, *not_taken],
+        Terminator::Call { next, .. } => vec![*next],
+        Terminator::Return | Terminator::TailCall { .. } | Terminator::Unsupported(_) => Vec::new(),
+    }
+}
+
+/// Per-block local flag facts used by the cross-block flag propagation.
+struct FlagFacts {
+    /// Flags given a concrete value by the block (expr over block-entry regs).
+    local: BTreeMap<Flag, Expr>,
+    /// Flags the block explicitly clobbers (value not modeled).
+    clobbered: std::collections::BTreeSet<Flag>,
+    /// GP registers the block overwrites.
+    written: std::collections::BTreeSet<String>,
+    /// The block writes memory (stops a load-bearing flag from forwarding).
+    has_store: bool,
+    /// The block's data effect is unknown (no semantics): a barrier that kills all
+    /// incoming flags and exports none.
+    barrier: bool,
+}
+
+/// A flag expression `e` is forwardable across (or into) a block when it is a
+/// pure function of block-entry GP registers that the block does not overwrite.
+/// x86 flags are sticky, so under this guard the SAME register names denote the
+/// SAME values at every point on the path, and `e` stays exact verbatim.
+///
+/// A load-bearing flag (`cmp [mem], reg` — the common split-compare shape) also
+/// survives, but ONLY through a block that writes no memory: then the loaded
+/// bytes are unchanged across the hop, so re-evaluating the load at the branch
+/// gives the value the compare produced. A hop that stores could alias the load,
+/// so it stops the carry (conservative, and re-validated by the roundtrip check).
+fn flag_survives(
+    e: &Expr,
+    written: &std::collections::BTreeSet<String>,
+    gpr: &std::collections::BTreeSet<&'static str>,
+    has_store: bool,
+) -> bool {
+    if has_load(e) && has_store {
+        return false;
+    }
+    let deps = e.dependencies();
+    deps.iter().all(|d| gpr.contains(d.as_str())) && deps.iter().all(|d| !written.contains(d))
+}
+
+/// Cross-block flag propagation. Returns, per block, the flag expressions that
+/// are valid AT THAT BLOCK'S BRANCH but defined in (a chain of) predecessors —
+/// the common VMProtect shape `cmp a,b` / `jmp` / `jcc` where the compare and
+/// the conditional jump are split across blocks by mutation. The caller overlays
+/// the block's own local flags on top. Every forwarded flag is re-validated by
+/// the differential roundtrip check, so an unsound carry cannot pass silently.
+fn propagate_flags(
+    cfg: &NativeCfg,
+    env: &BTreeMap<String, Expr>,
+) -> BTreeMap<NodeId, BTreeMap<Flag, Expr>> {
+    let gpr: std::collections::BTreeSet<&'static str> = Gpr::ALL.iter().map(|g| g.name()).collect();
+    let subst = |e: &Expr| -> Option<Expr> {
+        let s = cleanup(&e.substitute(env).ok()?);
+        // Keep a flag that is a pure function of genuine inputs (GP/XMM entry
+        // values) so it can be exported; drop a carried flag-in or other
+        // non-input `_in`.
+        if s.dependencies().iter().any(|d| d.ends_with("_in") && !is_input_dep(d)) {
+            return None;
+        }
+        Some(s)
+    };
+    let mut facts: BTreeMap<NodeId, FlagFacts> = BTreeMap::new();
+    for (addr, nb) in &cfg.blocks {
+        let f = if let Some(sem) = nb.semantics.as_ref() {
+            let mut local = BTreeMap::new();
+            let mut clobbered = std::collections::BTreeSet::new();
+            for (fl, st) in &sem.flags {
+                match st {
+                    FlagState::Value(e) => match subst(e) {
+                        Some(s) => drop(local.insert(*fl, s)),
+                        None => drop(clobbered.insert(*fl)),
+                    },
+                    FlagState::Clobbered => drop(clobbered.insert(*fl)),
+                }
+            }
+            let written = sem.written.iter().map(|g| g.name().to_owned()).collect();
+            FlagFacts { local, clobbered, written, has_store: !sem.writes.is_empty(), barrier: false }
+        } else {
+            FlagFacts {
+                local: BTreeMap::new(),
+                clobbered: std::collections::BTreeSet::new(),
+                written: std::collections::BTreeSet::new(),
+                has_store: true,
+                barrier: true,
+            }
+        };
+        facts.insert(*addr, f);
+    }
+    let mut preds: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (addr, nb) in &cfg.blocks {
+        for s in succs(&nb.terminator) {
+            preds.entry(s).or_default().push(*addr);
+        }
+    }
+    // Forward dataflow: out(B) = (incoming agreed at B, surviving B) + local; a
+    // flag survives a hop only under `flag_survives`. in(B) = the flags all
+    // predecessors agree on.
+    let mut out: BTreeMap<NodeId, BTreeMap<Flag, Expr>> = cfg.blocks.keys().map(|k| (*k, BTreeMap::new())).collect();
+    let mut incoming: BTreeMap<NodeId, BTreeMap<Flag, Expr>> = cfg.blocks.keys().map(|k| (*k, BTreeMap::new())).collect();
+    let agree_in = |out: &BTreeMap<NodeId, BTreeMap<Flag, Expr>>, addr: &NodeId| -> BTreeMap<Flag, Expr> {
+        let ps = preds.get(addr).map(Vec::as_slice).unwrap_or(&[]);
+        let mut m: BTreeMap<Flag, Expr> = BTreeMap::new();
+        if let Some(first) = ps.first().and_then(|p| out.get(p)) {
+            'flag: for (fl, e) in first {
+                for p in &ps[1..] {
+                    match out.get(p).and_then(|o| o.get(fl)) {
+                        Some(e2) if e2 == e => {}
+                        _ => continue 'flag,
+                    }
+                }
+                m.insert(*fl, e.clone());
+            }
+        }
+        m
+    };
+    for _ in 0..cfg.blocks.len() + 4 {
+        let mut changed = false;
+        let new_in: BTreeMap<NodeId, BTreeMap<Flag, Expr>> =
+            cfg.blocks.keys().map(|a| (*a, agree_in(&out, a))).collect();
+        for addr in cfg.blocks.keys() {
+            let ff = &facts[addr];
+            let mut o: BTreeMap<Flag, Expr> = BTreeMap::new();
+            if !ff.barrier {
+                for (fl, e) in &new_in[addr] {
+                    if !ff.clobbered.contains(fl)
+                        && !ff.local.contains_key(fl)
+                        && flag_survives(e, &ff.written, &gpr, ff.has_store)
+                    {
+                        o.insert(*fl, e.clone());
+                    }
+                }
+                for (fl, e) in &ff.local {
+                    if flag_survives(e, &ff.written, &gpr, ff.has_store) {
+                        o.insert(*fl, e.clone());
+                    }
+                }
+            }
+            if out.get(addr) != Some(&o) {
+                changed = true;
+            }
+            out.insert(*addr, o);
+        }
+        if new_in != incoming {
+            changed = true;
+        }
+        incoming = new_in;
+        if !changed {
+            break;
+        }
+    }
+    let mut result: BTreeMap<NodeId, BTreeMap<Flag, Expr>> = BTreeMap::new();
+    for addr in cfg.blocks.keys() {
+        let ff = &facts[addr];
+        let m: BTreeMap<Flag, Expr> = incoming[addr]
+            .iter()
+            .filter(|(fl, e)| {
+                !ff.clobbered.contains(fl)
+                    && !ff.local.contains_key(fl)
+                    && flag_survives(e, &ff.written, &gpr, ff.has_store)
+            })
+            .map(|(fl, e)| (*fl, e.clone()))
+            .collect();
+        result.insert(*addr, m);
+    }
+    result
 }
 
 /// Lowers the CFG. `name` is the function's display name.
@@ -148,22 +382,59 @@ fn build_cond(cc: &str, flags: &BTreeMap<Flag, Expr>) -> Cond {
 pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
     let mut blocks: BTreeMap<NodeId, Block> = BTreeMap::new();
     let env: BTreeMap<String, Expr> = Gpr::ALL.iter().map(|g| (g.input_name(), reg(*g))).collect();
+    let incoming_flags = propagate_flags(cfg, &env);
     let mut notes: Vec<String> = Vec::new();
     for (addr, nb) in &cfg.blocks {
+        // Flags available at this block's conditional branch: predecessor-
+        // carried (propagated) merged with the block's own lifted flags. Built
+        // independently of the data-effect lift, so a block whose *data* effect
+        // is refused (store/load mix, carried-flag value, unlifted semantics)
+        // still gets a real branch condition instead of an opaque one.
+        let incoming = incoming_flags.get(addr).cloned().unwrap_or_default();
+        // The block's OWN local flags are always valid at its own branch (its
+        // `cmp` over current/block-entry registers), so express them over
+        // block-entry, resolving a carried `cf_in` to the predecessor-propagated
+        // carry. The propagated `incoming` flags (over function-entry) are kept
+        // underneath; local flags win where both define a flag.
+        let mut fenv = env.clone();
+        for (f, e) in &incoming {
+            fenv.insert(format!("{}_in", f.name()), e.clone());
+        }
+        let mut branch_flags = incoming.clone();
+        if let Some(sem) = &nb.semantics {
+            for (f, st) in &sem.flags {
+                if let FlagState::Value(e) = st {
+                    if let Ok(s) = e.substitute(&fenv).map(|x| cleanup(&x)) {
+                        // Keep a flag whose remaining `_in` deps are all genuine
+                        // inputs (GP/XMM entry values); drop an unresolved carried
+                        // flag-in (not an input, so it would be misleading).
+                        if s.dependencies().iter().all(|d| !d.ends_with("_in") || is_input_dep(d)) {
+                            branch_flags.insert(*f, s);
+                        }
+                    }
+                }
+            }
+        }
         // Lower the block's data effect, falling back to an honest-opaque block
         // on ANY refusal (unlifted semantics, a carried-flag read, a store/load
-        // mix): its recovered control flow is always kept, so one unliftable
-        // block no longer sinks the whole function.
+        // mix): its recovered control flow — including the branch condition
+        // above — is always kept, so one unliftable block no longer sinks the
+        // whole function.
         let built: Result<Block, String> = (|| {
-            let sem = nb
-                .semantics
-                .as_ref()
-                .ok_or_else(|| format!("semantics refused ({:?})", nb.terminator))?;
+            let sem = nb.semantics.as_ref().ok_or_else(|| {
+                nb.body_refusal
+                    .clone()
+                    .unwrap_or_else(|| format!("semantics refused ({:?})", nb.terminator))
+            })?;
             let subst = |e: &Expr| -> Result<Expr, String> {
                 let s = e.substitute(&env).map_err(|x| x.to_string())?;
                 let s = cleanup(&s);
-                if let Some(stray) = s.dependencies().into_iter().find(|d| d.ends_with("_in")) {
-                    return Err(format!("reads carried flag/input `{stray}`"));
+                // A leftover `_in` dep is a value carried from a predecessor the dataflow
+                // didn't thread (usually a flag like `cf_in`). Instead of refusing the
+                // block, surface it as a VISIBLE opaque `carried_<name>()` intrinsic so
+                // the rest of the block's data effect is kept.
+                if s.dependencies().iter().any(|d| d.ends_with("_in")) {
+                    return Ok(carried_inputs_opaque(&s));
                 }
                 Ok(s)
             };
@@ -176,16 +447,10 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
                 let _ = bw(w.width);
                 stores.push(Store { address: subst(&w.address)?, value: subst(&w.value)? });
             }
-            let mut flags: BTreeMap<Flag, Expr> = BTreeMap::new();
-            for (f, st) in &sem.flags {
-                if let FlagState::Value(e) = st {
-                    flags.insert(*f, subst(e)?);
-                }
-            }
             let term = match &nb.terminator {
                 Terminator::FallThrough(t) | Terminator::Jump(t) => Term::Goto(*t),
                 Terminator::CondJump { cc, taken, not_taken } => Term::Branch {
-                    cond: build_cond(cc, &flags),
+                    cond: build_cond(cc, &branch_flags),
                     then: *taken,
                     els: *not_taken,
                 },
@@ -213,10 +478,28 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
                         .collect::<Result<Vec<_>, String>>()?;
                     Term::Return(vec![("rax".to_owned(), Expr::intrinsic(BitWidth::W64, callee, args))])
                 }
-                Terminator::Unsupported(why) => return Err(why.clone()),
+                Terminator::Unsupported(why) => {
+                    // int3 / trap / bad-encoding terminator: the block's instructions
+                    // BEFORE it still ran, so keep their data effect (built above) and
+                    // end the block with an honest `trap()` instead of refusing it (which
+                    // discarded the whole block). Control after the trap is unknown.
+                    let note = why.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect::<String>();
+                    Term::Return(vec![(
+                        "rax".to_owned(),
+                        Expr::intrinsic(BitWidth::W64, format!("trap_{note}"), Vec::new()),
+                    )])
+                }
             };
+            // Store/load mix (may-alias): instead of refusing the whole block, keep the
+            // stores and register math and make only the possibly-aliased LOADS opaque
+            // (`unmodeled_aliased_load`) -- sound, and recovers far more than full opaque.
             if !stores.is_empty() && assigns.iter().any(|(_, e)| has_load(e)) {
-                return Err("mixes stores and loads".to_owned());
+                for (_, e) in &mut assigns {
+                    if has_load(e) { *e = opaque_aliased_loads(e); }
+                }
+                for s in &mut stores {
+                    if has_load(&s.value) { s.value = opaque_aliased_loads(&s.value); }
+                }
             }
             Ok(Block { id: *addr, assigns, stores, term })
         })();
@@ -228,7 +511,7 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
                 notes.push(format!(
                     "block {addr:#x} not lifted ({why}); data effect opaque, control flow kept"
                 ));
-                blocks.insert(*addr, opaque_block(*addr, &nb.terminator));
+                blocks.insert(*addr, opaque_block(*addr, &nb.terminator, &branch_flags));
             }
         }
     }
@@ -244,14 +527,14 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
 }
 
 /// An honest-opaque stand-in for a block the lifter refused: no data effect,
-/// but the recovered control-flow edges are preserved (an opaque condition for
-/// a conditional branch, since no flags were lifted).
-fn opaque_block(addr: NodeId, terminator: &Terminator) -> Block {
-    let empty: BTreeMap<Flag, Expr> = BTreeMap::new();
+/// but the recovered control-flow edges are preserved. The branch condition is
+/// built from `branch_flags` (predecessor-carried + the block's own lifted
+/// flags), so a refused *data* effect no longer forces an opaque *condition*.
+fn opaque_block(addr: NodeId, terminator: &Terminator, branch_flags: &BTreeMap<Flag, Expr>) -> Block {
     let term = match terminator {
         Terminator::FallThrough(t) | Terminator::Jump(t) => Term::Goto(*t),
         Terminator::CondJump { cc, taken, not_taken } => Term::Branch {
-            cond: build_cond(cc, &empty),
+            cond: build_cond(cc, branch_flags),
             then: *taken,
             els: *not_taken,
         },
@@ -273,4 +556,33 @@ fn has_load(e: &Expr) -> bool {
         None
     });
     found
+}
+
+/// Replace every `Load { address }` in `e` with an opaque
+/// `unmodeled_aliased_load(address)` intrinsic. Used for graceful degradation of a
+/// store/load-mixing block: the possibly-aliased loads become honest-unknown instead
+/// of sinking the whole block to opaque — the stores and non-load register ops survive.
+fn opaque_aliased_loads(e: &Expr) -> Expr {
+    crate::xu::rewrite(e, &mut |n| {
+        if let ExprKind::Load { address } = &n.kind {
+            let addr = opaque_aliased_loads(address);
+            Some(Expr::intrinsic(n.width, "unmodeled_aliased_load", vec![addr]))
+        } else {
+            None
+        }
+    })
+}
+
+/// Replace every `Register { name: "X_in" }` (a value carried unthreaded from a
+/// predecessor) with an opaque `carried_X()` intrinsic, so a block that reads it still
+/// lifts (with the carried value honestly surfaced) instead of being refused.
+fn carried_inputs_opaque(e: &Expr) -> Expr {
+    crate::xu::rewrite(e, &mut |n| {
+        if let ExprKind::Register { name } = &n.kind {
+            if let Some(stem) = name.strip_suffix("_in") {
+                return Some(Expr::intrinsic(n.width, format!("carried_{stem}"), Vec::new()));
+            }
+        }
+        None
+    })
 }
