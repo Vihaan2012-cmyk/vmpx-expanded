@@ -102,7 +102,32 @@ fn main() {
             export_reference.insert((*m).to_owned(), n);
         }
     }
-    let opts = DetonateOptions { max_steps, export_reference, dump: false, ..Default::default() };
+    // Optional: begin at an exported function (e.g. CreateInterface) instead of
+    // DllMain, to reach a VM entry via the export rather than the host-coupled init.
+    // VMCTX_ENTRY=<rva_hex>  VMCTX_ARGS=rcx,rdx,r8,r9 (hex, optional).
+    let entry_override = std::env::var("VMCTX_ENTRY")
+        .ok()
+        .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+        .map(|rva| base + rva);
+    let call_args: Vec<u64> = std::env::var("VMCTX_ARGS")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let opts = DetonateOptions {
+        max_steps,
+        export_reference,
+        dump: false,
+        entry_override,
+        args: call_args,
+        ..Default::default()
+    };
+    if let Some(e) = entry_override {
+        println!("entry override: {e:#x}");
+    }
 
     let hits = Rc::new(RefCell::new(0u64));
     let snapshot = Rc::new(RefCell::new(None));

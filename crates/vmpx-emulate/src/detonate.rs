@@ -132,6 +132,11 @@ pub struct DetonateOptions {
     /// reusable VMPXSNP1 snapshot at this path -- the same format `start_from_snapshot`
     /// and the CLI's `--snapshot` consume, so a later run can skip the long init.
     pub save_snapshot: Option<std::path::PathBuf>,
+    /// Begin execution at this VA instead of the PE entry (e.g. an exported
+    /// function), with `args` placed in RCX/RDX/R8/R9 verbatim. The DllMain
+    /// PROCESS_ATTACH arg default is skipped when this is set. Lets a caller reach
+    /// code (a VM entry) through an export rather than the host-coupled init path.
+    pub entry_override: Option<u64>,
 }
 
 /// Bounds for the in-model plugin lifecycle (all offline, step-capped).
@@ -178,6 +183,7 @@ impl Default for DetonateOptions {
             start_from_snapshot: None,
             force_return_stack_mb: None,
             save_snapshot: None,
+            entry_override: None,
         }
     }
 }
@@ -531,7 +537,11 @@ pub fn detonate_with(
     // explicit args, default to the PROCESS_ATTACH path — the attach branch is
     // the one that runs the protector's startup/unpack to OEP (a DETACH or null
     // reason returns almost immediately). Dynamic load => lpvReserved = NULL.
-    let args = if opts.args.is_empty() && pe.report().coff.characteristics & IMAGE_FILE_DLL != 0 {
+    let args = if opts.entry_override.is_some() {
+        // Custom entry (e.g. an export): pass the caller's args verbatim, no
+        // DllMain PROCESS_ATTACH default.
+        opts.args.clone()
+    } else if opts.args.is_empty() && pe.report().coff.characteristics & IMAGE_FILE_DLL != 0 {
         vec![image_base, DLL_PROCESS_ATTACH, 0]
     } else {
         opts.args.clone()
@@ -639,7 +649,8 @@ pub fn detonate_with(
     // unmapped sentinel. An OEP transfer, when it happens, stops the run earlier
     // via `OepHook` (`Stop::Hook`, with `observed.oep` set).
     let sentinel = img.return_sentinel();
-    let mut emu = img.prepare(entry, &args)?;
+    let start_rip = opts.entry_override.unwrap_or(entry);
+    let mut emu = img.prepare(start_rip, &args)?;
     let iat_initial = iat_range.map(|(lo, hi)| iat_fill::snapshot(&emu.mem, lo, hi));
     emu.hook = Some(hook);
     // Detonation is a concrete CPU run: by default resolve architecturally-
