@@ -34,7 +34,9 @@ mod path_graph;
 mod profile_explore;
 mod profile_paths;
 mod semantic_bootstrap;
-pub use semantic_bootstrap::{VmSeed, VmStreamStep, semantic_stream_decode};
+pub use semantic_bootstrap::{
+    SemanticHandlerStep, VmSeed, VmStreamStep, semantic_handler_stream, semantic_stream_decode,
+};
 mod semantic_exec;
 mod symbolic_domain;
 pub mod symbolic_hook;

@@ -35,9 +35,10 @@ fn main() {
 
     let mut fmt = NasmFormatter::new();
     for (label, va, n) in [
-        ("BAIL region (ExitProcess area)", 0x1435d0640u64, 40usize),
-        ("RaiseHardError caller", 0x143585080u64, 40usize),
-        ("spin-loop (0xfffff800)", 0x14374be60u64, 30usize),
+        ("trampoline exit (dispatch compute)", 0x1433e5e40u64, 48usize),
+        ("trampoline (jmp rbx)", 0x1433e5dd0u64, 16usize),
+        ("redirect target (rbx-rax pass?)", 0x1437582e0u64, 36usize),
+        ("RAISE target", 0x143585000u64, 20usize),
     ] {
         println!("\n=== {label} @ {va:#x} ===");
         match dump.read(va, n * 16) {

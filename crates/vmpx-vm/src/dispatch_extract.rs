@@ -35,6 +35,10 @@ pub struct DispatchExtractionCandidate {
     /// Static handler anchor established before the dispatch load, if any.
     pub handler_rebase: Option<Va>,
     pub handler_rebase_rva: Option<Rva>,
+    /// Set when the handler base is computed from runtime (bytecode-indexed)
+    /// state the static model cannot fold, so the anchor must be supplied by a
+    /// concrete semantic execution of the bootstrap. Opt-in, unproven.
+    pub handler_semantic_anchor: bool,
     /// Register holding the table base of a table-indexed dispatch.
     #[serde(skip)]
     pub table_register: Option<Register>,
@@ -329,16 +333,43 @@ pub(crate) fn is_active(disposition: NativeInstructionDisposition) -> bool {
 }
 
 pub(crate) fn is_source_load(instruction: &Instruction, vip: Register) -> bool {
-    matches!(
+    if !matches!(
         instruction.mnemonic(),
         Mnemonic::Mov | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Movzx
-    ) && instruction.op0_kind() == OpKind::Register
-        && instruction.op1_kind() == OpKind::Memory
-        && canonical(instruction.memory_base()) == canonical(vip)
+    ) || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Memory
+        || !has_flat_segment_address(instruction)
+    {
+        return false;
+    }
+    // Standard VMProtect VIP load: `[vip]`, VIP is the full-width base, no index,
+    // no displacement.
+    let standard = canonical(instruction.memory_base()) == canonical(vip)
         && instruction.memory_base().size() == 8
         && instruction.memory_index() == Register::None
-        && instruction.memory_displacement64() == 0
-        && has_flat_segment_address(instruction)
+        && instruction.memory_displacement64() == 0;
+    if standard {
+        return true;
+    }
+    // Opt-in: mutated VIP load `[base + vip*1 + disp]` / `[vip + index*1 + disp]`,
+    // where a fixed base (bytecode-section pointer) and a constant bias accompany
+    // the rolling VIP, carried in the index or base slot. The role enumeration and
+    // the full codec validation downstream disambiguate which operand is the VIP
+    // and fail closed on a wrong assignment, so broadening the recognizer cannot
+    // admit a false recovery on its own. Unproven; default-off.
+    if multi_stage_codec_recovery_enabled() {
+        let base = instruction.memory_base();
+        let index = instruction.memory_index();
+        let base_is_vip = canonical(base) == canonical(vip)
+            && base.size() == 8
+            && index != Register::None;
+        let index_is_vip = canonical(index) == canonical(vip)
+            && index.size() == 8
+            && instruction.memory_index_scale() == 1
+            && base != Register::None;
+        return base_is_vip || index_is_vip;
+    }
+    false
 }
 
 fn is_sign_extension(instruction: &Instruction, target: Register, width: BitWidth) -> bool {
@@ -489,6 +520,99 @@ fn static_handler_rebase(instruction: &Instruction, handler: Register) -> Option
         && instruction.memory_index() == Register::None
         && has_flat_segment_address(instruction))
     .then(|| Va(instruction.memory_displacement64()))
+}
+
+/// `MULTI_STAGE_CODEC_RECOVERY`: accept a two-stage handler codec -- a constant-base
+/// `lea handler,[const*scale+disp]` followed by the `add/adc handler,delta` dispatch
+/// -- which the single-stage model rejects as an unmodelled write. Opt-in + unproven
+/// (the base resolution follows the mutation's `mov reg,imm` prefix). Default-off, so
+/// the faithful single-stage path is unchanged; the downstream mapped-anchor check
+/// fails closed on a wrong base.
+fn multi_stage_codec_recovery_enabled() -> bool {
+    std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
+}
+
+/// Zero-extended width mask for a register's byte size.
+fn reg_mask(bytes: usize) -> u64 {
+    if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 }
+}
+
+/// Fold one constant-computable instruction into a running register-constant map.
+/// Returns `Some(value)` when `instruction`'s destination becomes a known constant
+/// (derived only from immediates and already-constant registers), else `None` (the
+/// destination is now non-constant and is removed from the map by the caller). Models
+/// the base-address arithmetic VMProtect's mutation scatters before the dispatch
+/// `add handler,delta`: mov/lea/add/sub/xor/and/or/shl/shr/rol/ror/not/neg/bswap/inc/dec.
+fn eval_const_write(consts: &std::collections::HashMap<Register, u64>, ins: &Instruction) -> Option<u64> {
+    if ins.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let dst = canonical(ins.op0_register());
+    let bytes = ins.op0_register().size();
+    let mask = reg_mask(bytes);
+    let reg_const = |r: Register| -> Option<u64> {
+        if r == Register::None { Some(0) } else { consts.get(&canonical(r)).copied() }
+    };
+    let cur = reg_const(dst);
+    let imm = || signed_immediate(ins, 1).map(|v| v as u64);
+    let folded = match ins.mnemonic() {
+        Mnemonic::Mov if ins.op1_kind() == OpKind::Immediate32 => u64::from(ins.immediate32()),
+        Mnemonic::Mov if ins.op1_kind() == OpKind::Register => reg_const(ins.op1_register())?,
+        Mnemonic::Lea if ins.op1_kind() == OpKind::Memory && has_flat_segment_address(ins) => {
+            let base = reg_const(ins.memory_base())?;
+            let index = reg_const(ins.memory_index())?;
+            base.wrapping_add(index.wrapping_mul(u64::from(ins.memory_index_scale())))
+                .wrapping_add(ins.memory_displacement64())
+        }
+        Mnemonic::Add if ins.op1_kind() == OpKind::Immediate32 => cur?.wrapping_add(imm()?),
+        Mnemonic::Sub if ins.op1_kind() == OpKind::Immediate32 => cur?.wrapping_sub(imm()?),
+        Mnemonic::Xor if ins.op1_kind() == OpKind::Immediate32 => cur? ^ imm()?,
+        Mnemonic::And if ins.op1_kind() == OpKind::Immediate32 => cur? & imm()?,
+        Mnemonic::Or if ins.op1_kind() == OpKind::Immediate32 => cur? | imm()?,
+        Mnemonic::Add if ins.op1_kind() == OpKind::Register => cur?.wrapping_add(reg_const(ins.op1_register())?),
+        Mnemonic::Xor if ins.op1_kind() == OpKind::Register => cur? ^ reg_const(ins.op1_register())?,
+        Mnemonic::Shl if ins.op1_kind() == OpKind::Immediate8 => cur? << (ins.immediate8() & 63),
+        Mnemonic::Shr if ins.op1_kind() == OpKind::Immediate8 => cur? >> (ins.immediate8() & 63),
+        Mnemonic::Not => !cur?,
+        Mnemonic::Neg => 0u64.wrapping_sub(cur?),
+        Mnemonic::Inc => cur?.wrapping_add(1),
+        Mnemonic::Dec => cur?.wrapping_sub(1),
+        Mnemonic::Bswap if bytes == 4 => u64::from((cur? as u32).swap_bytes()),
+        Mnemonic::Bswap if bytes == 8 => cur?.swap_bytes(),
+        Mnemonic::Rol if ins.op1_kind() == OpKind::Immediate8 && bytes == 4 => {
+            u64::from((cur? as u32).rotate_left(u32::from(ins.immediate8()) & 31))
+        }
+        Mnemonic::Ror if ins.op1_kind() == OpKind::Immediate8 && bytes == 4 => {
+            u64::from((cur? as u32).rotate_right(u32::from(ins.immediate8()) & 31))
+        }
+        _ => return None,
+    };
+    Some(folded & mask)
+}
+
+/// Forward-propagate register constants over `insns[start..upto]`, so a handler-base
+/// write can be evaluated against the constant state the mutation built up to it.
+fn const_map_upto(
+    insns: &[&DecodedInstruction],
+    start: usize,
+    upto: usize,
+) -> std::collections::HashMap<Register, u64> {
+    let mut consts = std::collections::HashMap::new();
+    for decoded in &insns[start..upto.min(insns.len())] {
+        let ins = &decoded.instruction;
+        if ins.op0_kind() == OpKind::Register {
+            let dst = canonical(ins.op0_register());
+            match eval_const_write(&consts, ins) {
+                Some(value) => {
+                    consts.insert(dst, value);
+                }
+                None => {
+                    consts.remove(&dst);
+                }
+            }
+        }
+    }
+    consts
 }
 
 fn is_exact_key_rebase(instruction: &Instruction, key: Register, vip: Register) -> bool {
@@ -697,7 +821,7 @@ fn attempt_candidate(
             }
         }
     }
-    let (handler_rebase, handler_rebase_rva) = match pre_source_handler_writes.as_slice() {
+    let (mut handler_rebase, mut handler_rebase_rva) = match pre_source_handler_writes.as_slice() {
         [] => (None, None),
         [decoded] => {
             let Some(base) = static_handler_rebase(&decoded.instruction, roles.handler) else {
@@ -712,6 +836,10 @@ fn attempt_candidate(
     if handler_rebase.is_some() && has_prior_source {
         return Err("handler register is modified before the encoded load".to_owned());
     }
+    // Set when a handler-base write in the dispatch body is runtime (bytecode-
+    // indexed) rather than const-foldable: the anchor is then promoted from a
+    // concrete semantic execution instead of static recovery.
+    let mut handler_semantic_anchor = false;
     let key_prefix_is_valid = has_prior_source
         || pre_source_key_writes.is_empty()
         || (vip_rebased_before_source
@@ -720,6 +848,7 @@ fn attempt_candidate(
         return Err("rolling-key register is modified before the encoded load".to_owned());
     }
 
+    let all_insns: &[&DecodedInstruction] = decoded;
     for (index, decoded) in decoded
         .iter()
         .enumerate()
@@ -743,6 +872,37 @@ fn attempt_candidate(
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.handler)) {
+            // Two-stage handler codec (opt-in, unproven): a constant-base
+            // `lea handler,[const*scale+disp]` before the dispatch `add/adc` is the
+            // handler base, not an unmodelled write. Resolve it to a static anchor;
+            // the mapped-anchor check downstream fails closed on a wrong base.
+            if multi_stage_codec_recovery_enabled() {
+                let consts = const_map_upto(all_insns, source_index + 1, index);
+                // `xadd op0, handler` writes the handler (op1) with the OLD op0; the
+                // handler base is then that constant (op0's prior value).
+                let handler_base = if instruction.mnemonic() == Mnemonic::Xadd
+                    && instruction.op1_kind() == OpKind::Register
+                    && canonical(instruction.op1_register()) == canonical(roles.handler)
+                {
+                    consts.get(&canonical(instruction.op0_register())).copied()
+                } else {
+                    eval_const_write(&consts, instruction)
+                };
+                if let Some(base) = handler_base {
+                    handler_rebase = Some(Va(base));
+                    handler_rebase_rva = Some(decoded.rva);
+                    continue;
+                }
+                // The base could not be const-folded because it is computed from
+                // the decoded bytecode (e.g. `lea handler,[opcode*k + const]`).
+                // Defer the anchor to a concrete semantic execution of the
+                // bootstrap, which resolves the runtime index. The codec body
+                // (VIP advance, key schedule) is still recovered statically.
+                if handler_rebase.is_none() {
+                    handler_semantic_anchor = true;
+                    continue;
+                }
+            }
             return Err(format!(
                 "handler register has an unmodelled write at {}",
                 decoded.rva
@@ -926,6 +1086,7 @@ fn attempt_candidate(
         vip_rebased_before_source,
         handler_rebase,
         handler_rebase_rva,
+        handler_semantic_anchor,
         table_register: None,
         vip_delta,
         handler_update,
@@ -1166,6 +1327,7 @@ fn attempt_table_indexed_candidate(
         vip_rebased_before_source: false,
         handler_rebase,
         handler_rebase_rva,
+        handler_semantic_anchor: false,
         table_register: Some(table),
         vip_delta,
         handler_update: decoded[handler_add_index].rva,

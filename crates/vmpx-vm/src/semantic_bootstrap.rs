@@ -18,11 +18,14 @@ use vmpx_disasm::{
 };
 use vmpx_pe::{PeImage, Rva, Va};
 
-/// Opt-in gate: the semantic bootstrap trace follows computed arms and breaks
-/// loops, so it is a labelled fallback, not a proof. Enabled with
-/// `VMPX_SEMANTIC_BOOTSTRAP=1`.
+/// The semantic bootstrap trace follows computed arms and breaks loops, so it is a
+/// labelled fallback, not a proof. It is consulted ONLY when the linear direct-jump
+/// trace fails to reach a register-indirect dispatch (a call-flattened / mutation-
+/// saturated bootstrap the linear walker stalls on), so enabling it by default can
+/// only turn a hard failure into a labelled recovery -- it never overrides a clean
+/// linear result. Default-on; set `VMPX_SEMANTIC_BOOTSTRAP=0` to force it off.
 pub(crate) fn semantic_bootstrap_enabled() -> bool {
-    std::env::var("VMPX_SEMANTIC_BOOTSTRAP").is_ok_and(|v| v == "1")
+    !std::env::var("VMPX_SEMANTIC_BOOTSTRAP").is_ok_and(|v| v == "0")
 }
 
 /// A `cmovcc` (conditional move) of any condition.
@@ -653,6 +656,234 @@ pub fn semantic_stream_decode(
         }
     }
     steps
+}
+
+/// One recovered VM dispatch from a semantic handler-stream walk: the handler the
+/// VM transferred to and the native site that dispatched to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SemanticHandlerStep {
+    pub index: usize,
+    /// The handler entry the dispatch transferred to.
+    pub handler: Va,
+    /// The native `jmp reg` / `push;ret` site that performed the dispatch.
+    pub dispatch_site: Va,
+    /// RSP at the dispatch (a VSP proxy; folds VM-stack depth changes).
+    pub vsp: u64,
+}
+
+/// Concretely execute a mutation-saturated VM entry from its bootstrap through the
+/// handler stream, recovering the sequence of handlers it dispatches to. This is
+/// the semantic-decode mode: where the parametric codec cannot be parametrized
+/// (perturb/compensate VIP mutation, interleaved junk, call-based decode
+/// subroutines), execution of the real bytes resolves every dispatch directly.
+///
+/// Soundness and scope. The walk is concrete: it executes exactly the native
+/// decode the protector emitted, so each recovered handler is the one the VM truly
+/// runs for this (input-independent) bytecode -- the same basis as [`VmSeed`] and
+/// [`semantic_stream_decode`]. It distinguishes a VM dispatch from an ordinary
+/// subroutine return by call-depth balance: a `ret` that unwinds a `call` we
+/// entered is intra-handler flow; a `jmp reg` or an unmatched `push target; ret`
+/// is a dispatch. A VM data-conditional branch is followed on the one arm the
+/// concrete state selects (loops are broken after one iteration via the per-handler
+/// visited set), so the result is one concrete path through the handler graph, not
+/// a forked full CFG -- labelled accordingly by the caller. It stops at the first
+/// out-of-image transfer (vmexit to native) or the handler/step budget.
+#[must_use]
+pub fn semantic_handler_stream(
+    pe: &PeImage<'_>,
+    start_rva: Rva,
+    max_handlers: usize,
+    max_steps: usize,
+) -> Vec<SemanticHandlerStep> {
+    let base = pe.optional.image_base.0;
+    let Some(start_va) = base.checked_add(u64::from(start_rva.0)) else {
+        return Vec::new();
+    };
+    let in_image = |va: u64| va != 0 && pe.optional.image_base.checked_rva_of(Va(va)).is_some();
+    let debug = std::env::var_os("VMPX_SEMCFG_DEBUG").is_some();
+    let mut e = Exec::new(pe, start_va);
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut steps: Vec<SemanticHandlerStep> = Vec::new();
+    let mut total = 0usize;
+    // Native call-return balance: a `ret` is a VM `push;ret` dispatch only at
+    // depth 0 (unmatched); a matched `ret` unwinds a decode subroutine we entered.
+    let mut depth: i64 = 0;
+    loop {
+        if total > max_steps || steps.len() >= max_handlers {
+            break;
+        }
+        let Some((ins, _)) = decode_at(pe, e.rip) else {
+            if debug {
+                eprintln!("[semcfg] decode failed @ {:#x} after {} handlers", e.rip, steps.len());
+            }
+            break;
+        };
+        total += 1;
+        let flow = ins.flow_control();
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        let site = e.rip;
+        match flow {
+            FlowControl::IndirectBranch => {
+                // `jmp reg` -- a VM dispatch to the next handler.
+                let target = e.src(&ins, 0);
+                if !in_image(target) {
+                    if debug {
+                        eprintln!("[semcfg] jmp out-of-image {target:#x} @ {site:#x}: vmexit");
+                    }
+                    break;
+                }
+                steps.push(SemanticHandlerStep {
+                    index: steps.len(),
+                    handler: Va(target),
+                    dispatch_site: Va(site),
+                    vsp: e.rsp,
+                });
+                visited.clear();
+                e.rip = target;
+            }
+            FlowControl::Return => {
+                let popped = e.read_mem(e.rsp, 8);
+                e.rsp = e.rsp.wrapping_add(8);
+                if depth > 0 {
+                    // Matched return from a decode subroutine: intra-handler flow.
+                    depth -= 1;
+                    if !in_image(popped) {
+                        break;
+                    }
+                    e.rip = popped;
+                } else {
+                    // Unmatched `push target; ret`: a VM dispatch.
+                    if !in_image(popped) {
+                        if debug {
+                            eprintln!("[semcfg] ret out-of-image {popped:#x} @ {site:#x}: vmexit");
+                        }
+                        break;
+                    }
+                    steps.push(SemanticHandlerStep {
+                        index: steps.len(),
+                        handler: Va(popped),
+                        dispatch_site: Va(site),
+                        vsp: e.rsp,
+                    });
+                    visited.clear();
+                    e.rip = popped;
+                }
+            }
+            FlowControl::IndirectCall => {
+                // API / helper call: step over (do not descend into foreign code).
+                e.rsp = e.rsp.wrapping_sub(8);
+                let r = e.rsp;
+                e.write_mem(r, 8, next);
+                e.rip = next;
+            }
+            FlowControl::Call => {
+                // Direct call: a decode subroutine (step in, balanced by its ret) or
+                // the `call $+5` PC-relative push idiom. Push the return and descend.
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                if target != 0 && in_image(target) {
+                    depth += 1;
+                    e.rip = target;
+                } else {
+                    e.rip = next;
+                }
+            }
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                let target = ins.near_branch64();
+                let decided = if taken { target } else { next };
+                let other = if taken { next } else { target };
+                e.rip = if visited.contains(&decided) && !visited.contains(&other) {
+                    other
+                } else {
+                    decided
+                };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+        if debug && total <= 40 {
+            eprintln!("[semcfg] {site:#x} {flow:?} {:?} -> rip={:#x} depth={depth} handlers={}", ins.mnemonic(), e.rip, steps.len());
+        }
+        visited.insert(e.rip);
+    }
+    steps
+}
+
+/// Execute the bootstrap concretely to its register-indirect dispatch and return
+/// the handler address it transfers to. This is the executed ground truth for a
+/// handler anchor the static codec model cannot derive -- a bytecode-indexed
+/// handler base `lea handler,[opcode*k + const]`, where execution resolves the
+/// runtime index that static const-folding cannot. Sound as a per-function
+/// constant for the same reason [`VmSeed`] is: the decoded handler stream is fixed
+/// (only the data it processes varies), so the first dispatch target is invariant.
+///
+/// Terminal handling mirrors [`semantic_bootstrap_trace`] exactly so the anchor is
+/// resolved at the identical dispatch the trace stops at: `jmp reg` yields the
+/// operand value; `push target; ret` yields the pushed target; an indirect call
+/// terminal is not a handler dispatch and yields `None`.
+pub fn semantic_dispatch_anchor(pe: &PeImage<'_>, start_rva: Rva, max_steps: usize) -> Option<Va> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(start_rva.0))?;
+    let in_image = |va: u64| va != 0 && pe.optional.image_base.checked_rva_of(Va(va)).is_some();
+    let mut e = Exec::new(pe, start_va);
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps > max_steps {
+            return None;
+        }
+        let (ins, _) = decode_at(pe, e.rip)?;
+        let flow = ins.flow_control();
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        match flow {
+            FlowControl::IndirectBranch => {
+                let target = e.src(&ins, 0);
+                return in_image(target).then_some(Va(target));
+            }
+            FlowControl::Return => {
+                let target = e.read_mem(e.rsp, 8);
+                return in_image(target).then_some(Va(target));
+            }
+            FlowControl::IndirectCall => return None,
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                let target = ins.near_branch64();
+                let decided = if taken { target } else { next };
+                let other = if taken { next } else { target };
+                e.rip = if visited.contains(&decided) && !visited.contains(&other) {
+                    other
+                } else {
+                    decided
+                };
+            }
+            FlowControl::Call => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+        visited.insert(e.rip);
+    }
 }
 
 /// Execute the bootstrap at `start_va` to its register-indirect dispatch, breaking

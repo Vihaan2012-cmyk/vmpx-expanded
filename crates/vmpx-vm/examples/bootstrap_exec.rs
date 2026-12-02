@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
-use vmpx_pe::{PeImage, Rva, Va};
+use vmpx_pe::{PeImage, Va};
 
 struct Exec<'a> {
     pe: &'a PeImage<'a>,

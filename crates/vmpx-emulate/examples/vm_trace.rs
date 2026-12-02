@@ -23,10 +23,42 @@ struct Trace {
     recording: Vec<Access3>,
     // per-dispatch sequence: (handler, vsp, vip, top-of-stack) = the VM program trace.
     seq: Rc<RefCell<Vec<(u64, u64, u64, u64)>>>,
+    // VMTRACE_LIC: watch the licensing region (rva 0xe000-0x17000); log the VM-dispatch
+    // index when native control enters it, to correlate the license check with the VM.
+    base: u64,
+    lic_watch: bool,
+    lic_lo: u64,
+    lic_hi: u64,
+    guards_passed: u64,
 }
 impl Hook for Trace {
     fn interest(&self) -> Interest { Interest { flow_all: true, read_all: true, write_all: true, ..Interest::NONE } }
     fn on_flow(&mut self, ev: &FlowEvent, cpu: &mut Cpu, m: &mut Memory) -> HookAction {
+        // Integrity-guard neutralization (from oep_pass): every failed guard funnels
+        // to RaiseHardError via the shared trampoline with rbx = the raise target;
+        // undo the offset (rbx -= rax) so it takes the PASS continuation instead of
+        // bailing to ExitProcess. One rule covers every guard on this path.
+        const TRAMP: u64 = 0x1433e5ddf;
+        const RAISE: u64 = 0x143585011;
+        if ev.to == TRAMP && cpu.reg(Register::RBX) == Some(RAISE) {
+            self.guards_passed += 1;
+            if self.guards_passed <= 4 {
+                // Full-state diagnostic: dump every register + the source of the jump,
+                // so we can see which register (if any) is the real guard offset and
+                // what the correct pass target is.
+                use Register::*;
+                let g = |r| cpu.reg(r).unwrap_or(0);
+                eprintln!(
+                    "GUARD-HIT #{} from={:#x} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+                    self.guards_passed, ev.from, g(RAX), g(RBX), g(RCX), g(RDX), g(RSI), g(RDI), g(RBP), g(RSP), g(R8), g(R9), g(R10), g(R11), g(R12), g(R13), g(R14), g(R15)
+                );
+            }
+            if std::env::var("VMTRACE_NOFIX").is_err() {
+                if let (Some(rbx), Some(rax)) = (cpu.reg(Register::RBX), cpu.reg(Register::RAX)) {
+                    cpu.set_reg(Register::RBX, rbx.wrapping_sub(rax));
+                }
+            }
+        }
         if ev.from == self.dispatch {
             if self.cur_handler != 0 {
                 let mut eff = self.effects.borrow_mut();
@@ -44,6 +76,16 @@ impl Hook for Trace {
             self.seq.borrow_mut().push((ev.to, r9, rsi, tos));
             self.cur_handler = ev.to;
             self.cur_vsp = r9;
+        }
+        if self.lic_watch {
+            let rva = ev.to.wrapping_sub(self.base);
+            if (self.lic_lo..=self.lic_hi).contains(&rva) {
+                eprintln!(
+                    "LIC rva={rva:#x} at dispatch #{} step={}",
+                    self.seq.borrow().len(),
+                    0u64, // step not tracked on flow; presence is the signal
+                );
+            }
         }
         HookAction::Continue
     }
@@ -83,6 +125,11 @@ fn main() {
         effects: Rc::clone(&effects),
         recording: Vec::new(),
         seq: Rc::clone(&seq),
+        base: pe.optional.image_base.0,
+        lic_watch: std::env::var("VMTRACE_LIC").is_ok(),
+        lic_lo: std::env::var("VMTRACE_LIC_LO").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0xe000),
+        lic_hi: std::env::var("VMTRACE_LIC_HI").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x17000),
+        guards_passed: 0,
     };
     let r = detonate_with(&pe, &opts, Some(Box::new(hook))).expect("detonate");
     println!("stop={:?} steps={} rip={:#x}", r.stop, r.steps, r.rip);

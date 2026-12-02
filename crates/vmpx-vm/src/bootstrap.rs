@@ -625,6 +625,17 @@ pub fn recover_bootstrap_dispatch(
         ));
     };
 
+    // Concrete dispatch anchor for a bytecode-indexed handler base the static
+    // model cannot fold. The jump target is independent of the (VIP, key) role
+    // labelling, so it is resolved once. Opt-in; see `MULTI_STAGE_CODEC_RECOVERY`.
+    let semantic_anchor = if std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
+        && crate::semantic_bootstrap::semantic_bootstrap_enabled()
+    {
+        crate::semantic_bootstrap::semantic_dispatch_anchor(pe, dispatch_trace_start, 200_000)
+    } else {
+        None
+    };
+
     let mut recovered = Vec::new();
     let mut rejected = 0_usize;
     let mut rejection_samples = Vec::new();
@@ -660,7 +671,22 @@ pub fn recover_bootstrap_dispatch(
                 )?;
                 for candidate in extraction.candidates {
                     let table = candidate.codec.table.as_ref();
-                    let handler_override = table.and_then(|table| table.table_base);
+                    let handler_override = table.and_then(|table| table.table_base).or_else(|| {
+                        // Two-stage handler codec (opt-in): the relative dispatch's
+                        // constant-base `lea` anchor acts as the handler base so the
+                        // anchor evaluates to base + delta. When the base is instead
+                        // bytecode-indexed (not const-foldable), the executed
+                        // semantic anchor supplies the concrete first-handler VA.
+                        if std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some() {
+                            candidate.handler_rebase.or(if candidate.handler_semantic_anchor {
+                                semantic_anchor
+                            } else {
+                                None
+                            })
+                        } else {
+                            None
+                        }
+                    });
                     let mut initial_state = match evaluate_initial_state(
                         pe,
                         entry,
