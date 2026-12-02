@@ -274,6 +274,17 @@ fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
         .unwrap_or(image_base);
     mem.poke(peb + PEB_IMAGE_BASE, &peb_image_base.to_le_bytes())?;
+    // When PEB.ImageBaseAddress names a synthetic host EXE (DLL detonated with no
+    // real EXE), map a minimal valid PE64 image there so a protector that reads the
+    // host EXE's header (SizeOfImage, section table) sees sane values instead of
+    // faulting / computing garbage from unmapped reads.
+    if peb_image_base != image_base {
+        let size = std::env::var("VMPX_FAKE_EXE_SIZE")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x0200_0000); // 32 MiB
+        map_fake_host_exe(mem, peb_image_base, size)?;
+    }
     mem.poke(peb + PEB_LDR, &ldr.to_le_bytes())?;
     // Optional protect-run command line: build an RTL_USER_PROCESS_PARAMETERS so the
     // CRT's argv/__wargv (which reads PEB.ProcessParameters.CommandLine, NOT
@@ -302,6 +313,47 @@ fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
         mem.poke(list + 8, &list.to_le_bytes())?;
     }
     Ok(teb)
+}
+
+/// Map a minimal valid PE64 image at `base` (a synthetic host EXE) so a protector
+/// that walks the main EXE's header finds plausible values. Lays down a DOS stub
+/// (`MZ`, `e_lfanew`), a PE signature, a COFF header (x64, one section,
+/// EXECUTABLE|LARGE_ADDRESS_AWARE), a PE32+ optional header (`ImageBase=base`,
+/// `SizeOfImage=size`, GUI subsystem), and one RWX section spanning the image.
+fn map_fake_host_exe(mem: &mut Memory, base: u64, size: u64) -> Result<(), LoadError> {
+    let size = size.max(0x10000) & !0xFFF;
+    mem.map(base, size, Perm::RWX)?;
+    let lfanew: u32 = 0x80;
+    mem.poke(base, b"MZ")?;
+    mem.poke(base + 0x3C, &lfanew.to_le_bytes())?;
+    let pe = base + u64::from(lfanew);
+    mem.poke(pe, b"PE\0\0")?;
+    // COFF file header.
+    mem.poke(pe + 4, &0x8664u16.to_le_bytes())?; // Machine = x64
+    mem.poke(pe + 6, &1u16.to_le_bytes())?; // NumberOfSections
+    mem.poke(pe + 20, &0xF0u16.to_le_bytes())?; // SizeOfOptionalHeader (PE32+)
+    mem.poke(pe + 22, &0x0022u16.to_le_bytes())?; // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    // PE32+ optional header.
+    let opt = pe + 24;
+    mem.poke(opt, &0x020Bu16.to_le_bytes())?; // Magic = PE32+
+    mem.poke(opt + 16, &0x1000u32.to_le_bytes())?; // AddressOfEntryPoint
+    mem.poke(opt + 24, &base.to_le_bytes())?; // ImageBase
+    mem.poke(opt + 32, &0x1000u32.to_le_bytes())?; // SectionAlignment
+    mem.poke(opt + 36, &0x200u32.to_le_bytes())?; // FileAlignment
+    let size32 = u32::try_from(size).unwrap_or(u32::MAX);
+    mem.poke(opt + 56, &size32.to_le_bytes())?; // SizeOfImage
+    mem.poke(opt + 60, &0x400u32.to_le_bytes())?; // SizeOfHeaders
+    mem.poke(opt + 68, &3u16.to_le_bytes())?; // Subsystem = CONSOLE (benign)
+    mem.poke(opt + 108, &16u32.to_le_bytes())?; // NumberOfRvaAndSizes
+    // One section covering the whole image.
+    let sec = opt + 0xF0;
+    mem.poke(sec, b".text\0\0\0")?;
+    mem.poke(sec + 8, &size32.to_le_bytes())?; // VirtualSize
+    mem.poke(sec + 12, &0x1000u32.to_le_bytes())?; // VirtualAddress
+    mem.poke(sec + 16, &size32.to_le_bytes())?; // SizeOfRawData
+    mem.poke(sec + 20, &0x400u32.to_le_bytes())?; // PointerToRawData
+    mem.poke(sec + 36, &0xE0000020u32.to_le_bytes())?; // CODE|EXECUTE|READ|WRITE
+    Ok(())
 }
 
 impl LoadedImage {
