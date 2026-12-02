@@ -86,6 +86,28 @@ pub(crate) fn semantic_codec_summary(trace: &DirectJumpTrace, handler: Register)
     ))
 }
 
+/// Parse a GPR name (diagnostic seed knob) to its 64-bit register.
+fn parse_reg(name: &str) -> Option<Register> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "rax" => Register::RAX,
+        "rbx" => Register::RBX,
+        "rcx" => Register::RCX,
+        "rdx" => Register::RDX,
+        "rsi" => Register::RSI,
+        "rdi" => Register::RDI,
+        "rbp" => Register::RBP,
+        "r8" => Register::R8,
+        "r9" => Register::R9,
+        "r10" => Register::R10,
+        "r11" => Register::R11,
+        "r12" => Register::R12,
+        "r13" => Register::R13,
+        "r14" => Register::R14,
+        "r15" => Register::R15,
+        _ => return None,
+    })
+}
+
 fn mask(bytes: u32) -> u64 {
     if bytes >= 8 { u64::MAX } else { (1u64 << (bytes * 8)) - 1 }
 }
@@ -702,6 +724,19 @@ pub fn semantic_handler_stream(
     let in_image = |va: u64| va != 0 && pe.optional.image_base.checked_rva_of(Va(va)).is_some();
     let debug = std::env::var_os("VMPX_SEMCFG_DEBUG").is_some();
     let mut e = Exec::new(pe, start_va);
+    // Hypothesis-testing seed for live-in VM-context registers (e.g. a VIP/base a
+    // packer runtime establishes before the entry). `VMPX_SEMCFG_SEED_REG=r8:0x..,
+    // rbp:0x..`. Diagnostic only -- a cold static walk never needs it.
+    if let Ok(spec) = std::env::var("VMPX_SEMCFG_SEED_REG") {
+        for part in spec.split(',') {
+            if let Some((name, value)) = part.split_once(':') {
+                let v = u64::from_str_radix(value.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+                if let Some(reg) = parse_reg(name.trim()) {
+                    e.set_reg(reg, v);
+                }
+            }
+        }
+    }
     let mut visited: HashSet<u64> = HashSet::new();
     let mut steps: Vec<SemanticHandlerStep> = Vec::new();
     let mut total = 0usize;
@@ -722,6 +757,33 @@ pub fn semantic_handler_stream(
         let flow = ins.flow_control();
         let next = e.rip.wrapping_add(ins.len() as u64);
         let site = e.rip;
+        if debug {
+            let dbg_n: usize = std::env::var("VMPX_SEMCFG_DEBUG_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60);
+            if total <= dbg_n {
+                let mem = (0..ins.op_count())
+                    .find(|&o| ins.op_kind(o) == OpKind::Memory)
+                    .map(|_| {
+                        let ea = e.ea(&ins);
+                        let img = pe.optional.image_base.checked_rva_of(Va(ea)).is_some();
+                        format!(" mem EA={ea:#x} in_image={img}")
+                    })
+                    .unwrap_or_default();
+                eprintln!(
+                    "[semtrace {total:>4}] {site:#x} {:<8?} rsp={:#x} r8={:#x} r10={:#x} rbx={:#x} rdx={:#x} rbp={:#x} r9={:#x} d={depth}{mem}",
+                    ins.mnemonic(),
+                    e.reg(Register::RSP),
+                    e.reg(Register::R8),
+                    e.reg(Register::R10),
+                    e.reg(Register::RBX),
+                    e.reg(Register::RDX),
+                    e.reg(Register::RBP),
+                    e.reg(Register::R9),
+                );
+            }
+        }
         match flow {
             FlowControl::IndirectBranch => {
                 // `jmp reg` -- a VM dispatch to the next handler.
