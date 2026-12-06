@@ -387,6 +387,9 @@ impl NtState {
         };
         let va = req_base & !(PAGE - 1);
         let len = round_up(req_base + size) - va;
+        if std::env::var_os("VMPX_PROTECT_LOG").is_some() {
+            eprintln!("[protect] va={va:#x} len={len:#x} new={new_protect:#x}");
+        }
         let old = mem.perm_at(va).map_or(PAGE_NOACCESS, protect_of);
         if mem.protect(va, len, perm_of(new_protect)).is_err() {
             return NtDispatch::Stop;
@@ -635,6 +638,10 @@ impl NtState {
             149 => vec![0, 0, 0],
             // SystemFirmwareTableInformation (76).
             76 => return Self::query_firmware(mem, buf, length, p_ret),
+            // SystemModuleInformation (11): protectors enumerate kernel drivers to
+            // scan for monitor/debugger drivers. Answer with a clean minimal list
+            // (ntoskrnl + hal only) so the scan finds nothing suspicious.
+            11 => return Self::query_modules(mem, buf, length, p_ret),
             _ => return NtDispatch::Status(STATUS_INVALID_INFO_CLASS),
         };
         if p_ret != 0 {
@@ -644,6 +651,71 @@ impl NtState {
             return NtDispatch::Status(STATUS_INFO_LENGTH_MISMATCH);
         }
         if buf != 0 && mem.write(buf, &bytes).is_err() {
+            return NtDispatch::Stop;
+        }
+        NtDispatch::Status(STATUS_SUCCESS)
+    }
+
+    /// `SystemModuleInformation` (class 11): an `RTL_PROCESS_MODULES`
+    /// (ULONG NumberOfModules, 4 bytes pad, then 296-byte entries). A clean,
+    /// minimal kernel-module list so a driver-name scan matches no monitor tool.
+    fn query_modules(mem: &mut Memory, buf: u64, length: u64, p_ret: u64) -> NtDispatch {
+        const ENTRY: usize = 296; // sizeof RTL_PROCESS_MODULE_INFORMATION (x64)
+        // Real-host passthrough (VMPX_REAL_HOST): the genuine loaded-driver list so a
+        // monitor-driver scan sees the real, clean machine. Falls back to a minimal
+        // synthetic list (ntoskrnl + hal) when disabled or unavailable.
+        let real: Vec<String> = if crate::hostreal::enabled() {
+            crate::hostreal::driver_names()
+                .unwrap_or_default()
+                .iter()
+                .map(|m| {
+                    if m.contains('.') {
+                        format!(r"\SystemRoot\System32\drivers\{m}")
+                    } else {
+                        format!(r"\SystemRoot\System32\drivers\{m}.sys")
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let default = [r"\SystemRoot\system32\ntoskrnl.exe", r"\SystemRoot\system32\hal.dll"];
+        let mut names: Vec<&str> = if real.is_empty() {
+            default.to_vec()
+        } else {
+            real.iter().map(String::as_str).collect()
+        };
+        // The real driver list often exceeds the caller's fixed buffer, and this
+        // protector retries at the same size rather than growing. Serve as many
+        // real entries as fit (with a matching NumberOfModules) so it gets a valid,
+        // genuine list instead of a perpetual INFO_LENGTH_MISMATCH.
+        let max_fit = (length as usize).saturating_sub(8) / ENTRY;
+        if !real.is_empty() && names.len() > max_fit {
+            names.truncate(max_fit);
+        }
+        let total = 8 + names.len() * ENTRY;
+        if p_ret != 0 {
+            let _ = mem.write_uint(p_ret, 4, total as u64);
+        }
+        if (length as usize) < total {
+            return NtDispatch::Status(STATUS_INFO_LENGTH_MISMATCH);
+        }
+        let mut data = vec![0u8; total];
+        data[0..4].copy_from_slice(&(names.len() as u32).to_le_bytes()); // NumberOfModules
+        for (i, path) in names.iter().enumerate() {
+            let off = 8 + i * ENTRY;
+            let image_base: u64 = 0xffff_f800_0000_0000 + (i as u64) * 0x0100_0000;
+            data[off + 0x10..off + 0x18].copy_from_slice(&image_base.to_le_bytes()); // ImageBase
+            data[off + 0x18..off + 0x1c].copy_from_slice(&0x0040_0000u32.to_le_bytes()); // ImageSize
+            data[off + 0x20..off + 0x22].copy_from_slice(&(i as u16).to_le_bytes()); // LoadOrderIndex
+            data[off + 0x24..off + 0x26].copy_from_slice(&1u16.to_le_bytes()); // LoadCount
+            let fname = path.rfind('\\').map_or(0, |p| p + 1);
+            data[off + 0x26..off + 0x28].copy_from_slice(&(fname as u16).to_le_bytes()); // OffsetToFileName
+            let b = path.as_bytes();
+            let n = b.len().min(255);
+            data[off + 0x28..off + 0x28 + n].copy_from_slice(&b[..n]); // FullPathName
+        }
+        if buf != 0 && mem.write(buf, &data).is_err() {
             return NtDispatch::Stop;
         }
         NtDispatch::Status(STATUS_SUCCESS)

@@ -160,6 +160,14 @@ pub trait Hook {
     fn on_syscall(&mut self, _cpu: &mut Cpu, _mem: &mut Memory) -> Option<HookAction> {
         None
     }
+    /// A guest memory access faulted on a permission violation at `addr` (kind
+    /// `access`); `cpu.rip` is the faulting instruction. The hook may deliver it
+    /// as a guest exception (#PF) and set up recovery. `Some(Redirect)` = it
+    /// redirected execution (e.g. into an exception handler) — resume the run;
+    /// `Some(Stop)`/`None` = not handled, fail closed with the original fault.
+    fn on_fault(&mut self, _addr: u64, _access: Access, _cpu: &mut Cpu, _mem: &mut Memory) -> Option<HookAction> {
+        None
+    }
     /// Which events this hook can be affected by; `run`/`run_until` skip
     /// building and delivering the rest. Re-queried after every delivered
     /// callback and at the start of each `run`/`run_until`, so it may depend on
@@ -476,6 +484,11 @@ pub struct Emulator {
     /// in the code generation, so a guest code write invalidates it the same way
     /// it invalidates the caches.
     absent: Box<[u64]>,
+    /// Diagnostic (VMPX_HASHWATCH): track contiguous ascending read-runs to spot
+    /// integrity-hash/scan loops. `hw_next` is the expected next contiguous addr.
+    hashwatch: bool,
+    hw_lo: u64,
+    hw_next: u64,
 }
 
 // Slots in each shape-recognizer cache. The protector flattens its
@@ -779,6 +792,9 @@ impl Emulator {
             lzma_sd_end: 0,
             lzma_sd_done: 0,
             absent: vec![0u64; ABSENT_SLOTS].into_boxed_slice(),
+            hashwatch: std::env::var_os("VMPX_HASHWATCH").is_some(),
+            hw_lo: 0,
+            hw_next: 0,
         }
     }
 
@@ -1659,6 +1675,9 @@ impl Emulator {
                         self.bcache[slot] = Some(b);
                         left -= done;
                         if let Some(s) = stop {
+                            if self.try_fault_deliver(&s) {
+                                continue;
+                            }
                             return s;
                         }
                         continue;
@@ -1668,6 +1687,9 @@ impl Emulator {
             }
             self.prof.single += 1;
             if let Err(s) = self.step() {
+                if self.try_fault_deliver(&s) {
+                    continue;
+                }
                 return s;
             }
             left -= 1;
@@ -1920,6 +1942,29 @@ impl Emulator {
         Box::new(Stop::Fault { rip: self.cur.0, addr, access })
     }
 
+    /// Offer a permission fault to the hook as a deliverable guest exception
+    /// (#PF). On `Redirect` the hook set up recovery (e.g. an exception handler
+    /// with the faulting instruction as its resume point); the run continues.
+    /// Returns `true` iff execution was redirected.
+    #[cold]
+    fn try_fault_deliver(&mut self, s: &Stop) -> bool {
+        let Stop::Fault { rip, addr, access } = *s else { return false };
+        // Position the CPU at the faulting instruction so a CONTINUE_EXECUTION
+        // handler retries it (after it has made the page accessible).
+        self.cpu.rip = rip;
+        let redirected = {
+            let Self { hook, cpu, mem, .. } = self;
+            matches!(
+                hook.as_mut().and_then(|h| h.on_fault(addr, access, cpu, mem)),
+                Some(HookAction::Redirect)
+            )
+        };
+        if redirected {
+            self.refresh_gate();
+        }
+        redirected
+    }
+
     /// Re-read the hook's interest (it may have changed in a callback).
     #[cold]
     #[inline(never)]
@@ -1988,6 +2033,18 @@ impl Emulator {
             self.mem_hook(MemEvent { addr, size, access: Access::Read, value: None })?;
         }
         let v = self.mem.read_uint(addr, size as usize).map_err(|f| self.fault(f.addr, f.access))?;
+        if self.hashwatch {
+            if addr == self.hw_next {
+                self.hw_next = addr + u64::from(size);
+            } else {
+                let run = self.hw_next.saturating_sub(self.hw_lo);
+                if run >= 0x400 {
+                    eprintln!("[hashwatch] step={} scanned [{:#x},{:#x}) len={run:#x} end-rip={:#x}", self.steps, self.hw_lo, self.hw_next, self.cur.0);
+                }
+                self.hw_lo = addr;
+                self.hw_next = addr + u64::from(size);
+            }
+        }
         if self.observe.detail {
             self.det = (Some(addr), Some(v));
         }
@@ -2777,27 +2834,60 @@ impl Emulator {
                 }
             }
             Mnemonic::Push => {
-                let ok = match ins.op0_kind() {
-                    OpKind::Register => ins.op0_register().is_gpr64(),
-                    OpKind::Memory => ins.memory_size().size() == 8,
-                    OpKind::Immediate8to64 | OpKind::Immediate32to64 => true,
-                    _ => false,
+                // 64-bit default, plus 16-bit operand-size pushes (protector stack
+                // obfuscation: push r16 / push word[mem] / push imm16).
+                let size: u32 = match ins.op0_kind() {
+                    OpKind::Register => {
+                        let r = ins.op0_register();
+                        if r.is_gpr64() {
+                            8
+                        } else if r.is_gpr16() {
+                            2
+                        } else {
+                            return Err(self.unsup());
+                        }
+                    }
+                    OpKind::Memory => match ins.memory_size().size() {
+                        8 => 8,
+                        2 => 2,
+                        _ => return Err(self.unsup()),
+                    },
+                    OpKind::Immediate8to64 | OpKind::Immediate32to64 => 8,
+                    OpKind::Immediate16 | OpKind::Immediate8to16 => 2,
+                    _ => return Err(self.unsup()),
                 };
-                if !ok {
-                    return Err(self.unsup());
+                let v = self.read_op(ins, 0, size)?;
+                if size == 8 {
+                    self.push64(v)?;
+                } else {
+                    let sp = self.cpu.regs[RSP].wrapping_sub(2);
+                    self.store(sp, 2, v & 0xffff)?;
+                    self.cpu.regs[RSP] = sp;
                 }
-                let v = self.read_op(ins, 0, 8)?;
-                self.push64(v)?;
             }
             Mnemonic::Pop => {
-                let reg64 = ins.op0_kind() == OpKind::Register && ins.op0_register().is_gpr64();
-                if !reg64 && ins.code() != Code::Pop_rm64 {
-                    return Err(self.unsup());
-                }
+                let size: u32 = match ins.op0_kind() {
+                    OpKind::Register => {
+                        let r = ins.op0_register();
+                        if r.is_gpr64() {
+                            8
+                        } else if r.is_gpr16() {
+                            2
+                        } else {
+                            return Err(self.unsup());
+                        }
+                    }
+                    OpKind::Memory => match ins.memory_size().size() {
+                        8 => 8,
+                        2 => 2,
+                        _ => return Err(self.unsup()),
+                    },
+                    _ => return Err(self.unsup()),
+                };
                 let sp = self.cpu.regs[RSP];
-                let v = self.load(sp, 8)?;
-                self.cpu.regs[RSP] = sp.wrapping_add(8);
-                self.write_op(ins, 0, 8, v)?;
+                let v = self.load(sp, size)?;
+                self.cpu.regs[RSP] = sp.wrapping_add(size as u64);
+                self.write_op(ins, 0, size, v)?;
             }
             Mnemonic::Jmp => {
                 let t = self.branch_target(ins)?;

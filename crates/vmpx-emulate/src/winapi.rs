@@ -43,6 +43,10 @@ const RSP: usize = 4;
 // Deterministic in-model address pools, each far from the loader's regions and
 // from each other so a map never collides.
 const ALLOC_BASE: u64 = 0x0000_0050_0000_0000; // VirtualAlloc/HeapAlloc pages
+// Return address pushed for a vectored-exception-handler call; a `ret` here is
+// the handler returning (caught in `on_flow`). Distinct, unmapped, recognisable.
+const VEH_SENTINEL: u64 = 0x0000_0040_DEAD_1000;
+const VEH_COOKIE_BASE: u64 = 0x0000_0040_DEAD_2000; // AddVectoredExceptionHandler handles
 const PROC_BASE: u64 = 0x0000_0060_0000_0000; // GetProcAddress result sentinels
 const HMODULE_BASE: u64 = 0x0000_0070_0000_0000; // LoadLibrary/GetModuleHandle
 use crate::loader::PROCESS_HEAP; // GetProcessHeap == PEB.ProcessHeap
@@ -239,6 +243,33 @@ pub struct WinApiHook {
     snap_next: u64,
     /// Last filter passed to `SetUnhandledExceptionFilter` (never invoked).
     unhandled_filter: u64,
+    /// Registered vectored exception handlers: (cookie, handler VA) in call order
+    /// (front first). `AddVectoredExceptionHandler(First=1,...)` inserts at front.
+    veh: Vec<(u64, u64)>,
+    veh_cookie: u64,
+    /// In-flight `RaiseException` VEH-chain walk, if any (see `raise_exception`).
+    veh_pending: Option<VehPending>,
+}
+
+/// State of an in-flight `RaiseException` vectored-handler chain walk. Each handler
+/// is invoked as a guest call returning to [`VEH_SENTINEL`]; `on_flow` catches that
+/// return and either resumes at the handler-adjusted `CONTEXT` (CONTINUE_EXECUTION),
+/// tries the next handler (CONTINUE_SEARCH), or restores `resume_*` when exhausted.
+struct VehPending {
+    /// Guest VA of the `EXCEPTION_POINTERS` passed to each handler.
+    eptrs: u64,
+    /// Guest VA of the `CONTEXT` (read back on CONTINUE_EXECUTION).
+    ctx: u64,
+    /// Handlers not yet tried, in call order.
+    remaining: std::collections::VecDeque<u64>,
+    /// State to restore (RaiseException returns normally) if no handler continues.
+    resume_regs: [u64; 16],
+    resume_rip: u64,
+    resume_rflags: u64,
+    /// True when this walk delivers a hardware fault (#PF). On exhaustion a fault
+    /// fails closed (retrying the faulting instruction would loop); a software
+    /// RaiseException instead returns normally.
+    is_fault: bool,
 }
 
 /// A module as reported by the module enumeration APIs.
@@ -370,6 +401,9 @@ impl WinApiHook {
             snapshots: BTreeMap::new(),
             snap_next: SNAPHANDLE_BASE,
             unhandled_filter: 0,
+            veh: Vec::new(),
+            veh_cookie: 0,
+            veh_pending: None,
         }
     }
 
@@ -924,7 +958,35 @@ impl WinApiHook {
             self.note(&format!("{api}({}) -> NULL", name.to_lowercase()));
             return 0;
         }
-        self.module_handle(mem, name)
+        // GetModuleHandle only QUERIES whether a module is already mapped; it must
+        // return NULL for one that is not present (as a clean host does). Minting a
+        // fake module for any queried name made a protector's probe for an analysis
+        // DLL (e.g. `dateinj01.dll`) read as "the monitor is loaded". LoadLibrary
+        // still loads (mints) on demand.
+        if api.starts_with("GetModuleHandle") && name != "<self>" && !self.module_present(&name.to_lowercase()) {
+            self.last_error = ERROR_MOD_NOT_FOUND;
+            self.note(&format!("{api}({}) -> NULL (not present)", name.to_lowercase()));
+            if std::env::var_os("VMPX_MODLOG").is_some() {
+                eprintln!("[mod] {api}({}) -> NULL (not present)", name.to_lowercase());
+            }
+            return 0;
+        }
+        let h = self.module_handle(mem, name);
+        if std::env::var_os("VMPX_MODLOG").is_some() {
+            eprintln!("[mod] {api}({}) -> {h:#x}", name.to_lowercase());
+        }
+        h
+    }
+
+    /// Whether `key` (a lowercase module name) is a module a clean host would have
+    /// mapped: already loaded here, a seeded/known system DLL, an api-set contract,
+    /// or a real file under System32. Anything else is absent (GetModuleHandle NULL).
+    fn module_present(&self, key: &str) -> bool {
+        self.name_handles.contains_key(key)
+            || self.export_reference.contains_key(key)
+            || key.starts_with("api-ms-win-")
+            || key.starts_with("ext-ms-win-")
+            || crate::system_root().join("System32").join(key).is_file()
     }
 
     /// Audit an ntdll syscall that probes for a debugger / VM / sandbox.
@@ -1505,7 +1567,8 @@ impl WinApiHook {
                 }
             }
             // HeapAlloc(hHeap, dwFlags, dwBytes) — pages are already zeroed.
-            (_, "HeapAlloc") => {
+            // RtlAllocateHeap is the ntdll forward (same signature).
+            (_, "HeapAlloc" | "RtlAllocateHeap") => {
                 let size = Self::arg(cpu, 2);
                 let va = self.alloc(mem, size);
                 if va != 0 {
@@ -1515,7 +1578,7 @@ impl WinApiHook {
             }
             // HeapReAlloc(hHeap, dwFlags, lpMem, dwBytes): a fresh block with the
             // old contents copied in (the bump allocator never grows in place).
-            (_, "HeapReAlloc") => {
+            (_, "HeapReAlloc" | "RtlReAllocateHeap") => {
                 let old_ptr = Self::arg(cpu, 2);
                 let size = Self::arg(cpu, 3);
                 if old_ptr == 0 {
@@ -1546,7 +1609,7 @@ impl WinApiHook {
             }
             // HeapSize(hHeap, dwFlags, lpMem) -> SIZE_T: the recorded block size,
             // or (SIZE_T)-1 for a block we did not allocate.
-            (_, "HeapSize") => {
+            (_, "HeapSize" | "RtlSizeHeap") => {
                 let p = Self::arg(cpu, 2);
                 Dispatch::Ret(self.heap_sizes.get(&p).copied().unwrap_or(u64::MAX))
             }
@@ -1562,6 +1625,9 @@ impl WinApiHook {
                 let size = Self::arg(cpu, 1);
                 let new_prot = Self::arg(cpu, 2);
                 let old_ptr = Self::arg(cpu, 3);
+                if std::env::var_os("VMPX_PROTECT_LOG").is_some() {
+                    eprintln!("[vprotect] addr={addr:#x} size={size:#x} new={new_prot:#x}");
+                }
                 let old = mem.perm_at(addr).map_or(PAGE_READONLY, perm_to_page);
                 if old_ptr != 0 && mem.write_uint(old_ptr, 4, u64::from(old)).is_err() {
                     return Dispatch::Stop;
@@ -1572,7 +1638,7 @@ impl WinApiHook {
                 }
             }
             // Frees are a no-op in the bump model; report success.
-            (_, "VirtualFree" | "HeapFree") => Dispatch::Ret(1),
+            (_, "VirtualFree" | "HeapFree" | "RtlFreeHeap") => Dispatch::Ret(1),
             // LocalAlloc/GlobalAlloc(uFlags, dwBytes): fixed-memory blocks from
             // the same zeroed bump pool; Free returns NULL on success.
             (_, "LocalAlloc" | "GlobalAlloc") => {
@@ -2189,22 +2255,89 @@ impl WinApiHook {
                 | "TryEnterCriticalSection") => Dispatch::Ret(1),
             (_, "InitializeCriticalSection" | "EnterCriticalSection" | "LeaveCriticalSection"
                 | "DeleteCriticalSection") => Dispatch::Void,
+            // ntdll forwards (kernel32 thunks to these). NTSTATUS, success = 0.
+            (_, "RtlInitializeCriticalSection" | "RtlInitializeCriticalSectionAndSpinCount"
+                | "RtlInitializeCriticalSectionEx" | "RtlEnterCriticalSection"
+                | "RtlLeaveCriticalSection" | "RtlDeleteCriticalSection") => Dispatch::Ret(0),
+            (_, "RtlTryEnterCriticalSection") => Dispatch::Ret(1),
+
+            // ---- Vectored exception handlers --------------------------------
+            // Register a VEH (kernel32 forwards to the ntdll Rtl form). First!=0
+            // inserts at the front of the call order. Returns an opaque cookie.
+            (_, "AddVectoredExceptionHandler" | "RtlAddVectoredExceptionHandler") => {
+                let first = Self::arg(cpu, 0);
+                let handler = Self::arg(cpu, 1);
+                if handler == 0 {
+                    return Dispatch::Ret(0);
+                }
+                self.veh_cookie += 1;
+                let cookie = VEH_COOKIE_BASE + self.veh_cookie;
+                if first != 0 {
+                    self.veh.insert(0, (cookie, handler));
+                } else {
+                    self.veh.push((cookie, handler));
+                }
+                Dispatch::Ret(cookie)
+            }
+            (_, "RemoveVectoredExceptionHandler" | "RtlRemoveVectoredExceptionHandler") => {
+                let h = Self::arg(cpu, 0);
+                let before = self.veh.len();
+                self.veh.retain(|&(c, _)| c != h);
+                Dispatch::Ret(u64::from(self.veh.len() != before))
+            }
+
+            // String compare (lstrcmp/lstrcmpi, A/W). Modeled exactly: a blunt
+            // lenient "1" (always not-equal) can break a verify that expects
+            // equality. Returns -1/0/1 like the API.
+            (_, "lstrcmpA" | "lstrcmpiA" | "lstrcmpW" | "lstrcmpiW") => {
+                let wide = func.ends_with('W');
+                let ci = func.contains("cmpi");
+                let rd = |p: u64| if p == 0 { Some(String::new()) }
+                    else if wide { read_wstr(mem, p) } else { read_cstr(mem, p) };
+                match (rd(Self::arg(cpu, 0)), rd(Self::arg(cpu, 1))) {
+                    (Some(a), Some(b)) => {
+                        let (a, b) = if ci { (a.to_lowercase(), b.to_lowercase()) } else { (a, b) };
+                        let r: i64 = match a.cmp(&b) {
+                            std::cmp::Ordering::Less => -1,
+                            std::cmp::Ordering::Equal => 0,
+                            std::cmp::Ordering::Greater => 1,
+                        };
+                        Dispatch::Ret(r as u64)
+                    }
+                    _ => Dispatch::Stop,
+                }
+            }
 
             (_, "IsDebuggerPresent") => {
                 self.note("IsDebuggerPresent -> FALSE");
                 Dispatch::Ret(0)
             }
+            // Protectors probe for analysis-tool windows by class/title (OllyDbg,
+            // x64dbg, ProcMon, …). The clean sandbox has no such window: NULL =
+            // not found. (Lenient's blanket "1" would read as "monitor found".)
+            (_, "FindWindowA" | "FindWindowW" | "FindWindowExA" | "FindWindowExW"
+                | "GetForegroundWindow") => Dispatch::Ret(0),
+            // Pointer-validity probes: every guest pointer in this model is backed,
+            // so none is "bad" (0 = accessible).
+            (_, "IsBadReadPtr" | "IsBadWritePtr" | "IsBadHugeReadPtr" | "IsBadHugeWritePtr"
+                | "IsBadStringPtrA" | "IsBadStringPtrW" | "IsBadCodePtr") => Dispatch::Ret(0),
+            // GetVersion(): Windows 10 build 19041 (HIWORD build, LOWORD major|minor).
+            (_, "GetVersion") => Dispatch::Ret(0x4A61_000A),
             // ---- Host identity (clean, deterministic; see hostmodel) ---------
             // User/computer name: a generic benign user and host.
             (_, "GetUserNameA" | "GetUserNameW") => {
                 let (buf, pcb) = (Self::arg(cpu, 0), Self::arg(cpu, 1));
                 let wide = func.ends_with('W');
-                self.name_inout(mem, crate::hostmodel::USER_NAME, wide, (buf, pcb), true, ERROR_INSUFFICIENT_BUFFER)
+                let real = crate::hostreal::enabled().then(crate::hostreal::user_name).flatten();
+                let name = real.as_deref().unwrap_or(crate::hostmodel::USER_NAME);
+                self.name_inout(mem, name, wide, (buf, pcb), true, ERROR_INSUFFICIENT_BUFFER)
             }
             (_, "GetComputerNameA" | "GetComputerNameW") => {
                 let (buf, pcb) = (Self::arg(cpu, 0), Self::arg(cpu, 1));
                 let wide = func.ends_with('W');
-                self.name_inout(mem, crate::hostmodel::COMPUTER_NAME, wide, (buf, pcb), false, ERROR_BUFFER_OVERFLOW)
+                let real = crate::hostreal::enabled().then(crate::hostreal::computer_name).flatten();
+                let name = real.as_deref().unwrap_or(crate::hostmodel::COMPUTER_NAME);
+                self.name_inout(mem, name, wide, (buf, pcb), false, ERROR_BUFFER_OVERFLOW)
             }
             // GetComputerNameExA/W(NameType, buf, *size): host-name formats give the
             // host; the DNS-domain formats give "" (a workgroup machine). The
@@ -2471,7 +2604,9 @@ impl Hook for WinApiHook {
             read: [kusd, self.watch_span],
             write: [kusd, self.nt_mem_span],
             flow: [st, ex],
-            flow_all: st.1 == u64::MAX || ex.1 == u64::MAX,
+            // While a VEH chain is in flight, watch every transfer so the
+            // handler's return to the (unmapped, out-of-span) VEH_SENTINEL is seen.
+            flow_all: st.1 == u64::MAX || ex.1 == u64::MAX || self.veh_pending.is_some(),
             ..Interest::NONE
         }
     }
@@ -2506,6 +2641,11 @@ impl Hook for WinApiHook {
     }
 
     fn on_flow(&mut self, ev: &FlowEvent, cpu: &mut Cpu, mem: &mut Memory) -> HookAction {
+        // A vectored exception handler returning to its sentinel: advance the
+        // chain walk (checked before the stub-span gate; the sentinel is unmapped).
+        if ev.to == VEH_SENTINEL && self.veh_pending.is_some() {
+            return self.veh_handler_returned(cpu, mem);
+        }
         // A protector reaches a stub by `call`/`jmp` or the `push addr; ret`
         // idiom (the popped target is the stub); all three are dispatched.
         if !matches!(ev.kind, FlowKind::Call | FlowKind::Jmp | FlowKind::Ret) {
@@ -2592,6 +2732,32 @@ impl Hook for WinApiHook {
                 HookAction::Stop
             }
         })
+    }
+
+    /// A permission fault: deliver it to the VEH chain as an ACCESS_VIOLATION
+    /// (#PF) so a guard-page / on-demand-decryption handler can fix the page and
+    /// retry the faulting instruction. `None` when no VEH is registered (the
+    /// emulator then fails closed with the original fault).
+    fn on_fault(&mut self, addr: u64, access: Access, cpu: &mut Cpu, mem: &mut Memory) -> Option<HookAction> {
+        if self.veh.is_empty() {
+            return None;
+        }
+        // EXCEPTION_RECORD params: [access kind (0=read,1=write,8=execute), address].
+        let acc = match access {
+            Access::Write => 1u64,
+            Access::Exec => 8,
+            Access::Read => 0,
+        };
+        let (resume_regs, resume_rip, resume_rflags) = (cpu.regs, cpu.rip, cpu.rflags);
+        self.log_call(format!(
+            "#PF access={acc} addr={addr:#x} rip={resume_rip:#x} -> {} VEH handler(s)",
+            self.veh.len()
+        ));
+        const STATUS_ACCESS_VIOLATION: u64 = 0xC000_0005;
+        Some(self.begin_veh_dispatch(
+            STATUS_ACCESS_VIOLATION, 0, resume_rip, &[acc, addr], resume_regs, resume_rip,
+            resume_rflags, true, cpu, mem,
+        ))
     }
 }
 
@@ -2727,6 +2893,11 @@ impl WinApiHook {
             self.note(&format!("NETWORK-BLOCKED {dll}!{func} (run stopped)"));
             return HookAction::Stop;
         }
+        // RaiseException dispatches into the registered VEH chain (handler calls
+        // need a flow redirect, not a plain Dispatch), so it is handled here.
+        if func == "RaiseException" {
+            return self.raise_exception(ev, cpu, mem);
+        }
         let sab = Self::stack_arg_base(ev, cpu);
         if func.starts_with("MessageBox") {
             let wide = func.ends_with('W');
@@ -2819,6 +2990,158 @@ impl WinApiHook {
             _ => 0x20,
         };
         cpu.regs[RSP].wrapping_add(shadow)
+    }
+
+    /// `RaiseException(code, flags, nargs, args)`: build the exception/context
+    /// records and walk the registered VEH chain. With no handler registered it
+    /// returns normally. A handler runs as a guest call returning to
+    /// [`VEH_SENTINEL`]; `veh_handler_returned` advances the walk.
+    fn raise_exception(&mut self, ev: &FlowEvent, cpu: &mut Cpu, mem: &mut Memory) -> HookAction {
+        let code = Self::arg(cpu, 0);
+        let flags = Self::arg(cpu, 1);
+        let nargs = (Self::arg(cpu, 2) as usize).min(15);
+        let args_ptr = Self::arg(cpu, 3);
+        let mut params = [0u64; 15];
+        if args_ptr != 0 {
+            for (i, p) in params.iter_mut().take(nargs).enumerate() {
+                *p = mem.read_uint(args_ptr + (i as u64) * 8, 8).unwrap_or(0);
+            }
+        }
+        // Resume to RaiseException's normal return point (pops the stub frame);
+        // this is the state a CONTINUE_EXECUTION resumes, and the exhaustion fallback.
+        if !matches!(Self::resume(ev, cpu, mem), HookAction::Redirect) {
+            return HookAction::Stop;
+        }
+        let resume_regs = cpu.regs;
+        let resume_rip = cpu.rip;
+        let resume_rflags = cpu.rflags;
+        self.log_call(format!(
+            "RaiseException(code={code:#x},flags={flags:#x}) from={:#x} -> {} VEH handler(s)",
+            ev.from,
+            self.veh.len()
+        ));
+        if self.veh.is_empty() {
+            return HookAction::Redirect; // nothing to deliver to: returns normally
+        }
+        self.begin_veh_dispatch(
+            code, flags, resume_rip, &params[..nargs], resume_regs, resume_rip, resume_rflags, false,
+            cpu, mem,
+        )
+    }
+
+    /// Deliver an exception (software `RaiseException` or a hardware #PF) to the
+    /// VEH chain: build EXCEPTION_RECORD + CONTEXT (zeroed Dr0-7) +
+    /// EXCEPTION_POINTERS in scratch, snapshot the resume state, and enter the
+    /// first handler. `is_fault` marks a #PF (exhaustion fails closed).
+    #[allow(clippy::too_many_arguments)]
+    fn begin_veh_dispatch(
+        &mut self,
+        code: u64,
+        flags: u64,
+        address: u64,
+        params: &[u64],
+        resume_regs: [u64; 16],
+        resume_rip: u64,
+        resume_rflags: u64,
+        is_fault: bool,
+        cpu: &mut Cpu,
+        mem: &mut Memory,
+    ) -> HookAction {
+        // Scratch: CONTEXT (0x4D0) ++ EXCEPTION_RECORD (0x98) ++ EXCEPTION_POINTERS (0x10).
+        let scratch = self.alloc(mem, 0x4D0 + 0x98 + 0x10);
+        if scratch == 0 {
+            return HookAction::Stop;
+        }
+        let (ctx, er, eptrs) = (scratch, scratch + 0x4D0, scratch + 0x4D0 + 0x98);
+        // CONTEXT: AMD64 | CONTROL|INTEGER|SEGMENTS|FLOATING_POINT|DEBUG_REGISTERS.
+        let _ = mem.write_uint(ctx + 0x30, 4, 0x0010_001F);
+        let _ = mem.write_uint(ctx + 0x34, 4, u64::from(cpu.mxcsr));
+        for (off, sel) in [(0x38u64, 0x33u64), (0x3A, 0x2B), (0x3C, 0x2B), (0x3E, 0x53), (0x40, 0x2B), (0x42, 0x2B)] {
+            let _ = mem.write_uint(ctx + off, 2, sel);
+        }
+        let _ = mem.write_uint(ctx + 0x44, 4, resume_rflags & 0xffff_ffff);
+        // Dr0..Dr7 (0x48..0x78) stay zero: no hardware breakpoints (clean host).
+        for (i, &r) in resume_regs.iter().enumerate() {
+            let _ = mem.write_uint(ctx + 0x78 + (i as u64) * 8, 8, r); // Rax..R15
+        }
+        let _ = mem.write_uint(ctx + 0xF8, 8, resume_rip); // Rip
+        // EXCEPTION_RECORD.
+        let n = params.len().min(15);
+        let _ = mem.write_uint(er + 0x00, 4, code & 0xffff_ffff);
+        let _ = mem.write_uint(er + 0x04, 4, flags & 0xffff_ffff);
+        let _ = mem.write_uint(er + 0x10, 8, address); // ExceptionAddress
+        let _ = mem.write_uint(er + 0x18, 4, n as u64);
+        for (i, &p) in params.iter().take(n).enumerate() {
+            let _ = mem.write_uint(er + 0x20 + (i as u64) * 8, 8, p);
+        }
+        // EXCEPTION_POINTERS { ExceptionRecord, ContextRecord }.
+        let _ = mem.write_uint(eptrs + 0x00, 8, er);
+        let _ = mem.write_uint(eptrs + 0x08, 8, ctx);
+
+        let mut remaining: std::collections::VecDeque<u64> = self.veh.iter().map(|&(_, h)| h).collect();
+        let first = remaining.pop_front().expect("veh non-empty");
+        self.veh_pending = Some(VehPending {
+            eptrs,
+            ctx,
+            remaining,
+            resume_regs,
+            resume_rip,
+            resume_rflags,
+            is_fault,
+        });
+        self.enter_veh_handler(first, cpu, mem);
+        HookAction::Redirect
+    }
+
+    /// Set up a guest call `handler(EXCEPTION_POINTERS*)` returning to [`VEH_SENTINEL`].
+    fn enter_veh_handler(&self, handler: u64, cpu: &mut Cpu, mem: &mut Memory) {
+        let eptrs = self.veh_pending.as_ref().map_or(0, |p| p.eptrs);
+        // x64 call ABI: 16-byte aligned before the call, 32-byte shadow space,
+        // then the pushed return address (entry RSP ≡ 8 mod 16).
+        let mut sp = cpu.regs[RSP] & !0xF;
+        sp = sp.wrapping_sub(0x20).wrapping_sub(8);
+        let _ = mem.poke(sp, &VEH_SENTINEL.to_le_bytes());
+        cpu.regs[RSP] = sp;
+        cpu.regs[ARG[0]] = eptrs; // RCX = PEXCEPTION_POINTERS
+        cpu.rip = handler;
+    }
+
+    /// A VEH handler returned to [`VEH_SENTINEL`]: EXCEPTION_CONTINUE_EXECUTION
+    /// (-1) resumes at the (handler-adjusted) CONTEXT; EXCEPTION_CONTINUE_SEARCH
+    /// (0) tries the next handler; an exhausted chain resumes RaiseException normally.
+    fn veh_handler_returned(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> HookAction {
+        let result = cpu.regs[RAX] as i32;
+        let remaining = self.veh_pending.as_ref().map_or(0, |p| p.remaining.len());
+        self.log_call(format!(
+            "VEH handler returned {result:#x} ({}), {remaining} handler(s) left",
+            if result == -1 { "CONTINUE_EXECUTION" } else { "CONTINUE_SEARCH" }
+        ));
+        if cpu.regs[RAX] as i32 == -1 {
+            if let Some(p) = self.veh_pending.take() {
+                for (i, r) in cpu.regs.iter_mut().enumerate() {
+                    *r = mem.read_uint(p.ctx + 0x78 + (i as u64) * 8, 8).unwrap_or(*r);
+                }
+                cpu.rip = mem.read_uint(p.ctx + 0xF8, 8).unwrap_or(p.resume_rip);
+                cpu.rflags = (mem.read_uint(p.ctx + 0x44, 4).unwrap_or(p.resume_rflags) & 0xffff_ffff) | 2;
+            }
+            return HookAction::Redirect;
+        }
+        if let Some(h) = self.veh_pending.as_mut().and_then(|p| p.remaining.pop_front()) {
+            self.enter_veh_handler(h, cpu, mem);
+            return HookAction::Redirect;
+        }
+        // Chain exhausted, none continued. A software RaiseException returns
+        // normally; a hardware #PF fails closed (retrying it would loop).
+        if let Some(p) = self.veh_pending.take() {
+            if p.is_fault {
+                self.note("unhandled #PF (no VEH continued) — fail closed");
+                return HookAction::Stop;
+            }
+            cpu.regs = p.resume_regs;
+            cpu.rip = p.resume_rip;
+            cpu.rflags = p.resume_rflags;
+        }
+        HookAction::Redirect
     }
 
     /// Return into the guest after an emulated API.

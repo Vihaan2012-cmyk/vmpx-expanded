@@ -489,11 +489,13 @@ mod tests {
             assert_eq!(f.undef & (SF | ZF | PF | AF), 0, "rotate must not disturb SF/ZF/PF/AF");
             assert_eq!(f.def & CF, CF, "rotate always defines CF");
         }
-        // Multi-bit rotate leaves OF undefined; 1-bit defines it.
+        // 1-bit rotate defines OF; a multi-bit rotate leaves OF UNCHANGED on real
+        // silicon (in neither `def` nor `undef` — see the note in `rotate`).
         let (_, f) = rotate(Rotate::Rol, 0x8000_0000, 1, false, 4).unwrap();
         assert_eq!(f.def & OF, OF);
         let (_, f) = rotate(Rotate::Rol, 0x8000_0000, 5, false, 4).unwrap();
-        assert_eq!(f.undef & OF, OF);
+        assert_eq!(f.def & OF, 0, "multi-bit rotate must not define OF");
+        assert_eq!(f.undef & OF, 0, "multi-bit rotate retains OF, not undefined");
     }
 
     #[test]
@@ -578,10 +580,10 @@ mod tests {
         let (r, f) = rotate(Rotate::Rcr, 0x01, 1, true, 1).unwrap();
         assert_eq!(r, 0x80);
         assert_eq!(f.val & CF, CF);
-        // zero masked count is a no-op; multi-bit leaves OF undefined.
+        // zero masked count is a no-op; multi-bit rotate leaves OF unchanged.
         assert!(rotate(Rotate::Rol, 0x12, 0, false, 1).is_none());
         let (_, f) = rotate(Rotate::Rol, 0x12, 3, false, 1).unwrap();
-        assert_eq!(f.undef, OF);
+        assert_eq!(f.undef, 0, "multi-bit rotate retains OF, not undefined");
     }
 
     // The detonation mode reads a producer's deterministic value for an
@@ -607,9 +609,10 @@ mod tests {
         assert_eq!(f.undef, SF | ZF | AF | PF);
         assert_eq!(f.val & (ZF | PF), ZF | PF, "mul szp(lo) carried in val");
         assert_eq!(f.val & AF, 0, "mul AF deterministic = 0");
-        // Multi-bit rotate already carries its OF formula via `val` too.
+        // A multi-bit rotate retains OF on real silicon, so it is NOT marked
+        // undefined (the deterministic-undef mechanism above applies to shifts/mul).
         let (_, f) = rotate(Rotate::Rol, 0x80, 3, false, 1).unwrap();
-        assert_eq!(f.undef, OF);
+        assert_eq!(f.undef, 0);
     }
 
     /// The straightforward (pre-optimization) `arith`, as the oracle.

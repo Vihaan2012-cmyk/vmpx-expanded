@@ -25,7 +25,7 @@ use crate::dump::{DumpImage, OepHook, capture_globals, dump_image};
 use crate::emu::{Emulator, FlowEvent, Hook, HookAction, Interest, MemEvent, Stop};
 use crate::iat_fill::{self, IatFill, IatFillHook};
 use crate::loader::{LoadError, LoadOptions, load};
-use crate::memory::{Memory, Perm};
+use crate::memory::{Access, Memory, Perm};
 use crate::observe::{ObservedFacts, SymbolOrOrdinal};
 use crate::vm_discover::{DiscoveredVm, SurveyHook};
 use crate::vm_observe::{VmInstanceSpec, VmObservations, VmObserveHook};
@@ -404,6 +404,10 @@ impl Hook for MultiHook {
     fn on_syscall(&mut self, cpu: &mut Cpu, mem: &mut Memory) -> Option<HookAction> {
         self.hooks.iter_mut().find_map(|h| h.on_syscall(cpu, mem))
     }
+
+    fn on_fault(&mut self, addr: u64, access: Access, cpu: &mut Cpu, mem: &mut Memory) -> Option<HookAction> {
+        self.hooks.iter_mut().find_map(|h| h.on_fault(addr, access, cpu, mem))
+    }
 }
 
 /// Load `pe`, install a composite hook (import emulation + OEP detection, and VM
@@ -703,6 +707,21 @@ pub fn detonate_with(
                 }
             }
             st
+        } else if let Some(ov) = opts.entry_override {
+            // Restore-then-call: drive an export from the initialized (post-DllMain)
+            // state. Build a fresh Win64 call frame below the restored rsp, set args,
+            // jump to the override, and run to the return sentinel.
+            let mut sp = (emu.cpu.regs[RSP].wrapping_sub(0x400)) & !0xfu64;
+            sp = sp.wrapping_sub(8);
+            let _ = emu.mem.poke(sp, &sentinel.to_le_bytes());
+            emu.cpu.regs[RSP] = sp;
+            emu.cpu.rflags = 2;
+            emu.cpu.undef_flags = 0;
+            for (i, &r) in [1usize, 2, 8, 9].iter().enumerate() {
+                emu.cpu.regs[r] = args.get(i).copied().unwrap_or(0);
+            }
+            emu.cpu.rip = ov;
+            emu.run_until(sentinel, opts.max_steps)
         } else {
             Stop::Reached
         }

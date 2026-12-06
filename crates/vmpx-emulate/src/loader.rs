@@ -251,8 +251,11 @@ fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
     let ldr = TEB_REGION + 0x800;
     mem.map(teb, PAGE_SIZE, Perm::RW)?;
     mem.poke(teb + TEB_SELF, &teb.to_le_bytes())?;
-    mem.poke(teb + TEB_PID, &0x1000u64.to_le_bytes())?;
-    mem.poke(teb + TEB_TID, &0x1004u64.to_le_bytes())?;
+    // TEB.ClientId must match the IDs the APIs report (GetCurrentProcessId/
+    // ThreadId, NtQueryInformationProcess/Thread): a protector that cross-checks
+    // GetCurrentThreadId() against gs:[0x48] directly flags a mismatch as tampering.
+    mem.poke(teb + TEB_PID, &crate::ntdll::FAKE_PID.to_le_bytes())?;
+    mem.poke(teb + TEB_TID, &crate::ntdll::FAKE_TID.to_le_bytes())?;
     mem.poke(teb + TEB_PEB_PTR, &peb.to_le_bytes())?;
     mem.poke(peb + PEB_BEING_DEBUGGED, &[0u8])?;
     // Clean anti-debug state: NtGlobalFlag has no FLG_HEAP_* bits and the process

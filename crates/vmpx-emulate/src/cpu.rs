@@ -85,6 +85,17 @@ enum Loc {
     High8(usize),
 }
 
+/// The fixed selector a segment register reads as in an x64 user-mode process,
+/// or `None` if `r` is not a segment register.
+fn seg_selector(r: Register) -> Option<u64> {
+    match r {
+        Register::CS => Some(0x33),
+        Register::FS => Some(0x53),
+        Register::DS | Register::ES | Register::SS | Register::GS => Some(0x2B),
+        _ => None,
+    }
+}
+
 fn locate(r: Register) -> Option<Loc> {
     match r {
         Register::AH => Some(Loc::High8(0)),
@@ -114,9 +125,13 @@ impl Cpu {
         Self { regs: [0; 16], rip, rflags: 2, undef_flags: 0, gs_base: 0, xmm: [0; 16], mxcsr: MXCSR_DEFAULT }
     }
 
-    /// Read a general-purpose register; `None` for non-GPRs.
+    /// Read a general-purpose or segment register; `None` for anything else.
+    /// A segment register reads as its fixed x64 user-mode selector.
     #[must_use]
     pub fn reg(&self, r: Register) -> Option<u64> {
+        if let Some(sel) = seg_selector(r) {
+            return Some(sel);
+        }
         match locate(r)? {
             Loc::Full(i, b) => Some(self.regs[i] & mask(b)),
             Loc::High8(i) => Some((self.regs[i] >> 8) & 0xff),
@@ -124,8 +139,13 @@ impl Cpu {
     }
 
     /// Write a general-purpose register with x64 partial-write rules (32-bit
-    /// writes zero-extend; 8/16-bit writes preserve the rest). `false` for non-GPRs.
+    /// writes zero-extend; 8/16-bit writes preserve the rest). A segment-register
+    /// write is accepted and ignored (no segmented-addressing model; `fs:`/`gs:`
+    /// bases are applied separately). `false` for anything else.
     pub fn set_reg(&mut self, r: Register, v: u64) -> bool {
+        if seg_selector(r).is_some() {
+            return true;
+        }
         match locate(r) {
             Some(Loc::Full(i, 8)) => self.regs[i] = v,
             Some(Loc::Full(i, 4)) => self.regs[i] = v & 0xffff_ffff,

@@ -59,6 +59,7 @@ mod dump;
 mod emu;
 mod iat_fill;
 mod hostmodel;
+mod hostreal;
 mod loader;
 pub use vmpx_unpack::{
     LzmaState, decode_lzma1, decode_lzma1_snapshot, decode_lzma1_snapshot_at_input, resume_lzma1,
@@ -105,7 +106,7 @@ pub use memory::{Access, MapError, MemFault, Memory, PAGE_SIZE, Perm};
 pub use observe::{
     Observed, ObservedFacts, ObservedGlobal, ObservedImport, ObservedLoopDepth, SymbolOrOrdinal,
 };
-pub use sysdll::{DEFAULT_SYSTEM_MODULES, SysDllDb, system_root};
+pub use sysdll::{DEFAULT_SYSTEM_MODULES, DYNAMIC_SYSTEM_MODULES, SysDllDb, system_root};
 pub use vm_discover::{DiscoveredVm, DispatchSite, Survey, SurveyHook, VipChoice};
 pub use vm_observe::{DispatchAt, ObservedVmEdge, VipLoc, VmInstance, VmInstanceSpec, VmObservations, VmObserveHook};
 pub use winapi::WinApiHook;

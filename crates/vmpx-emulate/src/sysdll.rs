@@ -26,6 +26,18 @@ use crate::observe::SymbolOrOrdinal;
 pub const DEFAULT_SYSTEM_MODULES: &[&str] =
     &["ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll"];
 
+/// System DLLs protectors commonly resolve dynamically (LoadLibrary +
+/// GetProcAddress) rather than through the IAT. Seeding their real exports keeps
+/// a resolved symbol on a dispatchable stub instead of an uncallable sentinel
+/// (otherwise a guest `call` to the sentinel faults). Only the modules actually
+/// loaded get mapped.
+pub const DYNAMIC_SYSTEM_MODULES: &[&str] = &[
+    "advapi32.dll", "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll",
+    "gdi32.dll", "version.dll", "psapi.dll", "ws2_32.dll", "crypt32.dll",
+    "wintrust.dll", "userenv.dll", "secur32.dll", "sfc.dll", "imagehlp.dll",
+    "wtsapi32.dll", "winmm.dll", "comctl32.dll", "setupapi.dll", "iphlpapi.dll",
+];
+
 /// Resolve the Windows system root from the environment (`%SystemRoot%`, then
 /// `%WINDIR%`), defaulting to `C:\Windows`.
 #[must_use]
