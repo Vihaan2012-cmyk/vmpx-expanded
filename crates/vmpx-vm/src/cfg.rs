@@ -182,7 +182,11 @@ impl Default for VmCfgLimits {
             max_nested_entries: std::env::var("VMPX_MAX_NESTED")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(32),
+                .unwrap_or(if crate::symbolic_hook::aggressive_recovery() {
+                    128
+                } else {
+                    32
+                }),
             // Counts DISTINCT transition sites (see `transition_sites`), so this
             // bounds how many profile regions one entry may reach, not how often
             // it re-enters them. 32 still refused entries at that bound; 8x is
@@ -1393,6 +1397,9 @@ fn null_read_seh_exit_enabled() -> bool {
 /// [`VmCfgAssumption::AssumesStalledBlockExits`] for why this is safe to have
 /// and not safe to trust.
 fn assume_stalled_blocks_exit() -> bool {
+    if crate::symbolic_hook::aggressive_recovery() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VMPX_ASSUME_STALLED_BLOCKS_EXIT").is_ok_and(|value| value == "1")
@@ -2667,6 +2674,9 @@ fn retry_when_frame_pointer_lost() -> bool {
 }
 
 fn retry_every_tainted_block() -> bool {
+    if crate::symbolic_hook::aggressive_recovery() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VMPX_RETRY_TAINTED_ALL").is_ok_and(|v| v == "1"))
 }
@@ -2846,6 +2856,9 @@ fn note_slow(label: &str, start: std::time::Instant) {
 /// Whether a branch in a block with havoced memory is attempted rather than
 /// vetoed on the flag alone.
 fn taint_try_resolve() -> bool {
+    if crate::symbolic_hook::aggressive_recovery() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VMPX_TAINT_TRY_RESOLVE").is_ok_and(|v| v == "1"))
 }

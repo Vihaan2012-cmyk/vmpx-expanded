@@ -1,0 +1,20 @@
+[package]
+name = "vmpx-nativedump"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native loader+dumper: run a PE natively and dump its mapped image (invoked only behind vmpx --nativeexec)."
+
+[[bin]]
+name = "vmpx-nativedump"
+path = "src/main.rs"
+
+# Not inherited from the workspace: this is a helper that needs Win32 FFI to the
+# native loader, so it opts out of the workspace-wide `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

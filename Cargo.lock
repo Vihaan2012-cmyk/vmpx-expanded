@@ -2897,6 +2897,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmpx-nativedump"
+version = "0.1.0"
+
+[[package]]
 name = "vmpx-pe"
 version = "0.1.0"
 dependencies = [

@@ -214,7 +214,10 @@ pub use symbolic_domain::{
     SymbolicConcreteAlternative, SymbolicDomainError, SymbolicDomainLimits, SymbolicDomainReport,
     enumerate_symbolic_value,
 };
-pub use symbolic_hook::{set_symbolic_codec_provider, SymbolicCodecProvider};
+pub use symbolic_hook::{
+    native_exec_enabled, set_aggressive_recovery, set_multi_stage_codec, set_native_exec,
+    set_symbolic_codec_provider, set_symbolic_decode, SymbolicCodecProvider,
+};
 pub use transform::{BitWidth, Transform, TransformChain, TransformError, TransformOp};
 pub use transition_extract::{
     RecoveredVmTransition, VmTransitionAnalysis, VmTransitionReport, analyze_vm_transition,

@@ -628,7 +628,7 @@ pub fn recover_bootstrap_dispatch(
     // Concrete dispatch anchor for a bytecode-indexed handler base the static
     // model cannot fold. The jump target is independent of the (VIP, key) role
     // labelling, so it is resolved once. Opt-in; see `MULTI_STAGE_CODEC_RECOVERY`.
-    let semantic_anchor = if std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
+    let semantic_anchor = if crate::symbolic_hook::multi_stage_codec_enabled()
         && crate::semantic_bootstrap::semantic_bootstrap_enabled()
     {
         crate::semantic_bootstrap::semantic_dispatch_anchor(pe, dispatch_trace_start, 200_000)
@@ -677,7 +677,7 @@ pub fn recover_bootstrap_dispatch(
                         // anchor evaluates to base + delta. When the base is instead
                         // bytecode-indexed (not const-foldable), the executed
                         // semantic anchor supplies the concrete first-handler VA.
-                        if std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some() {
+                        if crate::symbolic_hook::multi_stage_codec_enabled() {
                             candidate.handler_rebase.or(if candidate.handler_semantic_anchor {
                                 semantic_anchor
                             } else {

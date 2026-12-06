@@ -193,7 +193,38 @@ VMPX_DECOMPILE_SERVE_RO=1 vmpx decompile <image> --rva 0x...
 vmpx vm-list <image>
 ```
 
-`report` and `decompile` write nothing and execute nothing; they analyse.
+`report` and `decompile` write nothing and execute nothing; they analyse. (The
+one exception is `--nativeexec` below, which deliberately runs the target.)
+
+### Recovery modes (global flags)
+
+Three flags, accepted on **every** subcommand, change how recovery runs:
+
+```bash
+# Symbolic-execution decode: when static handler/role recovery fails, recover the
+# decode codec symbolically (lift_native_block + Expr::simplify) -- VMProtect's
+# reversible key/VIP data-mutation cancels under simplification. Also enables the
+# multi-stage/semantic codec. (sets VMPX_SYMBOLIC_DECODE + MULTI_STAGE_CODEC_RECOVERY)
+vmpx auto <image> <out> --symex
+vmpx decompile <image> --rva 0x... --symex
+
+# Best-effort / brute force: push PAST the default escalation to the most
+# aggressive, coverage-maximal config. Implies --symex and turns on the
+# completeness levers that are off by default because they trade soundness/speed
+# for coverage (stalled-block-exit assumption, retry-every-tainted-block,
+# taint-try-resolve, deeper nested cap). The extra coverage is UNPROVEN.
+vmpx auto <image> <out> --bf
+
+# Native execution (DANGEROUS, explicit opt-in): obtain the mapped analysis image
+# by running the target NATIVELY -- its own loader self-unpacks/decrypts -- and
+# dumping it, instead of the sandbox emulator. This EXECUTES UNTRUSTED CODE on the
+# real CPU, in a SEPARATE helper process (never inside vmpx); a warning is printed.
+# DLL/.xpl use in-process LoadLibrary; EXE uses CreateProcess + ReadProcessMemory.
+# auto/decompile consume the native dump; native-dump is the standalone form.
+vmpx auto <image> <out> --nativeexec
+vmpx decompile <image> --rva 0x... --nativeexec
+vmpx native-dump <target> <dump.bin> --nativeexec   # [wait_ms] 3rd arg for EXEs
+```
 
 There is also a desktop front end, `vmpx-ui`, which drives the CLI and renders
 its JSON reports — pick a binary, tick the flags, set the environment, run:

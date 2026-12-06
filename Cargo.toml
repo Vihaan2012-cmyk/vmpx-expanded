@@ -20,6 +20,7 @@ members = [
     "crates/vmpx-vtil-sys",
     "crates/vmpx-demutate",
     "crates/vmpx-decompile",
+    "crates/vmpx-nativedump",
 ]
 
 [workspace.package]

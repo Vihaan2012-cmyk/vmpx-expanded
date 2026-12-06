@@ -144,7 +144,15 @@ fn go(o: &Options) -> Result<()> {
         "" | "c" => None,
         d => Some(d.to_owned()),
     });
-    let bytes = std::fs::read(&o.input).context("read input")?;
+    let bytes = if vmpx_vm::native_exec_enabled() {
+        // --nativeexec: decompile the NATIVELY-unpacked/decrypted image (the
+        // target's own loader self-decrypts) instead of the on-disk input.
+        let dump = o.input.with_extension("native_dump.bin");
+        crate::native_exec::native_mapped_image(&o.input, &dump)
+            .context("native-dump of decompile input")?
+    } else {
+        std::fs::read(&o.input).context("read input")?
+    };
     if o.native {
         return native(o, &bytes);
     }

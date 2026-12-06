@@ -10,11 +10,80 @@
 //! diagnostic, never fed into a proof.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use iced_x86::Register;
 use vmpx_pe::{PeImage, Rva};
 
 use crate::KeyedTransformCodec;
+
+/// Programmatic override for the symbolic-decode opt-in, set by the top-level
+/// binary (e.g. the `--symex` flag) so callers need not mutate the environment.
+/// OR'd with the `VMPX_SYMBOLIC_DECODE` env toggle in [`symbolic_decode_enabled`].
+static SYMBOLIC_DECODE_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Enable (or clear) the symbolic-decode fallback for this run, independent of
+/// the `VMPX_SYMBOLIC_DECODE` environment variable. See [`symbolic_decode_enabled`].
+pub fn set_symbolic_decode(enabled: bool) {
+    SYMBOLIC_DECODE_OVERRIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// Programmatic override for `MULTI_STAGE_CODEC_RECOVERY` (the two-stage handler
+/// codec + semantic-decode path), set by the top-level binary (`--symex`) so
+/// callers need not mutate the environment. OR'd with the env toggle in
+/// [`multi_stage_codec_enabled`].
+static MULTI_STAGE_CODEC_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Enable (or clear) multi-stage/semantic codec recovery for this run,
+/// independent of the `MULTI_STAGE_CODEC_RECOVERY` environment variable.
+pub fn set_multi_stage_codec(enabled: bool) {
+    MULTI_STAGE_CODEC_OVERRIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether multi-stage/semantic codec recovery is enabled for this run.
+#[must_use]
+pub fn multi_stage_codec_enabled() -> bool {
+    MULTI_STAGE_CODEC_OVERRIDE.load(Ordering::Relaxed)
+        || std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
+}
+
+/// Programmatic override for the aggressive, coverage-maximal recovery preset
+/// (the `--bf` flag). When set, the completeness levers that are off by default
+/// because they trade soundness or speed for coverage -- stalled-block-exit
+/// assumption, retry-every-tainted-block, taint-try-resolve, and a deeper nested
+/// cap -- are all turned on, pushing recovery past the normal escalation. The
+/// results are UNPROVEN (follow opaque arms / assume exits); the sound default
+/// path is unchanged when this is off.
+static AGGRESSIVE_RECOVERY_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Enable (or clear) the aggressive coverage-maximal recovery preset for this run.
+pub fn set_aggressive_recovery(enabled: bool) {
+    AGGRESSIVE_RECOVERY_OVERRIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the aggressive coverage-maximal recovery preset is on for this run.
+#[must_use]
+pub fn aggressive_recovery() -> bool {
+    AGGRESSIVE_RECOVERY_OVERRIDE.load(Ordering::Relaxed)
+}
+
+/// DANGEROUS opt-in: run the target through NATIVE execution (real CPU) instead
+/// of the in-process sandbox emulator, where a detonation step would otherwise
+/// emulate. This EXECUTES UNTRUSTED CODE natively and removes vmpx's default
+/// sandbox-only safety; it is armed only by the explicit `--nativeexec` flag.
+/// Off by default. The native-detonation backend consults this seam.
+static NATIVE_EXEC_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Arm (or clear) native execution of the target. See [`NATIVE_EXEC_OVERRIDE`].
+pub fn set_native_exec(enabled: bool) {
+    NATIVE_EXEC_OVERRIDE.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether native execution of the target is armed for this run.
+#[must_use]
+pub fn native_exec_enabled() -> bool {
+    NATIVE_EXEC_OVERRIDE.load(Ordering::Relaxed)
+}
 
 /// `(image, entry_rva, handler_register, key_candidates) -> candidate codec`.
 pub type SymbolicCodecProvider = dyn for<'a, 'b> Fn(&'a PeImage<'b>, Rva, Register, &[Register]) -> Option<KeyedTransformCodec>
@@ -32,7 +101,8 @@ pub fn set_symbolic_codec_provider(provider: Box<SymbolicCodecProvider>) {
 /// Whether the opt-in symbolic-decode fallback is enabled for this run.
 #[must_use]
 pub fn symbolic_decode_enabled() -> bool {
-    std::env::var_os("VMPX_SYMBOLIC_DECODE").is_some()
+    SYMBOLIC_DECODE_OVERRIDE.load(Ordering::Relaxed)
+        || std::env::var_os("VMPX_SYMBOLIC_DECODE").is_some()
 }
 
 /// Consult the installed provider, if any, for a candidate decode codec.

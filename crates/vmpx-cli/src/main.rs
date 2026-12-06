@@ -33,6 +33,7 @@ mod generic_unpack;
 mod input_closed_functions;
 mod logkit;
 mod native_chain;
+mod native_exec;
 mod report_cmd;
 mod strip_wiring;
 mod vm_inventory;
@@ -48,6 +49,32 @@ fn parse_rva(text: &str) -> Result<u32, String> {
     about = "Evidence-driven VMProtect research framework"
 )]
 struct Cli {
+    /// Enable symbolic-execution decode. When static handler/role recovery
+    /// fails, recover the decode codec symbolically (lift_native_block + Expr
+    /// simplify) instead of giving up -- VMProtect's reversible key/VIP
+    /// data-mutation cancels under simplification. Turns on both the symbolic
+    /// codec fallback (VMPX_SYMBOLIC_DECODE) and multi-stage/semantic codec
+    /// recovery (MULTI_STAGE_CODEC_RECOVERY) for the whole run; works with
+    /// every subcommand (auto, decompile, devirt, clean, batch, report, ...).
+    #[arg(long, global = true)]
+    symex: bool,
+    /// Best-effort / brute-force recovery: push PAST the normal escalation and
+    /// auto defaults to the most aggressive, coverage-maximal configuration.
+    /// Implies --symex, and additionally turns on the completeness levers that
+    /// are off by default because they trade soundness or speed for coverage
+    /// (stalled-block-exit assumption, retry-every-tainted-block,
+    /// taint-try-resolve, deeper nested cap). The extra coverage is UNPROVEN
+    /// (follows opaque arms / assumes exits); the sound default path is what you
+    /// get without this flag. Works with every subcommand.
+    #[arg(long, global = true)]
+    bf: bool,
+    /// DANGEROUS: run the target through NATIVE execution (real CPU) where a
+    /// detonation step would otherwise use the in-process sandbox emulator, to
+    /// let it self-unpack/decrypt and dump ground truth. This EXECUTES UNTRUSTED
+    /// CODE natively on your machine and removes vmpx's default sandbox-only
+    /// safety. Off unless you pass this flag; a warning is printed when armed.
+    #[arg(long = "nativeexec", global = true)]
+    nativeexec: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -346,6 +373,17 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// NATIVE EXECUTION (DANGEROUS): load the target PE (DLL/.xpl) natively in a
+    /// separate helper process, let its initializer self-unpack/decrypt, and dump
+    /// the mapped image (offset == RVA) -- the cc.dll route, built in. Requires
+    /// --nativeexec. Runs untrusted code on the real CPU; use only on samples you
+    /// accept the risk of running natively.
+    NativeDump {
+        /// Target DLL/.xpl to load natively.
+        target: PathBuf,
+        /// Output mapped-image dump.
+        out: PathBuf,
     },
     /// Research-only structural comparison; never used as recovery input.
     Compare {
@@ -1073,6 +1111,31 @@ fn default_sweep_threads() -> usize {
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // `--symex`: turn on symbolic-execution decode across every subcommand by
+    // setting the env toggle the recovery engine already honors
+    // (symbolic_hook::symbolic_decode_enabled). Set before the provider install
+    // and dispatch so the whole run -- auto included -- sees it.
+    if cli.symex || cli.bf {
+        vmpx_vm::set_symbolic_decode(true);
+        vmpx_vm::set_multi_stage_codec(true);
+    }
+    // `--bf`: push past escalation/auto defaults to the most aggressive,
+    // coverage-maximal (UNPROVEN) recovery. Implies --symex above.
+    if cli.bf {
+        vmpx_vm::set_aggressive_recovery(true);
+    }
+    // `--nativeexec`: arm NATIVE execution of the target (real CPU) for the
+    // detonation path. Explicit opt-in only, with a loud warning -- this runs
+    // untrusted code natively and drops the sandbox-only safety property.
+    if cli.nativeexec {
+        eprintln!(
+            "!! --nativeexec: NATIVE execution of the target is ARMED. vmpx will run the\n\
+             !! target on the real CPU (not the sandbox emulator) during detonation. This\n\
+             !! EXECUTES UNTRUSTED CODE on your machine. Only use on samples you accept the\n\
+             !! risk of running natively."
+        );
+        vmpx_vm::set_native_exec(true);
+    }
     // Provenance assertion: the caller states the input is a faithful post-init
     // mapped snapshot (e.g. a swept `*_mapped.bin`), so non-writable section
     // bytes are the runtime bytes and may be served SOUNDLY -- upgrading them
@@ -1547,6 +1610,7 @@ fn main() -> Result<()> {
             instruction_limit,
         })
         .map_err(|error| anyhow::anyhow!(error))?,
+        Command::NativeDump { target, out } => native_exec::run_native_dump(&target, &out)?,
         Command::Verify { input, json } => {
             let (data, report) = inspect(&input)?;
             let digest = sha256(&data);

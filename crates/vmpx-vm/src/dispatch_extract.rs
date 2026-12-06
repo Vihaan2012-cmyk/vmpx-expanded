@@ -529,7 +529,7 @@ fn static_handler_rebase(instruction: &Instruction, handler: Register) -> Option
 /// the faithful single-stage path is unchanged; the downstream mapped-anchor check
 /// fails closed on a wrong base.
 fn multi_stage_codec_recovery_enabled() -> bool {
-    std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
+    crate::symbolic_hook::multi_stage_codec_enabled()
 }
 
 /// Zero-extended width mask for a register's byte size.

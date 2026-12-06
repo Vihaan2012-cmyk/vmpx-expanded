@@ -1017,7 +1017,25 @@ pub fn run(o: Options) -> Result<(), String> {
     // A packed on-disk `.dll`/`.exe` must be unpacked to a mapped analysis image
     // first. `--unpack` forces it; otherwise a packer table is detected and the
     // user is asked.
-    let bytes = {
+    let bytes = if vmpx_vm::native_exec_enabled() {
+        // --nativeexec: obtain the mapped analysis image by running the target
+        // NATIVELY (its loader self-unpacks/decrypts) and dumping, instead of the
+        // static/emulated unpacker. The dump is offset == RVA, like the unpacker's
+        // mapped image, so the rest of the pipeline is unchanged.
+        log.start("Native-detonating to a mapped analysis image (--nativeexec)");
+        let dump_path = o
+            .dir
+            .as_ref()
+            .map(|d| d.join("native_dump.bin"))
+            .unwrap_or_else(|| o.input.with_extension("native_dump.bin"));
+        let image = crate::native_exec::native_mapped_image(&o.input, &dump_path)
+            .map_err(|e| format!("native-dump: {e}"))?;
+        log.step(
+            "native-dumped",
+            &format!("{} byte(s) mapped from the native run", image.len()),
+        );
+        image
+    } else {
         let packed = PeImage::parse(&raw)
             .ok()
             .and_then(|pe| locate_packer_table(&pe, UnpackLimits::default()).ok())
