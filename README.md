@@ -233,6 +233,39 @@ its JSON reports — pick a binary, tick the flags, set the environment, run:
 cargo run --release -p vmpx-ui
 ```
 
+## Themida Expanded
+
+The same engine handles **Oreans SecureEngine** — Themida, WinLicense, and Code
+Virtualizer — not just VMProtect. There is **no separate command**: `vmpx auto`
+auto-detects SecureEngine (by its marker sections `.winlice` / `.themida` /
+`.vm_sec`) and routes to the recovery lane automatically.
+
+```bash
+# Auto-detects Themida/WinLicense/Code Virtualizer and recovers it:
+vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
+```
+
+SecureEngine is packed by an emulated `.boot` unpacker (which decrypts the real
+sections and fills a RWX `.winlice` region at run time), so the static VMProtect
+unpacker does not apply. Instead the lane **emulated-unpacks to the OEP inside the
+sandbox** — no native execution — then rebuilds a clean PE and censuses the
+`.winlice` VM entry stubs (the devirtualization targets). The emulated unpack is
+**validated byte-exact against a native dump** of the same binary.
+
+What the recovery lane does today:
+
+- **Detect** SecureEngine and pick the emulated-unpack method automatically.
+- **Unpack to OEP** faithfully (the in-memory image matches a native run), with a
+  library of SecureEngine runtime shims (SID/ACL/token/elevation, locale, thread,
+  registry, device, MAC) so init reaches the OEP without fail-closing.
+- **Rebuild** a clean PE + flat mapped image, and **census** the VM entry stubs.
+
+The Oreans VM is the same *class* as VMProtect's (handler-table dispatch with a
+VIP/VSP/key/context), so it reuses the structural VM discovery, the semantic
+symbolic decode (`--symex`), the `Expr` simplifier, and the SMT gate — the
+reversible key/VIP mutations cancel under simplification exactly as VMProtect's
+do. Full devirtualization of the recovered VM functions is the active frontier.
+
 ### Settings that silently change the result
 
 Some knobs widen what completes rather than erroring when left out — omit one and

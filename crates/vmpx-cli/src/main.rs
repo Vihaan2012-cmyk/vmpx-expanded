@@ -289,7 +289,8 @@ enum Command {
     },
     /// One command: analyse a mapped VMProtect image and produce a clean PE --
     /// strip, directory rebuild, OEP, native relocation, guard devirtualization,
-    /// and (with a snapshot) import binding.
+    /// and (with a snapshot) import binding. Also auto-detects Oreans SecureEngine
+    /// (Themida / WinLicense / Code Virtualizer) and routes to its recovery lane.
     Auto {
         /// Mapped analysis image, or a packed `.dll`/`.exe` with --unpack.
         input: PathBuf,
