@@ -76,6 +76,12 @@ struct Cli {
     /// safety. Off unless you pass this flag; a warning is printed when armed.
     #[arg(long = "nativeexec", global = true)]
     nativeexec: bool,
+    /// Fast decompile: skip the roundtrip + ctext equivalence VERIFICATION (the
+    /// dominant cost -- it also fails on loops that exceed the reference step
+    /// budget). Output is identical; only the check fields read "skipped".
+    /// ~13x faster on the decompile path.
+    #[arg(long, global = true)]
+    fast: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -1137,6 +1143,11 @@ fn main() -> Result<()> {
              !! risk of running natively."
         );
         vmpx_vm::set_native_exec(true);
+    }
+    // `--fast`: skip the decompile roundtrip + ctext verification (~13x faster,
+    // identical output; only the check fields read "skipped").
+    if cli.fast {
+        vmpx_decompile::set_fast(true);
     }
     // Provenance assertion: the caller states the input is a faithful post-init
     // mapped snapshot (e.g. a swept `*_mapped.bin`), so non-writable section

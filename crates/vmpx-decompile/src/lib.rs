@@ -241,6 +241,21 @@ pub fn dump_func(f: &Func, depth: u32) -> String {
 }
 
 /// Runs the whole pipeline on `func` (consumed as the reference).
+/// Fast mode: skip the roundtrip + ctext equivalence verification (the dominant
+/// cost, and it fails anyway on loops that exceed the reference step budget).
+/// Output is identical; only the `check`/`text_check` fields are "skipped".
+static FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn fast mode on/off programmatically (the `--fast` CLI flag).
+pub fn set_fast(on: bool) {
+    FAST.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn fast_enabled() -> bool {
+    FAST.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("VMPX_DECOMP_FAST").is_some()
+}
+
 pub fn decompile(func: &Func) -> Result<Decompiled, String> {
     decompile_with(func, &symbols::Symbols::default())
 }
@@ -467,10 +482,17 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     text.push_str(&ctx.out);
     text.push_str("}\n");
 
-    let text_check = check_text(&ctx.log, &names, symbols.image_base());
+    let text_check = if fast_enabled() {
+        Err("skipped (fast mode)".to_owned())
+    } else {
+        check_text(&ctx.log, &names, symbols.image_base())
+    };
 
     // cross-check against the reference run
     let check = (|| -> Result<usize, String> {
+        if fast_enabled() {
+            return Err("skipped (fast mode)".to_owned());
+        }
         let mut rng = Rng(0x1234_5678_9ABC_DEF1);
         let mut full: Vec<Stmt> = prologue.clone();
         full.extend(body.clone());
