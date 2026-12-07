@@ -157,24 +157,29 @@ What the engine recovers from a VMProtect-protected image:
 
 ### Commands
 
+`vmpx auto` runs the whole pipeline in one command — it detects the protector
+(VMProtect **or** Oreans SecureEngine), unpacks, strips, recovers the OEP,
+relocates natives, devirtualizes guards, and emits a clean PE, prompting only
+when a choice matters (`--no-prompt` takes the default every time). The recovery
+settings (`--serve-ro`, snapshots, the init folds) are turned on automatically —
+you no longer wire them by hand:
+
 ```bash
 cargo build --release
 
+# One command: detect -> unpack -> recover -> clean PE.
+vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
+
 # Tiered static report over discovered VM entries.
 cargo run -p vmpx-cli -- report <image> --all --threads 4
-
-# Serve read-only VM tables / post-init snapshot bytes (labeled, opened tier),
-# and run the contained-emulator detonation + observed-tier re-sweep.
-cargo run -p vmpx-cli -- report <image> --serve-ro \
-    --volatility-snapshot <post-init-snapshot> --dynamic
 
 # Ground-truth differential against an unprotected build.
 cargo run -p vmpx-cli -- diff-original <protected> <original>
 ```
 
-Emitting a clean, fully devirtualized binary (sound OEP + import reconstruction,
-then image emission) remains the goal the staged roadmap is working toward; the
-analysis, recovery, and equivalence machinery above is what exists today.
+`vmpx auto` already unpacks and emits a clean PE for VMProtect and SecureEngine
+targets; full devirtualization of every virtualized function (across the whole
+image) is the frontier the staged roadmap is still working toward.
 
 ```bash
 cargo run -p vmpx-cli -- --help
@@ -219,7 +224,7 @@ vmpx auto <image> <out> --bf
 # by running the target NATIVELY -- its own loader self-unpacks/decrypts -- and
 # dumping it, instead of the sandbox emulator. This EXECUTES UNTRUSTED CODE on the
 # real CPU, in a SEPARATE helper process (never inside vmpx); a warning is printed.
-# DLL/.xpl use in-process LoadLibrary; EXE uses CreateProcess + ReadProcessMemory.
+# DLLs use in-process LoadLibrary; EXEs use CreateProcess + ReadProcessMemory.
 # auto/decompile consume the native dump; native-dump is the standalone form.
 vmpx auto <image> <out> --nativeexec
 vmpx decompile <image> --rva 0x... --nativeexec
@@ -276,34 +281,9 @@ the number just gets worse, never an error:
 | `report` | `--serve-ro` | read-only image bytes go unresolved, so fewer than half the entries reach a complete control-flow graph |
 | `decompile` | `VMPX_DECOMPILE_SERVE_RO=1` (no `--serve-ro` flag here) | CFG reads incomplete; one line instead of code |
 | `--dynamic` | `--volatility-snapshot <snap>` | silent zero — bare detonation never finishes init |
-| building that snapshot | `xpl_init_steps` example + `VMPX_SNAPSHOT_OUT`, and raise `VMPX_STACK_KB` | 8 MiB default overflows the guest stack → truncated snapshot |
+| building that snapshot | the init-snapshot example + `VMPX_SNAPSHOT_OUT`, and raise `VMPX_STACK_KB` | 8 MiB default overflows the guest stack → truncated snapshot |
 | the init folds | leave `VMPX_NOACCEL` / `VMPX_NOLZMA` **unset** | the LZMA init never finishes |
 | `VMPX_INSTRUCTION_LIMIT` | a multiplier, not an absolute | base is 512 on `report`, 100000 on `decompile` |
-
-### Emulator throughput, and why a step is not the unit
-
-The init is one routine. Profiling the first TLS callback puts **98.3% of its
-steps inside a single 0x4000-byte window**, spread over 963 distinct addresses —
-VMProtect's LZMA decompressor, flattened and padded with `jmp +0` and flag-only
-junk. Three loop folds (`accelerate_checksums`, plus `accelerate_literals` for
-the literal decoder) run the recognized loops natively.
-
-Two things about measuring this are easy to get wrong, and both were got wrong
-before they were measured:
-
-- **Steps are not comparable across configurations.** A fold retires one step
-  for an arbitrary number of guest instructions, so the steps/s figure *falls*
-  when a fold starts working. On a 400M-step init the folded run does ~1,021M
-  guest instructions in 3.5s where the unfolded run does 400M in 2.0s — 292M
-  against 197M guest instructions per second. Compare decompressed output per
-  wall-clock second, which is what `bytes=` in the fold line reports.
-- **Recognition is probed at every block start, so a MISS has to be cheap.**
-  Each recognizer originally walked the loop before testing anything, which cost
-  more than the folding bought: the literal fold measured +22% progress per step
-  and 35% *slower* in wall-clock. Rejecting on the first instruction's opcode,
-  capping the pre-match padding chase, and a 32KiB negative filter in front of
-  the shape caches took the same configuration from 145k to 544k output bytes/s
-  with byte-identical output.
 
 ## Crates
 
