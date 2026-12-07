@@ -1290,6 +1290,16 @@ fn simplify_binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
         BinaryOp::Xor | BinaryOp::Sub if left == right => return Expr::constant(width, 0),
         _ => {}
     }
+    // Constant reassociation for multiplication: `(a * c1) * c2 == a * (c1*c2)`.
+    // Brings the two constants together so the const-fold / `*1` / `*0` rules
+    // finish -- in particular this collapses a multiplicative-inverse blind
+    // `a * K * modinv(K)` to `a` (since `K * modinv(K) == 1 mod 2^w`), the
+    // "modulus"/multiplicative mutation class the simplifier otherwise leaves.
+    if op == BinaryOp::Mul
+        && let Some(folded) = fold_mul_const_reassoc(width, &left, &right)
+    {
+        return folded;
+    }
     if let Some(simplified) = simplify_mba(op, &left, &right) {
         return simplified;
     }
@@ -1301,6 +1311,36 @@ fn simplify_binary(op: BinaryOp, left: Expr, right: Expr) -> Expr {
             right: ExprRef::new(right),
         },
     }
+}
+
+/// Constant reassociation for multiplication: `(a * c1) * c2 == a * (c1*c2)`
+/// (either operand order, constant in either position of the inner product).
+/// Modular multiplication is associative, so this is sound; returning the
+/// re-simplified product lets the trailing `*1 -> a` / `*0 -> 0` / const-fold
+/// rules finish, and a chain of constant factors collapses one node per call.
+fn fold_mul_const_reassoc(width: BitWidth, left: &Expr, right: &Expr) -> Option<Expr> {
+    // Exactly one side is a bare constant (both-const is already folded above).
+    let (outer_const, inner) = match (constant_value(left), constant_value(right)) {
+        (Some(c), None) => (c, right),
+        (None, Some(c)) => (c, left),
+        _ => return None,
+    };
+    // The non-constant side must itself be `a * c1` with `c1` constant.
+    let ExprKind::Binary {
+        op: BinaryOp::Mul,
+        left: il,
+        right: ir,
+    } = &inner.kind
+    else {
+        return None;
+    };
+    let (inner_const, a) = match (constant_value(il.as_ref()), constant_value(ir.as_ref())) {
+        (Some(c1), None) => (c1, ir.as_ref().clone()),
+        (None, Some(c1)) => (c1, il.as_ref().clone()),
+        _ => return None,
+    };
+    let combined = evaluate_binary(BinaryOp::Mul, width, inner_const, outer_const);
+    Some(simplify_binary(BinaryOp::Mul, a, Expr::constant(width, combined)))
 }
 
 /// Collapses the mixed boolean-arithmetic identities VMProtect's mutation pass
@@ -1619,6 +1659,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn simplify_collapses_multiplicative_inverse_blind() {
+        // `x * K * modinv(K) == x` for odd K (the "modulus"/multiplicative
+        // mutation class). Compute the inverse by Newton's iteration mod 2^64.
+        let w = BitWidth::W64;
+        let modinv = |a: u64| -> u64 {
+            let mut x = a; // correct mod 2^3 for odd a
+            for _ in 0..6 {
+                x = x.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(x)));
+            }
+            x
+        };
+        let x = Expr::register(w, "x");
+
+        let k: u64 = 0x9E37_79B1; // an odd mixing multiplier
+        let kinv = modinv(k);
+        assert_eq!(k.wrapping_mul(kinv), 1, "modinv identity must hold");
+        let blinded = Expr::binary(
+            BinaryOp::Mul,
+            Expr::binary(BinaryOp::Mul, x.clone(), Expr::constant(w, k)).unwrap(),
+            Expr::constant(w, kinv),
+        )
+        .unwrap();
+        assert_eq!(blinded.simplify(), x, "x*K*modinv(K) must collapse to x");
+
+        // A longer constant chain collapses too: x * 5 * 7 * modinv(35) == x.
+        let kinv35 = modinv(35);
+        assert_eq!(35u64.wrapping_mul(kinv35), 1);
+        let chain = Expr::binary(
+            BinaryOp::Mul,
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::binary(BinaryOp::Mul, x.clone(), Expr::constant(w, 5)).unwrap(),
+                Expr::constant(w, 7),
+            )
+            .unwrap(),
+            Expr::constant(w, kinv35),
+        )
+        .unwrap();
+        assert_eq!(chain.simplify(), x, "x*5*7*modinv(35) must collapse to x");
     }
 
     #[test]
