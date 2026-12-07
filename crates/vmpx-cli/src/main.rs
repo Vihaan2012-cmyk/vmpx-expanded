@@ -35,6 +35,7 @@ mod logkit;
 mod native_chain;
 mod native_exec;
 mod report_cmd;
+mod secureengine;
 mod strip_wiring;
 mod vm_inventory;
 

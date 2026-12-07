@@ -974,6 +974,64 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Recovery lane for Oreans SecureEngine images: emulated-unpack to OEP, rebuild
+/// a clean PE, and census the `.winlice` VM entry stubs (the devirt targets).
+fn run_secureengine_lane(
+    log: &Log,
+    o: &Options,
+    output: &std::path::Path,
+    pe: &PeImage,
+) -> Result<(), String> {
+    log.start("Oreans SecureEngine detected -- recovery lane (emulated unpack to OEP)");
+    let max_steps = o.detonate_steps.unwrap_or(400_000_000);
+    let rec = crate::secureengine::recover(pe, max_steps)?;
+    match rec.oep_rva {
+        Some(rva) => log.step(
+            "unpacked",
+            &format!("reached OEP rva {rva:#x} in {} steps (stop={})", rec.steps, rec.stop),
+        ),
+        None => log.warn(&format!(
+            "no OEP reached (stop={}, {} steps) -- raise --detonate-steps",
+            rec.stop, rec.steps
+        )),
+    }
+    match rec.vm_region {
+        Some((lo, hi)) => log.info(&format!(
+            ".winlice VM region rva [{lo:#x},{hi:#x}); {} VM entry stub(s) = devirt targets",
+            rec.vm_entries
+        )),
+        None => log.info("no .winlice VM region found"),
+    }
+    if let Some(dir) = &o.dir {
+        let mapped = dir.join("mapped.bin");
+        std::fs::write(&mapped, &rec.image).map_err(|e| e.to_string())?;
+        log.file(
+            &mapped.display().to_string(),
+            &format!("{} bytes (mapped, offset==RVA)", rec.image.len()),
+        );
+    }
+    match &rec.rebuilt_pe {
+        Some(img) => {
+            std::fs::write(output, img).map_err(|e| e.to_string())?;
+            log.file(
+                &output.display().to_string(),
+                &format!("{} bytes (recovered clean PE)", img.len()),
+            );
+        }
+        None => {
+            std::fs::write(output, &rec.image).map_err(|e| e.to_string())?;
+            log.file(
+                &output.display().to_string(),
+                &format!("{} bytes (mapped image; no OEP -> no PE rebuild)", rec.image.len()),
+            );
+        }
+    }
+    log.info(
+        "SecureEngine recover complete; .winlice VM-function devirt is the next stage.",
+    );
+    Ok(())
+}
+
 pub fn run(o: Options) -> Result<(), String> {
     // `auto` IS the experimental path, so it enables the recovery settings
     // itself instead of making the caller remember env vars.
@@ -1014,6 +1072,15 @@ pub fn run(o: Options) -> Result<(), String> {
     log.start(&format!("Devirtualizing {}", o.input.display()));
 
     let raw = std::fs::read(&o.input).map_err(|e| e.to_string())?;
+    // Oreans SecureEngine (Themida / WinLicense / Code Virtualizer) is packed by
+    // an emulated `.boot` unpacker, not VMProtect's static packer -- route it to
+    // the SecureEngine recovery lane (detonate to OEP, rebuild, census VM entries)
+    // instead of the VMProtect-shaped pipeline below.
+    if let Ok(se_pe) = PeImage::parse(&raw) {
+        if crate::secureengine::is_secureengine(&se_pe) {
+            return run_secureengine_lane(&log, &o, &output, &se_pe);
+        }
+    }
     // A packed on-disk `.dll`/`.exe` must be unpacked to a mapped analysis image
     // first. `--unpack` forces it; otherwise a packer table is detected and the
     // user is asked.

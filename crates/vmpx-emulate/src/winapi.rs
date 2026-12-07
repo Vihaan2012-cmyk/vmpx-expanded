@@ -1798,6 +1798,25 @@ impl WinApiHook {
                 }).unwrap_or(0xFFFF_FFFF_FFFF_FFFF),
             ),
             (_, "GetCurrentThread") => Dispatch::Ret(0xFFFF_FFFF_FFFF_FFFE),
+            (_, "OpenThread") => {
+                let h = self.next_file_h;
+                self.next_file_h += 8;
+                self.note("OpenThread -> handle");
+                Dispatch::Ret(h)
+            }
+            (_, "SuspendThread") => Dispatch::Ret(0),
+            (_, "ResumeThread") => Dispatch::Ret(1),
+            (_, "SetThreadPriority") | (_, "SetThreadPriorityBoost") => Dispatch::Ret(1),
+            (_, "GetThreadId") => Dispatch::Ret(0x1000),
+            (_, "DuplicateHandle") => {
+                // BOOL DuplicateHandle(srcProc, srcHandle, tgtProc, PHANDLE out, ...)
+                let src = Self::arg(cpu, 1);
+                let out = Self::arg(cpu, 3);
+                if out != 0 {
+                    let _ = mem.write_uint(out, 8, src);
+                }
+                Dispatch::Ret(1)
+            }
             (_, "GetCurrentProcessId") => Dispatch::Ret(crate::ntdll::FAKE_PID),
             (_, "GetCurrentThreadId") => Dispatch::Ret(crate::ntdll::FAKE_TID),
 
@@ -1979,6 +1998,193 @@ impl WinApiHook {
             // ---- File serving (protect-run harness) --------------------------
             // Serves the configured input file's real bytes; buffers writes. Lets
             // VMProtect's protect engine read a valid PE and run for real.
+            (_, "AllocateAndInitializeSid") => {
+                // BOOL AllocateAndInitializeSid(auth, nSub, sub0..sub7, PSID* pSid)
+                // Build a minimal valid SID and hand back a non-NULL pointer; the
+                // SecureEngine uses it for a clean-machine privilege check.
+                let auth_ptr = Self::arg(cpu, 0);
+                let n = (Self::arg(cpu, 1) as u8).min(8);
+                let rsp = cpu.regs[crate::cpu::RSP];
+                let mut subs = [0u32; 8];
+                for k in 0..n as usize {
+                    subs[k] = match k {
+                        0 => Self::arg(cpu, 2) as u32,
+                        1 => Self::arg(cpu, 3) as u32,
+                        _ => mem.read_uint(rsp + 0x28 + 8 * (k as u64 - 2), 8).unwrap_or(0) as u32,
+                    };
+                }
+                let psid_out = mem.read_uint(rsp + 0x58, 8).unwrap_or(0);
+                let mut auth = [0u8; 6];
+                if mem.read(auth_ptr, &mut auth).is_err() {
+                    auth = [0, 0, 0, 0, 0, 5]; // NT authority
+                }
+                let size = 8 + u64::from(n) * 4;
+                let sid = self.alloc(mem, size);
+                if sid != 0 {
+                    let mut buf = vec![0u8; size as usize];
+                    buf[0] = 1; // Revision
+                    buf[1] = n; // SubAuthorityCount
+                    buf[2..8].copy_from_slice(&auth);
+                    for k in 0..n as usize {
+                        buf[8 + k * 4..8 + k * 4 + 4].copy_from_slice(&subs[k].to_le_bytes());
+                    }
+                    let _ = mem.write(sid, &buf);
+                    if psid_out != 0 {
+                        let _ = mem.write_uint(psid_out, 8, sid);
+                    }
+                }
+                self.note("SID AllocateAndInitializeSid -> ok");
+                Dispatch::Ret(1)
+            }
+            (_, "FreeSid") => Dispatch::Ret(0),
+            (_, "SetEntriesInAclA") | (_, "SetEntriesInAclW") => {
+                // DWORD SetEntriesInAcl(cCount, pList, OldAcl, PACL* NewAcl) -> hand
+                // back a minimal empty ACL; the SecureEngine is building a DACL.
+                let new_acl_out = Self::arg(cpu, 3);
+                let acl = self.alloc(mem, 8);
+                if acl != 0 {
+                    // ACL: AclRevision=2, Sbz1=0, AclSize=8, AceCount=0, Sbz2=0
+                    let _ = mem.write(acl, &[2u8, 0, 8, 0, 0, 0, 0, 0]);
+                    if new_acl_out != 0 {
+                        let _ = mem.write_uint(new_acl_out, 8, acl);
+                    }
+                }
+                self.note("ACL SetEntriesInAcl -> empty ACL");
+                Dispatch::Ret(0) // ERROR_SUCCESS
+            }
+            (_, "InitializeSecurityDescriptor") => {
+                let psd = Self::arg(cpu, 0);
+                if psd != 0 {
+                    let _ = mem.write(psd, &[1u8, 0, 0, 0]); // Revision=1, Sbz1=0, Control=0
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "SetSecurityDescriptorDacl")
+            | (_, "SetSecurityDescriptorOwner")
+            | (_, "SetSecurityDescriptorGroup")
+            | (_, "InitializeAcl") => Dispatch::Ret(1),
+            (_, "GetLengthSid") => {
+                let psid = Self::arg(cpu, 0);
+                let count = mem.read_uint(psid + 1, 1).unwrap_or(0);
+                Dispatch::Ret(8 + count * 4)
+            }
+            (_, "CopySid") => {
+                // BOOL CopySid(DWORD cbDest, PSID dst, PSID src)
+                let n = Self::arg(cpu, 0);
+                let dst = Self::arg(cpu, 1);
+                let src = Self::arg(cpu, 2);
+                let mut buf = vec![0u8; n as usize];
+                if src != 0 && dst != 0 && mem.read(src, &mut buf).is_ok() {
+                    let _ = mem.write(dst, &buf);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "OpenThreadToken") => {
+                let out = Self::arg(cpu, 3); // PHANDLE TokenHandle (R9)
+                let h = self.next_file_h;
+                self.next_file_h += 8;
+                if out != 0 {
+                    let _ = mem.write_uint(out, 8, h);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "OpenProcessToken") | (_, "DuplicateToken") => {
+                let out = Self::arg(cpu, 2); // PHANDLE (R8)
+                let h = self.next_file_h;
+                self.next_file_h += 8;
+                if out != 0 {
+                    let _ = mem.write_uint(out, 8, h);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "DuplicateTokenEx") => {
+                let rsp = cpu.regs[crate::cpu::RSP];
+                let out = mem.read_uint(rsp + 0x30, 8).unwrap_or(0); // arg6 phNewToken
+                let h = self.next_file_h;
+                self.next_file_h += 8;
+                if out != 0 {
+                    let _ = mem.write_uint(out, 8, h);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "GetTokenInformation") => {
+                // zeros = clean/non-elevated for any info class
+                let pinfo = Self::arg(cpu, 2);
+                let len = Self::arg(cpu, 3);
+                let rsp = cpu.regs[crate::cpu::RSP];
+                let pret = mem.read_uint(rsp + 0x28, 8).unwrap_or(0); // arg5 ReturnLength
+                let n = (len as usize).min(0x400);
+                if pinfo != 0 && n > 0 {
+                    let _ = mem.write(pinfo, &vec![0u8; n]);
+                }
+                if pret != 0 {
+                    let _ = mem.write_uint(pret, 4, n as u64);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "CheckTokenMembership") => {
+                let out = Self::arg(cpu, 2); // PBOOL IsMember -> FALSE
+                if out != 0 {
+                    let _ = mem.write_uint(out, 4, 0);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "AdjustTokenPrivileges")
+            | (_, "ImpersonateLoggedOnUser")
+            | (_, "RevertToSelf") => Dispatch::Ret(1),
+            (_, "LookupPrivilegeValueW") | (_, "LookupPrivilegeValueA") => {
+                let out = Self::arg(cpu, 2); // PLUID
+                if out != 0 {
+                    let _ = mem.write_uint(out, 8, 0x13);
+                }
+                Dispatch::Ret(1)
+            }
+            (_, "GetSidSubAuthorityCount") => {
+                let psid = Self::arg(cpu, 0);
+                Dispatch::Ret(if psid != 0 { psid + 1 } else { 0 })
+            }
+            (_, "GetSidSubAuthority") => {
+                let psid = Self::arg(cpu, 0);
+                let n = Self::arg(cpu, 1);
+                Dispatch::Ret(if psid != 0 { psid + 8 + 4 * n } else { 0 })
+            }
+            (_, "IsUserAnAdmin") => Dispatch::Ret(1),
+            (_, "MessageBoxExW" | "MessageBoxExA" | "MessageBoxW" | "MessageBoxA") => {
+                // Neutralize the WinLicense "File corrupted" nag: don't stop, return IDOK.
+                self.note("MessageBox (neutralized) -> IDOK");
+                Dispatch::Ret(1) // IDOK
+            }
+            (_, "DeviceIoControl") => {
+                // Clean machine: the device query fails (no VM/driver signature).
+                let rsp = cpu.regs[crate::cpu::RSP];
+                let bytes_ret = mem.read_uint(rsp + 0x38, 8).unwrap_or(0); // arg7
+                if bytes_ret != 0 {
+                    let _ = mem.write_uint(bytes_ret, 4, 0);
+                }
+                self.last_error = 1; // ERROR_INVALID_FUNCTION
+                Dispatch::Ret(0)
+            }
+            (_, "GetAdaptersInfo") => {
+                // One fake Ethernet adapter with a deterministic non-VM MAC, so the
+                // machine fingerprint is stable and looks like bare metal.
+                let pinfo = Self::arg(cpu, 0);
+                let poutlen = Self::arg(cpu, 1);
+                const SZ: u64 = 640;
+                let have = if poutlen != 0 { mem.read_uint(poutlen, 4).unwrap_or(0) } else { 0 };
+                if pinfo == 0 || have < SZ {
+                    if poutlen != 0 {
+                        let _ = mem.write_uint(poutlen, 4, SZ);
+                    }
+                    Dispatch::Ret(111) // ERROR_BUFFER_OVERFLOW
+                } else {
+                    let mut buf = vec![0u8; SZ as usize];
+                    buf[404..408].copy_from_slice(&6u32.to_le_bytes()); // AddressLength
+                    buf[408..414].copy_from_slice(&[0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E]); // MAC
+                    buf[420..424].copy_from_slice(&6u32.to_le_bytes()); // Type = ETHERNET
+                    let _ = mem.write(pinfo, &buf);
+                    Dispatch::Ret(0) // ERROR_SUCCESS
+                }
+            }
             (_, "CreateFileW") | (_, "CreateFileA") => {
                 let wide = func.ends_with('W');
                 let p = Self::arg(cpu, 0);
@@ -2137,6 +2343,39 @@ impl WinApiHook {
                 Dispatch::Ret(self.env_a)
             }
             (_, "FreeEnvironmentStringsW" | "FreeEnvironmentStringsA") => Dispatch::Ret(1),
+            (_, "SetEnvironmentVariableW" | "SetEnvironmentVariableA") => Dispatch::Ret(1),
+            (_, "GetEnvironmentVariableW" | "GetEnvironmentVariableA") => {
+                self.last_error = 203; // ERROR_ENVVAR_NOT_FOUND
+                Dispatch::Ret(0)
+            }
+            (_, "ExpandEnvironmentStringsW" | "ExpandEnvironmentStringsA") => {
+                let wide = func.ends_with('W');
+                let src = Self::arg(cpu, 0);
+                let dst = Self::arg(cpu, 1);
+                let nsize = Self::arg(cpu, 2);
+                let s = if wide { read_wstr(mem, src) } else { read_cstr(mem, src) }
+                    .unwrap_or_default();
+                Self::copy_str_trunc(&s, dst, nsize, wide, mem)
+            }
+            (_, "GetTempPathW" | "GetTempPathA") => {
+                let wide = func.ends_with('W');
+                let nsize = Self::arg(cpu, 0);
+                let dst = Self::arg(cpu, 1);
+                Self::copy_str_trunc("C:\\Temp\\", dst, nsize, wide, mem)
+            }
+            (_, "GetFullPathNameW" | "GetFullPathNameA") => {
+                let wide = func.ends_with('W');
+                let src = Self::arg(cpu, 0);
+                let nsize = Self::arg(cpu, 1);
+                let dst = Self::arg(cpu, 2);
+                let filepart = Self::arg(cpu, 3);
+                if filepart != 0 {
+                    let _ = mem.write_uint(filepart, 8, 0);
+                }
+                let s = if wide { read_wstr(mem, src) } else { read_cstr(mem, src) }
+                    .unwrap_or_default();
+                Self::copy_str_trunc(&s, dst, nsize, wide, mem)
+            }
             // GetModuleFileNameA/W(hModule, lpFilename, nSize) -> DWORD: a
             // deterministic module path (the process image for NULL/self, a
             // System32 path for a resolved module). Truncates to nSize (the copy
@@ -2162,6 +2401,21 @@ impl WinApiHook {
             // code page the sample asks about is reported valid.
             (_, "GetACP") => Dispatch::Ret(1252),
             (_, "GetOEMCP") => Dispatch::Ret(437),
+            (_, "GetUserDefaultUILanguage")
+            | (_, "GetSystemDefaultUILanguage")
+            | (_, "GetUserDefaultLangID")
+            | (_, "GetSystemDefaultLangID")
+            | (_, "GetThreadUILanguage")
+            | (_, "GetUserDefaultLCID")
+            | (_, "GetSystemDefaultLCID")
+            | (_, "GetThreadLocale") => Dispatch::Ret(0x0409), // en-US
+            (_, "GetCurrentDirectoryW") | (_, "GetCurrentDirectoryA") => {
+                let wide = func.ends_with('W');
+                let nsize = Self::arg(cpu, 0);
+                let dst = Self::arg(cpu, 1);
+                Self::copy_str_trunc("C:\\", dst, nsize, wide, mem)
+            }
+            (_, "SetCurrentDirectoryW") | (_, "SetCurrentDirectoryA") => Dispatch::Ret(1),
             (_, "IsValidCodePage") => Dispatch::Ret(1),
             // GetCPInfo(CodePage, lpCPInfo) -> BOOL. CPINFO is 18 bytes:
             // MaxCharSize (u32), DefaultChar[2], LeadByte[12]. Our modeled code
@@ -2355,6 +2609,17 @@ impl WinApiHook {
 
             // Registry: a read-only closed-world model. Writes, enumeration and
             // key creation are not modeled (they stop the run).
+            (
+                _,
+                "RegOpenKeyA" | "RegOpenKeyW" | "RegQueryValueA" | "RegQueryValueW"
+                | "RegCreateKeyA" | "RegCreateKeyW" | "RegCreateKeyExA" | "RegCreateKeyExW",
+            ) => Dispatch::Ret(2), // ERROR_FILE_NOT_FOUND (clean machine: key absent)
+            (
+                _,
+                "RegEnumKeyA" | "RegEnumKeyW" | "RegEnumKeyExA" | "RegEnumKeyExW"
+                | "RegEnumValueA" | "RegEnumValueW",
+            ) => Dispatch::Ret(259), // ERROR_NO_MORE_ITEMS
+            (_, "RegQueryInfoKeyA" | "RegQueryInfoKeyW") => Dispatch::Ret(0),
             (_, "RegOpenKeyExA") => self.reg_open(mem, cpu, sab, false),
             (_, "RegOpenKeyExW") => self.reg_open(mem, cpu, sab, true),
             (_, "RegQueryValueExA") => self.reg_query(mem, cpu, sab, false),
@@ -2821,6 +3086,23 @@ fn is_nt_syscall(func: &str) -> bool {
 /// (the Winsock, WinINet, WinHTTP, DNS and URL-download surfaces), so a network
 /// call is un-serviceable regardless of which DLL happens to export it.
 fn is_network_api(module: &str, func: &str) -> bool {
+    // Local hardware/config enumeration exported by iphlpapi — no network I/O;
+    // used for machine fingerprinting. Serviced (shimmed below), never blocked.
+    const LOCAL_IPHLP: &[&str] = &[
+        "GetAdaptersInfo",
+        "GetAdaptersAddresses",
+        "GetIfTable",
+        "GetIfTable2",
+        "GetNetworkParams",
+        "GetInterfaceInfo",
+        "GetPerAdapterInfo",
+        "GetAdapterIndex",
+        "GetIpAddrTable",
+        "GetNumberOfInterfaces",
+    ];
+    if LOCAL_IPHLP.contains(&func) {
+        return false;
+    }
     const NET_MODULES: &[&str] = &[
         "ws2_32.dll",
         "wsock32.dll",
