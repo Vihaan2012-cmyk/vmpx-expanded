@@ -25,8 +25,8 @@ the way to a clean, behaviour-preserving PE. The original stops short of emittin
 binary; this fork adds the final stages — entry-point recovery, import
 reconstruction, native relocation, guard devirtualization — behind one command.
 
-> **Roadmap:** a sibling static deobfuscator for the [Tigress](https://tigress.wtf/)
-> C obfuscator is planned — see [tigress-expanded.md](tigress-expanded.md).
+> **Roadmap:** finishing Themida — end-to-end devirtualization of the recovered
+> Oreans VM (the ☐ frontier in [themida-expanded.md](themida-expanded.md)).
 
 ## Quick start
 
@@ -66,18 +66,22 @@ One command runs the whole chain, from a protected PE to a clean one:
 ```mermaid
 flowchart TD
     A[Protected PE] --> DET{SecureEngine detected?<br/>.winlice / .themida / .vm_sec}
-    DET -->|yes · Themida / WinLicense / Code Virtualizer| SE1[emulated-unpack to OEP]
+    DET -->|yes · Themida / WinLicense / Code Virtualizer| SU{unpack to OEP}
+    SU -->|sandbox emulation · default<br/>STATIC-safe, no native run| SE1[emulated-detonate to OEP]
+    SU -->|--nativeexec · DANGEROUS<br/>DYNAMIC, real CPU| SN[native-exec dump]
+    SE1 -.->|--save-snapshot / --snapshot| SNAP[(post-init snapshot)]
     SE1 --> SE2[rebuild clean PE + census VM stubs]
-    SE2 --> SE3[devirtualize the Oreans VM]
+    SN --> SE2
+    SE2 --> SE3[devirtualize the Oreans VM<br/>--symex static · --dynamic traced]
     SE3 --> K[Clean PE]
-    DET -->|no · VMProtect| B[unpack]
+    DET -->|no · VMProtect| B[unpack to analysis image]
     B --> C[analyse protector references]
     C --> D[rebuild layout + directories]
     D --> E[recover OEP]
     E --> F[strip every .vmp*]
     F --> G[relocate mutated natives]
     G --> H[devirtualize guards]
-    H --> I[rebind IAT]
+    H --> I[rebind IAT<br/>detonate for imports · --save-snapshot/--snapshot]
     I --> J[verify no dangling refs]
     J --> K
     K --> DC[decompile --native]
