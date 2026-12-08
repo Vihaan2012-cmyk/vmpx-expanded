@@ -12,22 +12,42 @@ auto-detects SecureEngine (by its marker sections `.winlice` / `.themida` /
 vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
 ```
 
-The SecureEngine lane mirrors the VMProtect chain, but unpacks by emulation and
-ends in a VM-devirtualization stage instead of a guard pass:
+The SecureEngine lane mirrors the VMProtect chain, but **unpacking requires the
+protector's own loader to run** (there is no static lzma unpack), and it ends in a
+VM-devirtualization stage instead of a guard pass. The **static / dynamic**
+distinction shows up twice: how the image is unpacked (safe sandbox vs real-CPU
+native), and how the VM is recovered (symbolic vs traced).
 
 ```mermaid
 flowchart TD
     A[Protected PE<br/>Themida · WinLicense · Code Virtualizer] --> B[detect SecureEngine<br/>.winlice / .themida / .vm_sec]
-    B --> C[emulated-unpack to OEP<br/>in-sandbox, no native run]
-    C --> D[validate byte-exact<br/>vs native dump]
-    D --> E[rebuild clean PE + flat mapped image]
-    E --> F[census .winlice VM entry stubs]
+    B --> M{unpack to OEP<br/>the loader must run}
+    M -->|sandbox emulation<br/>safe · default| C[emulated-detonate to OEP]
+    M -->|--nativeexec<br/>real CPU · DANGEROUS| N[native-exec in a helper process<br/>self-unpack + ReadProcessMemory dump]
+    C -.->|--save-snapshot| SNAP[(post-init snapshot)]
+    SNAP -.->|--snapshot · skip re-detonation| C
+    C --> V[validate byte-exact vs native dump]
+    N --> V
+    V --> R[rebuild clean PE + flat mapped image]
+    R --> F[census .winlice VM entry stubs]
     F --> G{devirtualize the Oreans VM}
-    G --> H[extract dispatch profile<br/>VIP · VSP · key · context]
-    H --> I[trace + classify handlers<br/>→ VmHandlerSemantic]
+    G -->|static · symbolic<br/>--symex| H1[dispatch profile + Expr-simplify decode]
+    G -->|dynamic · traced<br/>--dynamic| H2[trace handlers during a run]
+    H1 --> I[classify handlers → VmHandlerSemantic]
+    H2 --> I
     I --> J[recover the VM-function CFG]
     J --> K[lift CFG → native + verify]
 ```
+
+- **Unpack — sandbox (static-safe, default):** emulated-detonate to OEP in-process,
+  no native execution. **Dynamic (`--nativeexec`, DANGEROUS):** run the real binary
+  in a separate helper process and dump it via `ReadProcessMemory` — ground truth,
+  but it executes untrusted code on the real CPU.
+- **Snapshot (`--save-snapshot` / `--snapshot`):** capture the post-init state once,
+  then reuse it to skip the (minutes-long) detonation on later runs.
+- **Devirt — static (`--symex`):** recover the VM symbolically from the mapped image
+  (dispatch profile + `Expr` simplify). **Dynamic (`--dynamic`):** trace the handler
+  stream during a detonation run. Both feed the same classify → CFG → lift back-end.
 
 ## Where the SecureEngine lane stands
 
