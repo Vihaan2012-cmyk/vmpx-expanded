@@ -84,6 +84,11 @@ pub(crate) struct Options {
     /// (license.c / network.c / render.c / sim.c / runtime.c / other.c), keyed on
     /// the bound imports each function calls. Needs bound imports (detonation).
     pub group: Option<PathBuf>,
+    /// With `--group`: decompile bodies for ONLY these categories (e.g.
+    /// `other,runtime`). The manifest still classifies every function; this just
+    /// skips writing bodies for the categories you did not ask for, so the buckets
+    /// you want land immediately instead of queueing behind the rest. Empty = all.
+    pub group_cats: Vec<String>,
     pub native: bool,
     pub original: Option<PathBuf>,
     pub probe: bool,
@@ -713,7 +718,16 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     // Enumerated internally (no per-function `--rva` args, so no command-line
     // length limit), routed through the same structured recoverer as explicit RVAs.
     let sweep: Vec<u32> = if o.all {
-        pe.report().exception_functions.iter().map(|f| f.begin.0).collect()
+        // Skip functions with an absurd .pdata extent (a merged/garbage range):
+        // their recovery can attempt a multi-GB allocation that aborts the whole
+        // batch. Real functions are well under this cap.
+        const MAX_EXTENT: u32 = 1 << 21; // 2 MiB
+        pe.report()
+            .exception_functions
+            .iter()
+            .filter(|f| f.end.0.saturating_sub(f.begin.0) <= MAX_EXTENT)
+            .map(|f| f.begin.0)
+            .collect()
     } else {
         Vec::new()
     };
@@ -727,6 +741,10 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
         // speedup over the old sequential loop.
         let render_one = |rva: u32| -> String {
             use std::fmt::Write as _;
+            // A single pathological function must not crash the whole batch:
+            // catch panics (an alloc-abort is still fatal, which is why the extent
+            // guard above drops the absurd ranges first).
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut out = String::new();
             let name = format!("native_{rva:x}");
             let _ = writeln!(out, "// ==== {name} [{rva:#x}]");
@@ -737,8 +755,16 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
             let relaxed = CfgOptions {
                 assume_stack_disjoint: true,
                 opaque_unprovable_load: true,
+                // Resolve loads that are provably disjoint from the frame instead of
+                // degrading them to opaque `unmodeled_aliased_load`: an incoming-arg
+                // pointer or an absolute image slot cannot alias an rsp-relative store.
+                // Both are labeled/sound for the readable decompile (IR-to-IR check).
+                entry_args_disjoint: true,
+                absolute_disjoint_from_frame: true,
                 ..CfgOptions::PROVEN_FP
             };
+            let _tm = std::env::var_os("VMPX_STAGE_TIME").is_some();
+            let _t0 = std::time::Instant::now();
             let cfg = match recover_native_cfg_pe_with(&pe, Rva(rva), relaxed) {
                 Ok(c) => c,
                 Err(e) => {
@@ -746,9 +772,14 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                     return out;
                 }
             };
-            match vmpx_decompile::native::lower(&cfg, &name)
-                .and_then(|f| vmpx_decompile::decompile(&f))
-            {
+            let _t_cfg = _t0.elapsed();
+            let _t1 = std::time::Instant::now();
+            let res = vmpx_decompile::native::lower(&cfg, &name)
+                .and_then(|f| vmpx_decompile::decompile(&f));
+            if _tm {
+                eprintln!("[stage {rva:#x}] cfg={}ms decomp={}ms", _t_cfg.as_millis(), _t1.elapsed().as_millis());
+            }
+            match res {
                 Err(e) => {
                     let _ = writeln!(out, "// {name}: {e}\n");
                 }
@@ -762,15 +793,27 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                 }
             }
             out
+            }))
+            .unwrap_or_else(|_| format!("// ==== native_{rva:x} [{rva:#x}]\n// native_{rva:x}: recovery panicked (skipped)\n\n"))
         };
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();
         // Parallel sweep for a large --all set; sequential for a handful of RVAs.
         if o.all && selected.len() > 8 {
             use rayon::prelude::*;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get().saturating_sub(2).max(1))
-                .unwrap_or(4);
+            // VMPX_DECOMP_THREADS overrides the worker count. Fewer workers means
+            // fewer pathological (multi-GiB) functions decompiling at once, so a
+            // lower memory peak and fewer skips under the memory cap -- at the cost
+            // of throughput. Default: cores - 2.
+            let threads = std::env::var("VMPX_DECOMP_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n >= 1)
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get().saturating_sub(2).max(1))
+                        .unwrap_or(4)
+                });
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .stack_size(1 << 30)
@@ -778,6 +821,12 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("decompile pool: {e}"))?;
             if let Some(dir) = &o.group {
                 use std::fmt::Write as _;
+                // A whole-binary themed dump has tens of thousands of functions and
+                // nobody reads the per-function roundtrip annotation, so skip the
+                // verification (the dominant ~13x cost; output is identical). An
+                // explicit `--fast` already set this; make it the default here too.
+                vmpx_decompile::set_fast(true);
+                eprintln!("// --group: fast mode on (skipping per-function roundtrip verification)");
                 // Group BY USE. Two phases:
                 //  1. classify every function by its bound imports (FAST -- just a
                 //     disasm-for-IAT scan) and write `manifest.txt` immediately.
@@ -835,36 +884,113 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                 for (cat, rvas) in &by_cat {
                     eprintln!("  {cat}: {} functions", rvas.len());
                 }
-                // Phase 2: decompile bodies. A small category -> one `<cat>.<ext>`
-                // file; a large one -> a `<cat>/` subdirectory split into
-                // `part_NNN.<ext>` files of PER_FILE functions each (so no single
-                // file holds tens of thousands of functions). Flushed per part.
-                const PER_FILE: usize = 2000;
-                eprintln!("// decompiling bodies into {} ...", dir.display());
-                let write_part = |path: &std::path::Path, part: &[u32]| -> anyhow::Result<()> {
-                    let rendered: Vec<String> =
-                        pool.install(|| part.par_iter().map(|&rva| render_one(rva)).collect());
-                    let mut fh = std::fs::File::create(path)
+                // Phase 2: decompile bodies as a single GLOBAL WORK QUEUE. Every
+                // selected function is one work item; rayon work-stealing lets an
+                // idle thread grab the next function regardless of category or part,
+                // so one slow function never strands finished threads at a chunk
+                // barrier (the old per-part/per-category collect did exactly that).
+                // Each item writes straight to its destination file (mutex-guarded,
+                // completion order), so memory stays bounded and output streams.
+                // A small category is one `<cat>.<ext>` file; a large one splits
+                // into position-based `<cat>/part_NNN.<ext>` of PER_FILE each.
+                const PER_FILE: usize = 500;
+                let mut ordered: Vec<(&str, &Vec<u32>)> = by_cat
+                    .iter()
+                    .filter(|(k, _)| {
+                        o.group_cats.is_empty() || o.group_cats.iter().any(|c| c == *k)
+                    })
+                    .map(|(k, v)| (*k, v))
+                    .collect();
+                if !o.group_cats.is_empty() {
+                    eprintln!("// --group-cats: decompiling only [{}]", o.group_cats.join(","));
+                }
+                // Small/meaningful buckets first, huge `other` last: the work queue
+                // seeds in this order, so an interrupt leaves the useful files most
+                // complete.
+                ordered.sort_by_key(|(cat, rvas)| (*cat == "other", rvas.len()));
+
+                let mut writers: Vec<std::sync::Mutex<std::io::BufWriter<std::fs::File>>> =
+                    Vec::new();
+                let mut work: Vec<(u32, usize)> = Vec::new();
+                let mut open_file = |path: &std::path::Path| -> anyhow::Result<usize> {
+                    let fh = std::fs::File::create(path)
                         .map_err(|e| anyhow::anyhow!("create {}: {e}", path.display()))?;
-                    for p in &rendered {
-                        let _ = fh.write_all(p.as_bytes());
-                    }
-                    let _ = fh.flush();
-                    eprintln!("  wrote {} ({} fns)", path.display(), part.len());
-                    Ok(())
+                    writers.push(std::sync::Mutex::new(std::io::BufWriter::new(fh)));
+                    Ok(writers.len() - 1)
                 };
-                for (cat, rvas) in &by_cat {
+                for (cat, rvas) in &ordered {
                     if rvas.len() > PER_FILE {
                         let sub = dir.join(cat);
                         std::fs::create_dir_all(&sub)
                             .map_err(|e| anyhow::anyhow!("create {}: {e}", sub.display()))?;
                         for (pi, part) in rvas.chunks(PER_FILE).enumerate() {
-                            write_part(&sub.join(format!("part_{pi:03}.{ext}")), part)?;
+                            let fi = open_file(&sub.join(format!("part_{pi:03}.{ext}")))?;
+                            work.extend(part.iter().map(|&rva| (rva, fi)));
                         }
                     } else {
-                        write_part(&dir.join(format!("{cat}.{ext}")), rvas)?;
+                        let fi = open_file(&dir.join(format!("{cat}.{ext}")))?;
+                        work.extend(rvas.iter().map(|&rva| (rva, fi)));
                     }
                 }
+                eprintln!(
+                    "// work queue: {} functions -> {} files under {} ({threads} threads, VMPX_MEM_CAP_GB={}) ...",
+                    work.len(),
+                    writers.len(),
+                    dir.display(),
+                    std::env::var("VMPX_MEM_CAP_GB").unwrap_or_else(|_| "6".into()),
+                );
+                let done = std::sync::atomic::AtomicUsize::new(0);
+                let skipped = std::sync::atomic::AtomicUsize::new(0);
+                let total = work.len();
+                // Live progress bar, redrawn once per finished function. The count
+                // is an atomic; `stderr().lock()` makes each `\r` redraw an atomic
+                // write so the 30 workers never interleave a half-drawn bar. At tens
+                // to low-hundreds of functions/sec the redraw cost is negligible.
+                let t_start = std::time::Instant::now();
+                let render_bar = |n: usize| {
+                    use std::io::Write as _;
+                    let frac = n as f64 / total.max(1) as f64;
+                    let w = 34usize;
+                    let fill = ((frac * w as f64).round() as usize).min(w);
+                    let rate = n as f64 / t_start.elapsed().as_secs_f64().max(0.001);
+                    let eta = ((total - n) as f64 / rate.max(0.001)) as u64;
+                    let mut err = std::io::stderr().lock();
+                    let _ = write!(
+                        err,
+                        "\r  [{}{}] {n}/{total} ({:.1}%)  {:.0} fn/s  eta {}m{:02}s   ",
+                        "#".repeat(fill),
+                        "-".repeat(w - fill),
+                        frac * 100.0,
+                        rate,
+                        eta / 60,
+                        eta % 60,
+                    );
+                    let _ = err.flush();
+                };
+                pool.install(|| {
+                    work.par_iter().for_each(|&(rva, fi)| {
+                        let s = render_one(rva);
+                        if s.contains("recovery panicked (skipped)") {
+                            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if let Ok(mut w) = writers[fi].lock() {
+                            let _ = w.write_all(s.as_bytes());
+                        }
+                        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        render_bar(n);
+                    });
+                });
+                eprintln!();
+                for w in &writers {
+                    if let Ok(mut w) = w.lock() {
+                        let _ = w.flush();
+                    }
+                }
+                eprintln!(
+                    "// done: {total} functions across {} files ({} skipped as too memory-heavy)",
+                    writers.len(),
+                    skipped.load(std::sync::atomic::Ordering::Relaxed),
+                );
                 return Ok(());
             }
             eprintln!("// --all: {} functions across {threads} threads", selected.len());

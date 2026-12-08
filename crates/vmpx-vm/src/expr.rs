@@ -227,6 +227,13 @@ impl ExprRef {
         Arc::as_ptr(&self.0)
     }
 
+    /// Stable identity of the interned node, for memoizing external DAG walks
+    /// (structurally equal nodes are the same allocation, so this dedups sharing).
+    #[must_use]
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     fn sub_memo(
         &self,
         replacements: &BTreeMap<String, Expr>,

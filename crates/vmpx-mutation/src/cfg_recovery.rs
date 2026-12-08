@@ -130,6 +130,11 @@ pub struct CfgOptions {
     /// so independent flags/regs (and thus branch conditions) are still recovered.
     /// Only for the readable decompile; never a consumer that proves x86 equivalence.
     pub opaque_unprovable_load: bool,
+    /// A load from a constant absolute address (a loaded-image slot) does not alias
+    /// a store addressed `rsp_in + k`: the thread stack is not image memory. Lets the
+    /// lifter forward/resolve such loads instead of degrading them to an opaque
+    /// `unmodeled_aliased_load`. Sound for the readable decompile.
+    pub absolute_disjoint_from_frame: bool,
 }
 
 impl CfgOptions {
@@ -141,6 +146,7 @@ impl CfgOptions {
         defer_frame_alias: false,
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
+        absolute_disjoint_from_frame: false,
     };
     /// [`Self::PROVEN`] plus the SSE scalar floating-point slice and call terminators.
     pub const PROVEN_FP: Self = Self {
@@ -150,6 +156,7 @@ impl CfgOptions {
         defer_frame_alias: false,
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
+        absolute_disjoint_from_frame: false,
     };
     /// [`Self::PROVEN_FP`] plus deferred frame-alias obligations; the consumer must
     /// discharge `BlockSemantics::deferred_alias` for every block it executes.
@@ -170,6 +177,7 @@ impl CfgOptions {
         defer_frame_alias: false,
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
+        absolute_disjoint_from_frame: false,
     };
 }
 
@@ -186,6 +194,7 @@ impl From<CfgOptions> for LiftOptions {
             model_xmm: o.model_xmm,
             defer_frame_alias: o.defer_frame_alias,
             opaque_unprovable_load: o.opaque_unprovable_load,
+            absolute_disjoint_from_frame: o.absolute_disjoint_from_frame,
             ..Self::default()
         }
     }

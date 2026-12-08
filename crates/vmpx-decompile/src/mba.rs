@@ -25,10 +25,39 @@ use std::collections::HashMap;
 use vmpx_mutation::general_mba::simplify_general;
 use vmpx_vm::{Expr, ExprKind};
 
-/// Node budget for one simplification attempt. MBA simplification is
-/// superlinear, and the recovered expressions are large enough that an
-/// unbounded attempt dominates the run.
-const ATTEMPT_LIMIT: usize = 512;
+/// Node budget for one simplification attempt. MBA simplification (the general
+/// solver) is superlinear -- a single ~500-node expression takes seconds -- and
+/// the recovered expressions are large enough that an unbounded attempt dominates
+/// the run. The interesting MBA identities are local, so a tighter cap loses
+/// almost no simplification while cutting the pathological tail. Env-tunable.
+fn attempt_limit() -> usize {
+    std::env::var("VMPX_MBA_ATTEMPT").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
+}
+
+thread_local! {
+    /// Whole-function work budget, in attempt node-units, shared across every
+    /// `simplify` call for one function. A handful of MBA-dense functions have
+    /// tens of thousands of distinct nodes each near `ATTEMPT_LIMIT`, so even the
+    /// per-node bound leaves the pass taking tens of seconds. MBA simplification
+    /// is pure beautification -- bailing leaves the expression correct but less
+    /// tidy -- so a function that overruns its budget just stops simplifying.
+    static BUDGET: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MAX) };
+}
+
+/// Reset the per-function MBA budget. `decompile_with` calls this once before the
+/// function's statement lists are simplified. 0 or negative disables the budget.
+pub fn set_budget(units: i64) {
+    let v = if units <= 0 { i64::MAX } else { units };
+    BUDGET.with(|b| b.set(v));
+}
+
+pub fn budget_default() -> i64 {
+    // 150 attempts/function: caps the worst MBA-dense function well under a second
+    // (vs 27s unbounded) while leaving ordinary functions fully simplified -- the
+    // knee is sharp (150->~0.1s, 250->0.5s, 300->4s, 400->20s). VMPX_MBA_BUDGET=0
+    // restores unbounded simplification for a careful single-function decompile.
+    std::env::var("VMPX_MBA_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(150)
+}
 
 /// Rebuilds `expr` with `children` in place of its own, preserving width.
 /// Returns `None` when the rebuild would be ill-typed, in which case the caller
@@ -83,7 +112,7 @@ fn cost(expr: &Expr) -> usize {
     let mut pending = vec![expr.clone()];
     let mut seen = std::collections::HashSet::new();
     while let Some(current) = pending.pop() {
-        if total > ATTEMPT_LIMIT * 4 {
+        if total > 2048 {
             break;
         }
         total += 1;
@@ -216,8 +245,9 @@ fn collapse_casts(expr: &Expr) -> Option<Expr> {
 fn attempt(expr: &Expr) -> Expr {
     // Cast collapsing is cheap and always worth trying, whatever the size.
     let expr = &settle_casts(expr);
-    let size = expr.node_count_bounded(ATTEMPT_LIMIT);
-    if size >= ATTEMPT_LIMIT || size < 3 {
+    let lim = attempt_limit();
+    let size = expr.node_count_bounded(lim);
+    if size >= lim || size < 3 {
         // Still worth the cheap structural identities on a small node.
         return twos_complement(expr).unwrap_or_else(|| expr.clone());
     }
@@ -277,7 +307,18 @@ pub fn simplify(root: &Expr, memo: &mut HashMap<Expr, Expr>) -> Expr {
                 .map(|c| memo.get(c).cloned().unwrap_or_else(|| c.clone()))
                 .collect();
             let rebuilt = rebuild(&expr, &mapped).unwrap_or_else(|| expr.clone());
-            memo.insert(expr, attempt(&rebuilt));
+            // Charge the whole-function budget ONE per attempt: each `attempt`
+            // (settle_casts + twos_complement + the general solver) costs ~a
+            // millisecond regardless of node size, and a pathological MBA function
+            // has thousands of distinct nodes -- that count, not any one node, is
+            // the cost. Once the budget is spent, keep the rebuilt node as-is
+            // (correct either way; `attempt` only rewrites to an equivalent form).
+            let out = if BUDGET.with(|b| { let v = b.get(); if v > 0 { b.set(v - 1); } v > 0 }) {
+                attempt(&rebuilt)
+            } else {
+                settle_casts(&rebuilt)
+            };
+            memo.insert(expr, out);
         } else {
             pending.push((expr, true));
             for child in children {

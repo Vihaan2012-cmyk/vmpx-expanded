@@ -17,6 +17,11 @@ workspace = true
 [dev-dependencies]
 # examples only: the relocator writes a rebuilt image.
 vmpx-rebuild = { path = "../vmpx-rebuild" }
+# vm_classify example: parallel per-handler classification.
+rayon = "1.10"
+# vm_oreans_lift example: drive the decoded-CFG lift back-end.
+vmpx-vmlift = { path = "../vmpx-vmlift" }
+vmpx-recompile = { path = "../vmpx-recompile" }
 # symbolic_stream example: SMT/MBA opaque-predicate folding.
 vmpx-demutate = { path = "../vmpx-demutate" }
 vmpx-tournament = { path = "../vmpx-tournament" }

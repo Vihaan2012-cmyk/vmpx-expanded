@@ -1453,19 +1453,26 @@ pub fn run(o: Options) -> Result<(), String> {
         // the input has no `.idata` section (e.g. win.xpl). Fall back to naming
         // the snapshot's `.idata` slots directly when no sidecar is present.
         let sidecar = crate::auto_imports::slots_sidecar(snapshot);
-        let bound = if sidecar.exists() {
-            match crate::auto_imports::load_import_slots(&sidecar) {
-                Ok(slots) => {
-                    log.step(
-                        "imports",
-                        &format!("{} slot(s) from {}", slots.len(), sidecar.display()),
-                    );
-                    crate::auto_imports::bind_slots(&log, &pe, &bytes, &image, slots)
-                }
-                Err(e) => Err(format!("could not read import sidecar {}: {e}", sidecar.display())),
-            }
+        // A non-empty sidecar (the detonation's observed IAT fill) binds directly;
+        // an empty or missing one falls through to naming the snapshot's `.idata`
+        // slots -- an empty sidecar from a detonation that observed no fills must
+        // NOT short-circuit that fallback (it would bind zero imports).
+        let sidecar_slots = if sidecar.exists() {
+            crate::auto_imports::load_import_slots(&sidecar)
+                .ok()
+                .filter(|s| !s.is_empty())
         } else {
-            crate::auto_imports::bind(&log, &pe, &bytes, &image, snapshot)
+            None
+        };
+        let bound = match sidecar_slots {
+            Some(slots) => {
+                log.step(
+                    "imports",
+                    &format!("{} slot(s) from {}", slots.len(), sidecar.display()),
+                );
+                crate::auto_imports::bind_slots(&log, &pe, &bytes, &image, slots)
+            }
+            None => crate::auto_imports::bind(&log, &pe, &bytes, &image, snapshot),
         };
         match bound {
             Ok(image_bound) => {
@@ -1660,7 +1667,9 @@ fn detonate_imports(
     slots.dedup();
     // Persist the observed IAT fill beside the snapshot so a later --snapshot
     // reuse can bind without re-detonating (and for samples with no .idata).
-    if let Some(path) = save_snapshot {
+    // Skip an EMPTY fill: it would poison the reuse by looking like a resolved
+    // sidecar with zero slots, blocking the `.idata`-direct fallback.
+    if let Some(path) = save_snapshot.filter(|_| !slots.is_empty()) {
         let sidecar = crate::auto_imports::slots_sidecar(path);
         match crate::auto_imports::save_import_slots(&sidecar, &slots) {
             Ok(()) => log.step(

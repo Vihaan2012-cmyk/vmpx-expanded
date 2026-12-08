@@ -6,6 +6,23 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+
+/// Cap the process's large-allocation footprint so a bulk decompile can't OOM the
+/// machine: a pathological function that would blow past the cap panics (caught by
+/// the per-function `catch_unwind`) and is skipped instead of aborting the whole
+/// run. The unsafe GlobalAlloc impl lives in `vmpx-capalloc` (this crate stays
+/// `unsafe_code = forbid`).
+#[global_allocator]
+static GLOBAL_ALLOC: vmpx_capalloc::CapAlloc = vmpx_capalloc::CapAlloc::new();
+
+/// Set the large-allocation cap from `VMPX_MEM_CAP_GB` (default 6 GiB; 0 disables).
+fn init_mem_cap() {
+    let gb: usize = std::env::var("VMPX_MEM_CAP_GB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    vmpx_capalloc::set_cap_gb(gb);
+}
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vmpx_detect::{ProtectionReport, detect_packer, detect_vmprotect};
@@ -269,6 +286,11 @@ enum Command {
         /// function calls. Needs bound imports (run `auto` with detonation first).
         #[arg(long = "group")]
         group: Option<PathBuf>,
+        /// With `--group`: decompile bodies for ONLY these categories (comma-list,
+        /// e.g. `other,runtime`). Manifest still classifies everything; the buckets
+        /// you ask for land immediately instead of queueing behind the rest.
+        #[arg(long = "group-cats", value_delimiter = ',')]
+        group_cats: Vec<String>,
         /// Unprotected original PE: cross-check the decompiled function against it.
         #[arg(long)]
         original: Option<PathBuf>,
@@ -1128,6 +1150,7 @@ fn default_sweep_threads() -> usize {
 
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
+    init_mem_cap();
     let cli = Cli::parse();
     // `--symex`: turn on symbolic-execution decode across every subcommand by
     // setting the env toggle the recovery engine already honors
@@ -1551,6 +1574,7 @@ fn main() -> Result<()> {
             native,
             all,
             group,
+            group_cats,
             original,
             probe,
             instruction_limit,
@@ -1566,6 +1590,7 @@ fn main() -> Result<()> {
             rvas: rva,
             all,
             group,
+            group_cats,
             native,
             original,
             probe,

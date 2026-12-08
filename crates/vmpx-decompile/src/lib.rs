@@ -435,10 +435,14 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
             }
         }
     }
+    let _pt = std::env::var_os("VMPX_PHASE_TIME").is_some();
+    macro_rules! phase { ($t:expr, $label:expr) => { if _pt { eprintln!("  [decomp {}] {}ms", $label, $t.elapsed().as_millis()); } }; }
+    let _p = std::time::Instant::now();
     let mut seqs: BTreeMap<NodeId, LBlock> = BTreeMap::new();
     for (id, b) in &f.blocks {
         seqs.insert(*id, opt::sequentialize(b)?);
     }
+    phase!(_p, "seq"); let _p = std::time::Instant::now();
 
     // parameters in Win64 order, then any other live-in register
     let mut params: Vec<String> = WIN64_ARGS
@@ -457,6 +461,7 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
             Ok(b) => (b, true, None),
             Err(why) => (flat(&seqs, f.entry), false, Some(why)),
         };
+    phase!(_p, "structure"); let _p = std::time::Instant::now();
 
     // Opt-in stack-local recovery: scalarize fixed-offset frame slots into named
     // locals before anything else reads `body`, so declaration, CSE and role
@@ -545,9 +550,11 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     // these statements and so validates every rewrite made here.
     {
         let mut memo = std::collections::HashMap::new();
+        mba::set_budget(mba::budget_default());
         mba::simplify_stmts(&mut prologue, &mut memo);
         mba::simplify_stmts(&mut body, &mut memo);
     }
+    phase!(_p, "mba"); let _p = std::time::Instant::now();
     // Drop the branches that decide nothing. VMProtect fans one logical path out
     // across many dispatch selectors, so the structurer produces nests whose arms
     // are identical; naming shared subtrees below cannot help with duplication at
@@ -555,6 +562,7 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     // function against these statements and so validates the rewrite.
     tidy::tidy_stmts(&mut prologue);
     tidy::tidy_stmts(&mut body);
+    phase!(_p, "tidy"); let _p = std::time::Instant::now();
     // Role-based variable names: rename register locals whose update pattern makes
     // the role plain (induction counter -> i/j, accumulator -> sum/acc). Only
     // declared locals (never a parameter), display-only, and re-validated by the
@@ -576,6 +584,7 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     let mut all_stmts: Vec<opt::Stmt> = prologue.clone();
     all_stmts.extend(body.iter().cloned());
     let temps = cse::extract_with(&all_stmts, 2, CSE_MIN_NODES, &taken, symbols);
+    phase!(_p, "cse"); let _p = std::time::Instant::now();
     // Labels for the protector machinery, so a reader can tell self-defence
     // from work. `said` is threaded through the hoisted definitions first and
     // the body second, so a tag lands on the line that earns it and is never
@@ -643,6 +652,7 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     ctx.stmts(&body, 1, rw);
     text.push_str(&ctx.out);
     text.push_str("}\n");
+    phase!(_p, "render");
 
     let text_check = if fast_enabled() {
         Err("skipped (fast mode)".to_owned())

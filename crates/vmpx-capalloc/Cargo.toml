@@ -1,0 +1,16 @@
+[package]
+name = "vmpx-capalloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "A global allocator that caps the process's large-allocation footprint and panics (recoverably) instead of OOM-aborting -- so the bulk decompile can skip a pathological function instead of killing the whole run."
+
+# A custom GlobalAlloc fundamentally needs unsafe, so this one small crate opts
+# out of the workspace-wide `unsafe_code = "forbid"`. Nothing else here is unsafe.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
