@@ -259,6 +259,16 @@ enum Command {
         /// Treat the input as an unprotected PE and decompile its native CFG.
         #[arg(long)]
         native: bool,
+        /// Structured whole-binary sweep: decompile EVERY exception-table function
+        /// (the readable analog of `--emit-direct` with no `--rva`). Requires
+        /// `--native`; enumerated internally, so no command-line length limit.
+        #[arg(long)]
+        all: bool,
+        /// With `--all`: group functions BY USE into themed files in this directory
+        /// (license/network/render/sim/runtime/other), keyed on the imports each
+        /// function calls. Needs bound imports (run `auto` with detonation first).
+        #[arg(long = "group")]
+        group: Option<PathBuf>,
         /// Unprotected original PE: cross-check the decompiled function against it.
         #[arg(long)]
         original: Option<PathBuf>,
@@ -1539,6 +1549,8 @@ fn main() -> Result<()> {
             function,
             rva,
             native,
+            all,
+            group,
             original,
             probe,
             instruction_limit,
@@ -1552,6 +1564,8 @@ fn main() -> Result<()> {
             input,
             only: function,
             rvas: rva,
+            all,
+            group,
             native,
             original,
             probe,

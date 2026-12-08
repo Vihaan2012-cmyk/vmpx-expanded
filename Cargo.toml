@@ -47,6 +47,15 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Optimized release: the emulator is a hot interpreter loop, so fat LTO +
+# single codegen unit inline across crate boundaries and let the optimizer see
+# the whole step/dispatch path. ~10-30% on the detonation throughput. Combine
+# with RUSTFLAGS="-C target-cpu=native" at build time for host-ISA codegen.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

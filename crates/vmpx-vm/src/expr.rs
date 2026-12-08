@@ -1013,6 +1013,16 @@ fn simplify_intrinsic(width: BitWidth, name: String, arguments: Vec<Expr>) -> Ex
     {
         return Expr::constant(width, value);
     }
+    // x86 status-flag intrinsics (`sf`/`zf`/`cf_sub`/`of_sub`/…) fold to 0/1 when
+    // their operands are constant. The *operand* width is carried by the argument
+    // exprs, not `width` (the flag-byte node width), so this evaluator reads each
+    // argument's own width — exactly the semantics the decompiler's C preamble
+    // emits, so the IR evaluator and the recompiled text now agree.
+    if let Some(constants) = constants.as_deref()
+        && let Some(value) = evaluate_x86_status_flag(&name, &arguments, constants)
+    {
+        return Expr::constant(width, value);
+    }
     if let Some(constants) = constants.as_deref()
         && let Some(value) = evaluate_double_shift(&name, width, &arguments, constants)
     {
@@ -1021,6 +1031,72 @@ fn simplify_intrinsic(width: BitWidth, name: String, arguments: Vec<Expr>) -> Ex
     Expr {
         width,
         kind: ExprKind::Intrinsic { name, arguments },
+    }
+}
+
+/// Fold an x86 status-flag intrinsic over constant operands to its 0/1 result.
+/// Mirrors the reference semantics in `vmpx_disasm::native_expr::eval_intrinsic`
+/// and the C definitions emitted for the recompile preamble. The operand width
+/// is each argument's own width (the flag-byte result width is irrelevant here).
+/// Returns `None` for any name that is not a status flag, or a wrong arity.
+fn evaluate_x86_status_flag(name: &str, arguments: &[Expr], constants: &[u64]) -> Option<u64> {
+    // A trailing `_<digits>` hash-cons suffix, if any, is not part of the name.
+    let base = match name.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    };
+    let sign_bit = |w: BitWidth, v: u64| (w.truncate(v) >> (w.bits() - 1)) & 1;
+    let flag = u64::from;
+    let w0 = arguments.first()?.width;
+    match (base, constants) {
+        ("zf", [r]) => Some(flag(w0.truncate(*r) == 0)),
+        ("sf", [r]) => Some(sign_bit(w0, *r)),
+        ("pf", [r]) => Some(flag((r & 0xFF).count_ones() % 2 == 0)),
+        ("cf_add", [a, b]) => {
+            let sum = u128::from(w0.truncate(*a)) + u128::from(w0.truncate(*b));
+            Some(flag((sum >> w0.bits()) & 1 == 1))
+        }
+        ("of_add", [a, b]) => {
+            let r = w0.truncate(a.wrapping_add(*b));
+            Some(sign_bit(w0, (a ^ r) & (b ^ r)))
+        }
+        ("af_add" | "af_sub", [a, b]) => {
+            let r = if base == "af_add" {
+                a.wrapping_add(*b)
+            } else {
+                a.wrapping_sub(*b)
+            };
+            Some(((a ^ b ^ w0.truncate(r)) >> 4) & 1)
+        }
+        ("cf_sub", [a, b]) => Some(flag(w0.truncate(*a) < w0.truncate(*b))),
+        ("of_sub", [a, b]) => {
+            let r = w0.truncate(a.wrapping_sub(*b));
+            Some(sign_bit(w0, (a ^ b) & (a ^ r)))
+        }
+        ("cf_adc", [a, b, c]) => {
+            let sum = u128::from(w0.truncate(*a)) + u128::from(w0.truncate(*b)) + u128::from(c & 1);
+            Some(flag((sum >> w0.bits()) & 1 == 1))
+        }
+        ("of_adc", [a, b, c]) => {
+            let r = w0.truncate(a.wrapping_add(*b).wrapping_add(c & 1));
+            Some(sign_bit(w0, (a ^ r) & (b ^ r)))
+        }
+        ("cf_sbb", [a, b, c]) => Some(flag(
+            u128::from(w0.truncate(*a)) < u128::from(w0.truncate(*b)) + u128::from(c & 1),
+        )),
+        ("of_sbb", [a, b, c]) => {
+            let r = w0.truncate(a.wrapping_sub(*b).wrapping_sub(c & 1));
+            Some(sign_bit(w0, (a ^ b) & (a ^ r)))
+        }
+        ("af_adc", [a, b, c]) => {
+            let r = w0.truncate(a.wrapping_add(*b).wrapping_add(c & 1));
+            Some(((a ^ b ^ r) >> 4) & 1)
+        }
+        ("af_sbb", [a, b, c]) => {
+            let r = w0.truncate(a.wrapping_sub(*b).wrapping_sub(c & 1));
+            Some(((a ^ b ^ r) >> 4) & 1)
+        }
+        _ => None,
     }
 }
 

@@ -84,6 +84,78 @@ fn tokenize(s: &str) -> Vec<String> {
     out
 }
 
+/// Evaluate an x86 status-flag intrinsic call in rendered C to its 0/1 result,
+/// so the text-checker can verify functions whose output merges a flag bit
+/// (`(acc & ~0xff) | (u64)zf(x)`). Mirrors `vmpx_vm`'s `evaluate_x86_status_flag`
+/// and `native_expr::eval_intrinsic`. The operand width is the first argument's
+/// declared width. `None` for any non-flag callee.
+fn flag_eval(name: &str, args: &[V]) -> Option<i128> {
+    let base = match name.rsplit_once('_') {
+        Some((h, t)) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => name,
+    };
+    let wb = args.first()?.bits.min(64);
+    let mask: u64 = if wb >= 64 { u64::MAX } else { (1u64 << wb) - 1 };
+    let u = |v: &V| (v.val as u64) & mask;
+    let sgn = |v: u64| i128::from(((v & mask) >> (wb - 1)) & 1);
+    let b2 = |b: bool| i128::from(b);
+    match (base, args) {
+        ("zf", [a]) => Some(b2(u(a) == 0)),
+        ("sf", [a]) => Some(sgn(u(a))),
+        ("pf", [a]) => Some(b2((u(a) & 0xFF).count_ones() % 2 == 0)),
+        ("cf_sub", [a, b]) => Some(b2(u(a) < u(b))),
+        ("of_sub", [a, b]) => {
+            let (x, y) = (u(a), u(b));
+            let r = x.wrapping_sub(y) & mask;
+            Some(sgn((x ^ y) & (x ^ r)))
+        }
+        ("af_sub", [a, b]) => {
+            let r = u(a).wrapping_sub(u(b)) & mask;
+            Some(i128::from(((u(a) ^ u(b) ^ r) >> 4) & 1))
+        }
+        ("cf_add", [a, b]) => {
+            let s = u128::from(u(a)) + u128::from(u(b));
+            Some(b2((s >> wb) & 1 == 1))
+        }
+        ("of_add", [a, b]) => {
+            let (x, y) = (u(a), u(b));
+            let r = x.wrapping_add(y) & mask;
+            Some(sgn((x ^ r) & (y ^ r)))
+        }
+        ("af_add", [a, b]) => {
+            let r = u(a).wrapping_add(u(b)) & mask;
+            Some(i128::from(((u(a) ^ u(b) ^ r) >> 4) & 1))
+        }
+        ("cf_sbb", [a, b, c]) => {
+            let s = u128::from(u(b)) + u128::from(u(c) & 1);
+            Some(b2(u128::from(u(a)) < s))
+        }
+        ("of_sbb", [a, b, c]) => {
+            let (x, y) = (u(a), u(b));
+            let r = x.wrapping_sub(y).wrapping_sub(u(c) & 1) & mask;
+            Some(sgn((x ^ y) & (x ^ r)))
+        }
+        ("af_sbb", [a, b, c]) => {
+            let r = u(a).wrapping_sub(u(b)).wrapping_sub(u(c) & 1) & mask;
+            Some(i128::from(((u(a) ^ u(b) ^ r) >> 4) & 1))
+        }
+        ("cf_adc", [a, b, c]) => {
+            let s = u128::from(u(a)) + u128::from(u(b)) + u128::from(u(c) & 1);
+            Some(b2((s >> wb) & 1 == 1))
+        }
+        ("of_adc", [a, b, c]) => {
+            let (x, y) = (u(a), u(b));
+            let r = x.wrapping_add(y).wrapping_add(u(c) & 1) & mask;
+            Some(sgn((x ^ r) & (y ^ r)))
+        }
+        ("af_adc", [a, b, c]) => {
+            let r = u(a).wrapping_add(u(b)).wrapping_add(u(c) & 1) & mask;
+            Some(i128::from(((u(a) ^ u(b) ^ r) >> 4) & 1))
+        }
+        _ => None,
+    }
+}
+
 fn ty_of(t: &str) -> Option<(u32, bool)> {
     Some(match t {
         "u8" => (8, false),
@@ -112,6 +184,21 @@ impl P<'_> {
             Some(t) if t == s => Ok(()),
             other => Err(format!("expected `{s}`, found {other:?}")),
         }
+    }
+
+    /// Full expression: a binary expression optionally followed by `? a : b`.
+    /// The conditional operator binds looser than every binary operator and is
+    /// right-associative, matching C; the condition is truthy iff nonzero.
+    fn ternary(&mut self) -> Result<V, String> {
+        let c = self.binary(1)?;
+        if self.peek() == Some("?") {
+            self.pos += 1;
+            let a = self.ternary()?;
+            self.eat(":")?;
+            let b = self.ternary()?;
+            return Ok(if c.val != 0 { a } else { b });
+        }
+        Ok(c)
     }
 
     fn binary(&mut self, min: u8) -> Result<V, String> {
@@ -178,7 +265,7 @@ impl P<'_> {
                         return Ok(wrap(x.val, ty.0, ty.1));
                     }
                 }
-                let v = self.binary(1)?;
+                let v = self.ternary()?;
                 self.eat(")")?;
                 Ok(v)
             }
@@ -187,28 +274,46 @@ impl P<'_> {
                     return number(&t);
                 }
                 if self.peek() == Some("(") {
-                    // rolN / rorN
+                    // Generic call: parse comma-separated argument expressions,
+                    // then dispatch on the callee name.
                     self.pos += 1;
-                    let a = self.binary(1)?;
-                    self.eat(",")?;
-                    let n = self.binary(1)?;
-                    self.eat(")")?;
-                    let (kind, w) = t.split_at(3);
-                    let bits: u32 = w.parse().map_err(|_| format!("unsupported call `{t}`"))?;
-                    if kind != "rol" && kind != "ror" {
-                        return Err(format!("unsupported call `{t}`"));
+                    let mut args = Vec::new();
+                    if self.peek() != Some(")") {
+                        loop {
+                            args.push(self.ternary()?);
+                            if self.peek() == Some(",") {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
                     }
-                    let x = wrap(a.val, bits, false).val as u128;
-                    let c = (n.val.rem_euclid(i128::from(bits))) as u32;
-                    let m = (1_u128 << bits) - 1;
-                    let r = if c == 0 {
-                        x
-                    } else if kind == "rol" {
-                        ((x << c) | (x >> (bits - c))) & m
-                    } else {
-                        ((x >> c) | (x << (bits - c))) & m
-                    };
-                    return Ok(wrap(r as i128, bits, false));
+                    self.eat(")")?;
+                    // rolN / rorN
+                    if (t.starts_with("rol") || t.starts_with("ror"))
+                        && t.len() > 3
+                        && t[3..].bytes().all(|b| b.is_ascii_digit())
+                        && args.len() == 2
+                    {
+                        let bits: u32 = t[3..].parse().unwrap();
+                        let kind = &t[..3];
+                        let x = wrap(args[0].val, bits, false).val as u128;
+                        let c = (args[1].val.rem_euclid(i128::from(bits))) as u32;
+                        let m = (1_u128 << bits) - 1;
+                        let r = if c == 0 {
+                            x
+                        } else if kind == "rol" {
+                            ((x << c) | (x >> (bits - c))) & m
+                        } else {
+                            ((x >> c) | (x << (bits - c))) & m
+                        };
+                        return Ok(wrap(r as i128, bits, false));
+                    }
+                    // x86 status-flag intrinsic -> 0/1 (byte-valued).
+                    if let Some(r) = flag_eval(&t, &args) {
+                        return Ok(wrap(r, 8, false));
+                    }
+                    return Err(format!("unsupported call `{t}`"));
                 }
                 let (v, bits) = self
                     .vars
@@ -356,6 +461,45 @@ mod tests {
     }
 
     #[test]
+    fn ternary_conditional_operator() {
+        // basic select, both arms
+        assert_eq!(ev("a ? b : c", &[("a", 1, 32), ("b", 7, 32), ("c", 9, 32)]).unwrap(), 7);
+        assert_eq!(ev("a ? b : c", &[("a", 0, 32), ("b", 7, 32), ("c", 9, 32)]).unwrap(), 9);
+        // condition is a full comparison; binds looser than the comparison
+        assert_eq!(
+            ev("(i32)a >= (i32)b ? a : b", &[("a", 5, 32), ("b", 3, 32)]).unwrap(),
+            5
+        );
+        assert_eq!(
+            ev("(i32)a >= (i32)b ? a : b", &[("a", 0xffff_fffb, 32), ("b", 3, 32)]).unwrap(),
+            3
+        );
+        // right-associative / nested, and parenthesized as an operand
+        assert_eq!(
+            ev("1 + (a ? b : c)", &[("a", 0, 32), ("b", 7, 32), ("c", 9, 32)]).unwrap(),
+            10
+        );
+        assert_eq!(ev("a ? b : d ? e : f",
+            &[("a",0,8),("b",1,8),("d",1,8),("e",2,8),("f",3,8)]).unwrap(), 2);
+    }
+
+    #[test]
+    fn flag_intrinsic_calls_evaluate() {
+        // zf(x) == (x == 0); the partial-register merge idiom must now parse+eval.
+        assert_eq!(ev("zf(a)", &[("a", 0, 32)]).unwrap(), 1);
+        assert_eq!(ev("zf(a)", &[("a", 5, 32)]).unwrap(), 0);
+        // (acc & ~0xff) | (u64)zf(x)  -- the exact shape that failed on vmpx.
+        assert_eq!(
+            ev("(acc & 0xffffffffffffff00ULL) | (u64)zf(a)",
+               &[("acc", 0x1234_5600, 64), ("a", 0, 32)]).unwrap(),
+            0x1234_5601
+        );
+        // signed-compare flags: of_sub/sf over 32-bit operands
+        assert_eq!(ev("cf_sub(a, b)", &[("a", 3, 32), ("b", 7, 32)]).unwrap(), 1);
+        assert_eq!(ev("of_sub(a, b)", &[("a", 0x8000_0000, 32), ("b", 1, 32)]).unwrap(), 1);
+    }
+
+    #[test]
     fn mba_nested_xor_folds() {
         use vmpx_vm::{BinaryOp as B, BitWidth, Expr, UnaryOp};
         let r = |n: &str| Expr::register(BitWidth::W32, n);
@@ -413,7 +557,7 @@ pub fn eval(text: &str, vars: &HashMap<String, (u64, u32)>) -> Result<u64, Strin
         pos: 0,
         vars,
     };
-    let v = p.binary(1)?;
+    let v = p.ternary()?;
     if p.pos != p.toks.len() {
         return Err(format!("trailing tokens after position {}", p.pos));
     }

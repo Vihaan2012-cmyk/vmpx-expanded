@@ -941,14 +941,25 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
     }
 
     // entry dispatch: the trampoline calls fn_<rva>(rip) with any of its leaders.
-    let mut cases = String::new();
-    for &l in &leaders {
-        cases.push_str(&format!("        case {}: goto L_{:x};\n", vlit(l), l - image_base));
-    }
-    let header = format!(
-        "uint64_t fn_{rva:x}(uint64_t _e) {{\n    switch (_e) {{\n{cases}        default: return 0;\n    }}\n"
-    );
-    let body = format!("{header}{}\n    return 0;\n}}", out.join("\n"));
+    // Dispatch coalescing: when the function has a single leader (its own entry),
+    // the trampoline can only ever call it with _e == entry, so the switch is dead
+    // scaffolding -- fall straight into the body. Sound (semantics-preserving) and
+    // gated with the rest of the optimizer so the faithful default is byte-stable.
+    let body = if std::env::var_os("VMPX_FLAG_DCE").is_some() && leaders.len() == 1 {
+        format!(
+            "uint64_t fn_{rva:x}(uint64_t _e) {{\n    (void)_e;\n{}\n    return 0;\n}}",
+            out.join("\n")
+        )
+    } else {
+        let mut cases = String::new();
+        for &l in &leaders {
+            cases.push_str(&format!("        case {}: goto L_{:x};\n", vlit(l), l - image_base));
+        }
+        let header = format!(
+            "uint64_t fn_{rva:x}(uint64_t _e) {{\n    switch (_e) {{\n{cases}        default: return 0;\n    }}\n"
+        );
+        format!("{header}{}\n    return 0;\n}}", out.join("\n"))
+    };
     let leader_rvas: Vec<u32> = leaders.iter().map(|&l| (l - image_base) as u32).collect();
     (body, fx, leader_rvas)
 }
@@ -1024,6 +1035,21 @@ fn remove_flag_write(line: &str, f: &[u8]) -> String {
 /// whose next same-flag event is another write (not a read) is dead and removed.
 fn strip_dead_flags(out: &mut [String]) {
     const FLAGS: [&[u8]; 5] = [b"cf", b"zf", b"sf", b"of", b"pf"];
+    // Function-global pass: a flag that NO line in the function reads is dead
+    // everywhere, so every write of it is removed (not just the straight-line
+    // overwrites below). This is the dominant win — `pf` is almost never read,
+    // and many functions never read `of`/`cf` at all. Sound for ordinary code,
+    // where x86 flags do not flow across a function entry (a flag live into this
+    // function would be read by it); re-validated by the text check.
+    for f in FLAGS {
+        if !out.iter().any(|line| flag_touch(line, f).0) {
+            for line in out.iter_mut() {
+                if flag_touch(line, f).1 {
+                    *line = remove_flag_write(line, f);
+                }
+            }
+        }
+    }
     let is_boundary = |s: &str| {
         let t = s.trim_start();
         t.starts_with("L_") || s.contains("return") || s.contains("goto") || s.contains("if (")
@@ -1759,11 +1785,64 @@ fn translate_fp_simd(
         // packed arithmetic/logic/compare (2-operand SSE: dst = dst op src)
         "paddb" | "paddw" | "paddd" | "paddq" | "psubb" | "psubw" | "psubd" | "psubq" | "pmulld" | "pmullw"
         | "pcmpgtb" | "pcmpgtw" | "pcmpgtd" | "pminub" | "pmaxub" | "pmaddwd" | "packsswb"
+        | "packuswb" | "packssdw" | "packusdw" | "unpckhpd" | "pmuludq" | "pmulhuw" | "pmulhw"
+        | "psubusw" | "psubusb" | "psadbw"
         | "addpd" | "subpd" | "mulpd" | "divpd" | "addps" | "subps" | "mulps" | "divps"
         | "unpcklpd" | "movlhps" | "movhlps" => {
             let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
             let d = Ctx::xdst_ptr(inst, 0);
             format!("{{ {pre}sse_{m}({d}, {d}, {sp}); }}")
+        }
+        // packed shuffles / blends / compares with an imm8 (dst = op(dst, src, imm))
+        "shufpd" | "shufps" | "pblendw" | "cmppd" | "cmpps" => {
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            let d = Ctx::xdst_ptr(inst, 0);
+            let imm = inst.immediate(2) & 0xff;
+            format!("{{ {pre}sse_{m}({d}, {d}, {sp}, {imm}); }}")
+        }
+        "palignr" => {
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            let d = Ctx::xdst_ptr(inst, 0);
+            let imm = inst.immediate(2) & 0xff;
+            format!("{{ {pre}sse_palignr({d}, {d}, {sp}, {imm}); }}")
+        }
+        // packed word shifts (dst in-place; count = imm8 or xmm low qword)
+        "psrlw" | "psllw" | "psraw" => {
+            let n = if inst.op_kind(1) == OpKind::Immediate8 { format!("{}", inst.immediate(1) & 0xff) } else { ctx.xq(fx, inst, 1, 0) };
+            format!("sse_{m}(&xmm[{i}], &xmm[{i}], (unsigned)({n}));", i = xi(0))
+        }
+        "movmskps" | "movmskpd" => ctx.owrite(fx, inst, 0, &format!("sse_{m}(&xmm[{}])", xi(1)), 4),
+        "cvtpd2ps" => {
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            format!("{{ {pre}sse_cvtpd2ps({}, {sp}); }}", Ctx::xdst_ptr(inst, 0))
+        }
+        "pmovzxbq" | "pmovzxdq" => {
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            format!("{{ {pre}sse_{m}({}, {sp}); }}", Ctx::xdst_ptr(inst, 0))
+        }
+        "andnps" | "andnpd" => {
+            format!("{a}=(~{a})&{b}; {c}=(~{c})&{d};", a = ctx.xq(fx, inst, 0, 0), b = ctx.xq(fx, inst, 1, 0), c = ctx.xq(fx, inst, 0, 1), d = ctx.xq(fx, inst, 1, 1))
+        }
+        "movhps" | "movhpd" => {
+            if is_xmm_op(0) {
+                format!("xmm[{}].q[1]={};", xi(0), ctx.xq(fx, inst, 1, 0))
+            } else {
+                format!("{}=xmm[{}].q[1];", ctx.xq(fx, inst, 0, 0), xi(1))
+            }
+        }
+        "sha256msg1" | "sha256msg2" => {
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            format!("{{ {pre}sse_{m}(&xmm[{}], {sp}); }}", xi(0))
+        }
+        "sha256rnds2" => {
+            // implicit third operand is xmm0 (message/key)
+            let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
+            format!("{{ {pre}sse_sha256rnds2(&xmm[{}], {sp}, &xmm[0]); }}", xi(0))
+        }
+        "cmpxchg16b" => {
+            let a = ctx.maddr(fx, inst);
+            *flag = None;
+            format!("{{ uint64_t _a={a}; uint64_t _lo=read_u64(_a), _hi=read_u64(_a+8); if(_lo==rax&&_hi==rdx){{ write_u64(_a,rbx); write_u64(_a+8,rcx); zf=1; }} else {{ rax=_lo; rdx=_hi; zf=0; }} }}")
         }
         "pandn" => {
             let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
@@ -2039,6 +2118,7 @@ fn translate_vex(
 ) -> Option<String> {
     let xi = |i: u32| Ctx::xi(inst, i);
     let is_xmm_op = |i: u32| inst.op_kind(i) == OpKind::Register && is_xmm(inst.op_register(i));
+    let is_ymm_op = |i: u32| inst.op_kind(i) == OpKind::Register && inst.op_register(i).size() == 32;
     let set_flag = |flag: &mut Option<FlagState>, a: String, b: String, kind: &'static str| {
         *flag = Some(FlagState { a, b, kind });
     };
@@ -2154,7 +2234,9 @@ fn translate_vex(
         // ---- packed integer / double arithmetic (3-operand) ----
         "paddb" | "paddw" | "paddd" | "paddq" | "psubb" | "psubw" | "psubd" | "psubq" | "pmulld" | "pmullw"
         | "pcmpgtb" | "pcmpgtw" | "pcmpgtd" | "pcmpeqb" | "pcmpeqw" | "pcmpeqd" | "pminub" | "pmaxub"
-        | "pmaddwd" | "packsswb" | "addpd" | "subpd" | "mulpd" | "divpd" | "addps" | "subps" | "mulps" | "divps"
+        | "pmaddwd" | "packsswb" | "packuswb" | "packssdw" | "packusdw" | "unpckhpd"
+        | "pmuludq" | "pmulhuw" | "pmulhw" | "psubusw" | "psubusb" | "psadbw"
+        | "addpd" | "subpd" | "mulpd" | "divpd" | "addps" | "subps" | "mulps" | "divps"
         | "punpcklbw" | "punpcklwd" | "punpckldq" | "punpcklqdq" | "punpckhbw" | "punpckhwd" | "punpckhdq" => {
             let (p1, s1) = ctx.xsrc_ptr(fx, inst, 1, "_a");
             let (p2, s2) = ctx.xsrc_ptr(fx, inst, 2, "_b");
@@ -2229,6 +2311,92 @@ fn translate_vex(
             let (p2, s2) = ctx.xsrc_ptr(fx, inst, 2, "_b");
             format!("{{ {p1}{p2}const Xmm*_x={s1}; const Xmm*_y={s2}; double _r0=_x->d[0]+_x->d[1], _r1=_y->d[0]+_y->d[1]; xmm[{d}].d[0]=_r0; xmm[{d}].d[1]=_r1; }}", d = xi(0))
         }
+        // ---- 3-operand shuffles / blends / compares with imm8 ----
+        "shufpd" | "shufps" | "pblendw" | "pblendd" | "cmppd" | "cmpps" | "palignr" => {
+            let (p1, s1) = ctx.xsrc_ptr(fx, inst, 1, "_a");
+            let (p2, s2) = ctx.xsrc_ptr(fx, inst, 2, "_b");
+            let imm = inst.immediate(3) & 0xff;
+            format!("{{ {p1}{p2}sse_{base}(&xmm[{}], {s1}, {s2}, {imm}); }}", xi(0))
+        }
+        // ---- 3-operand word shifts (count = imm8 or xmm) ----
+        "psrlw" | "psllw" | "psraw" => {
+            let n = if inst.op_kind(2) == OpKind::Immediate8 { format!("{}", inst.immediate(2) & 0xff) } else { ctx.xq(fx, inst, 2, 0) };
+            format!("{{ xmm[{d}]=xmm[{s}]; sse_{base}(&xmm[{d}], &xmm[{d}], (unsigned)({n})); }}", d = xi(0), s = xi(1))
+        }
+        // ---- zero-extend packed (SSE4.1 widenings) ----
+        "pmovzxbd" | "pmovzxbq" | "pmovzxdq" => {
+            let (p1, s1) = ctx.xsrc_ptr(fx, inst, 1, "_a");
+            if is_ymm_op(0) {
+                // 256-bit widen: destination covers 32 bytes
+                match base {
+                    "pmovzxbq" => format!("{{ {p1}const Xmm*_s={s1}; xmm[{d}].q[0]=_s->b[0]; xmm[{d}].q[1]=_s->b[1]; ymm_hi[{d}].q[0]=_s->b[2]; ymm_hi[{d}].q[1]=_s->b[3]; }}", d = xi(0)),
+                    "pmovzxdq" => format!("{{ {p1}const Xmm*_s={s1}; xmm[{d}].q[0]=_s->w[0]; xmm[{d}].q[1]=_s->w[1]; ymm_hi[{d}].q[0]=_s->w[2]; ymm_hi[{d}].q[1]=_s->w[3]; }}", d = xi(0)),
+                    _ => format!("{{ {p1}const Xmm*_s={s1}; for(int _i=0;_i<4;_i++) xmm[{d}].w[_i]=_s->b[_i]; for(int _i=0;_i<4;_i++) ymm_hi[{d}].w[_i]=_s->b[4+_i]; }}", d = xi(0)),
+                }
+            } else {
+                format!("{{ {p1}sse_{base}(&xmm[{}], {s1}); }}", xi(0))
+            }
+        }
+        "pinsrb" | "pinsrw" | "pinsrd" | "pinsrq" => {
+            let (lane, bw, cnt) = match base { "pinsrb" => ("b", 8u32, 16u32), "pinsrw" => ("h", 16, 8), "pinsrd" => ("w", 32, 4), _ => ("q", 64, 2) };
+            let src = operand_c(ctx, fx, inst, 2);
+            let idx = (inst.immediate(3) as u32) % cnt;
+            format!("{{ xmm[{d}]=xmm[{s}]; xmm[{d}].{lane}[{idx}]=(uint{bw}_t)({src}); }}", d = xi(0), s = xi(1))
+        }
+        "movmskps" | "movmskpd" => ctx.owrite(fx, inst, 0, &format!("sse_{base}(&xmm[{}])", xi(1)), 4),
+        // ---- AVX2 256-bit broadcasts / lane moves (need the ymm high half) ----
+        "pbroadcastb" | "pbroadcastw" | "pbroadcastd" | "pbroadcastq" => {
+            let (lane, bw) = match base { "pbroadcastb" => ("b", 8u32), "pbroadcastw" => ("h", 16), "pbroadcastd" => ("w", 32), _ => ("q", 64) };
+            let n = match base { "pbroadcastb" => 16, "pbroadcastw" => 8, "pbroadcastd" => 4, _ => 2 };
+            let src = if is_xmm_op(1) {
+                format!("xmm[{}].{lane}[0]", xi(1))
+            } else {
+                format!("({})", {
+                    let bits = bw;
+                    match bits { 8 => format!("read_u8({})", ctx.maddr(fx, inst)), 16 => format!("read_u16({})", ctx.maddr(fx, inst)), 32 => format!("read_u32({})", ctx.maddr(fx, inst)), _ => format!("read_u64({})", ctx.maddr(fx, inst)) }
+                })
+            };
+            let hi = if is_ymm_op(0) {
+                format!(" for(int _i=0;_i<{n};_i++) ymm_hi[{d}].{lane}[_i]=_v;", d = xi(0))
+            } else {
+                format!(" ymm_hi[{d}].q[0]=0; ymm_hi[{d}].q[1]=0;", d = xi(0))
+            };
+            format!("{{ uint{bw}_t _v=(uint{bw}_t)({src}); for(int _i=0;_i<{n};_i++) xmm[{d}].{lane}[_i]=_v;{hi} }}", d = xi(0))
+        }
+        "broadcasti128" | "broadcastf128" => {
+            // load a 128-bit value into both halves of the ymm destination
+            let a = ctx.maddr(fx, inst);
+            format!("{{ uint64_t _l=read_u64({a}),_h=read_u64(({a})+8); xmm[{d}].q[0]=_l; xmm[{d}].q[1]=_h; ymm_hi[{d}].q[0]=_l; ymm_hi[{d}].q[1]=_h; }}", d = xi(0))
+        }
+        "extracti128" | "extractf128" => {
+            // dst(xmm or m128) = (imm&1) ? high half of ymm[src] : low half
+            let sel = inst.immediate(2) & 1;
+            let src = if sel == 1 { format!("ymm_hi[{}]", xi(1)) } else { format!("xmm[{}]", xi(1)) };
+            if inst.op_kind(0) == OpKind::Memory {
+                let a = ctx.maddr(fx, inst);
+                format!("{{ write_u64({a}, {src}.q[0]); write_u64(({a})+8, {src}.q[1]); }}")
+            } else {
+                format!("xmm[{d}]={src};", d = xi(0))
+            }
+        }
+        "inserti128" | "insertf128" => {
+            // dst ymm = src1 ymm, with half (imm&1) replaced by the 128-bit src2
+            let sel = inst.immediate(3) & 1;
+            let s1 = xi(1);
+            let d = xi(0);
+            let (loadpre, lo, hi) = match inst.op_kind(2) {
+                OpKind::Register => (String::new(), format!("xmm[{}].q[0]", xi(2)), format!("xmm[{}].q[1]", xi(2))),
+                _ => {
+                    let a = ctx.maddr(fx, inst);
+                    (format!("uint64_t _il=read_u64({a}),_ih=read_u64(({a})+8); "), "_il".to_owned(), "_ih".to_owned())
+                }
+            };
+            if sel == 1 {
+                format!("{{ {loadpre}Xmm _lo=xmm[{s1}]; ymm_hi[{d}].q[0]={lo}; ymm_hi[{d}].q[1]={hi}; xmm[{d}]=_lo; }}")
+            } else {
+                format!("{{ {loadpre}Xmm _hi=ymm_hi[{s1}]; xmm[{d}].q[0]={lo}; xmm[{d}].q[1]={hi}; ymm_hi[{d}]=_hi; }}")
+            }
+        }
         _ => return None,
     };
     Some(s)
@@ -2247,7 +2415,26 @@ fn lane_val(ctx: &Ctx, fx: &mut Fx, inst: &iced_x86::Instruction, i: u32, lane: 
 /// faithful SIMD / BCD / FPU-state helpers.
 fn runtime_preamble() -> String {
     let mut p = String::new();
+    // Actionable (re)link instructions. Direct inter-function calls compile to
+    // `call rel32` (±2 GiB reach), so a whole-image emit over ~2 GiB of code must
+    // be built with the large code model, which uses 64-bit absolute addressing.
+    p.push_str(
+        "// vmpx --emit-direct output. To compile and (re)link into a working binary:\n\
+         //   g++ -std=c++17 -O1 <this>.c apicall.s -o out.exe        # images < 2 GiB\n\
+         //   g++ -std=c++17 -O1 -mcmodel=large <this>.c apicall.s -o out.exe   # any size\n\
+         // apicall.s provides vmpx_apicall; a no-op stub suffices when the target makes\n\
+         // no external API calls. Re-emit with VMPX_FLAG_DCE=1 to route ALU flags\n\
+         // through out-of-line helpers and shrink .text.\n",
+    );
     p.push_str("#include <cstdint>\n#include <cmath>\n#include <cstring>\n#include <cstdio>\n#include <cstdlib>\n");
+    // The scaffold (stack_init, the capture/VEH harness) uses the Win32 API, so
+    // the header must be visible before any of it. Guarded so a non-Windows host
+    // can still syntax-check the translated bodies.
+    p.push_str("#if defined(_WIN32)\n#include <windows.h>\n#endif\n");
+    // The loaded-image base. A contiguous-image emit (the engine-run harness)
+    // points this at the mapped image and addresses DATA relative to it; a plain
+    // recompile leaves it null, which gates out the image-relative harness paths.
+    p.push_str("static uint8_t* g_image=0;\n");
     // Debug write-watch: VMPX_WATCH=<hex addr> logs every write_u64 to that slot
     // with the current block rva, to localize upstream stack-value divergences.
     p.push_str("static uint64_t g_watch=0;\nstatic uint64_t g_curblk=0;\nstatic FILE* g_watchf=0;\nstatic int g_poison=0;\n");
@@ -2255,7 +2442,25 @@ fn runtime_preamble() -> String {
     // Faithful Win64 API call: vmpx_apicall (apicall.s) invokes fn(a1..a8) and
     // captures the REAL post-call volatile registers back, so the engine's
     // mutated post-call glue sees the same register state as a native run.
-    p.push_str("struct ApiIO{ uint64_t fn,a1,a2,a3,a4,a5,a6,a7,a8,o_rax,o_rcx,o_rdx,o_r8,o_r9,o_r10,o_r11; };\nextern \"C\" void vmpx_apicall(ApiIO*);\n");
+    // Declared external; a self-contained whole-image build gets a weak default so
+    // it links standalone. In runnable mode the default is a real Win64 forwarder
+    // that invokes the resolved API pointer (io->fn) with the captured args; in the
+    // faithfulness (non-runnable) build it is a no-op returning 0. A linked
+    // apicall.s / stub overrides either (or define VMPX_EXTERN_APICALL to drop it).
+    let apicall_default = if std::env::var_os("VMPX_RUNNABLE").is_some() {
+        "extern \"C\" __attribute__((weak)) void vmpx_apicall(ApiIO* _io){ \
+         typedef uint64_t(*_F)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t); \
+         _io->o_rax = _io->fn ? ((_F)(uintptr_t)_io->fn)(_io->a1,_io->a2,_io->a3,_io->a4,_io->a5,_io->a6,_io->a7,_io->a8) : 0; }\n"
+    } else {
+        "extern \"C\" __attribute__((weak)) void vmpx_apicall(ApiIO* _io){ _io->o_rax=0; }\n"
+    };
+    p.push_str(
+        "struct ApiIO{ uint64_t fn,a1,a2,a3,a4,a5,a6,a7,a8,o_rax,o_rcx,o_rdx,o_r8,o_r9,o_r10,o_r11; };\n\
+         extern \"C\" void vmpx_apicall(ApiIO*);\n\
+         #ifndef VMPX_EXTERN_APICALL\n",
+    );
+    p.push_str(apicall_default);
+    p.push_str("#endif\n");
     for bw in [8u32, 16, 32, 64] {
         p.push_str(&format!("static inline uint{bw}_t read_u{bw}(uint64_t a){{ return *(uint{bw}_t*)(uintptr_t)a; }}\n"));
         if bw == 64 {
@@ -2290,6 +2495,7 @@ fn runtime_preamble() -> String {
          }\n\
          union Xmm { double d[2]; float f[4]; uint64_t q[2]; uint32_t w[4]; uint16_t h[8]; uint8_t b[16]; int64_t sq[2]; int32_t sw[4]; };\n\
          static Xmm xmm[16];\n\
+         static Xmm ymm_hi[16];\n\
          static uint8_t* g_stack=0;\n\
          static const unsigned long long g_stack_size=1ULL<<30; /* 1GB VM stack/context */\n\
          static uint64_t rsp;\n\
@@ -2417,6 +2623,45 @@ fn runtime_preamble() -> String {
          static inline void sse_cvtps2pd(Xmm*d,const Xmm*s){ float a=s->f[0],b=s->f[1]; d->d[0]=a; d->d[1]=b; }\n\
          static inline void sse_cvtdq2ps(Xmm*d,const Xmm*s){ for(int i=0;i<4;i++) d->f[i]=(int32_t)s->w[i]; }\n\
          static inline void sse_cvtps2dq(Xmm*d,const Xmm*s){ for(int i=0;i<4;i++) d->sw[i]=(int32_t)s->f[i]; }\n",
+    );
+    // additional packed SSE/SSE2/SSE4.1 ops (all 128-bit, dst distinct-read-safe)
+    p.push_str(
+        "static inline uint32_t sse_ror32(uint32_t x,int n){ return (x>>n)|(x<<(32-n)); }\n\
+         static inline void sse_shufpd(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ uint64_t r0=(imm&1)?a->q[1]:a->q[0]; uint64_t r1=(imm&2)?b->q[1]:b->q[0]; d->q[0]=r0; d->q[1]=r1; }\n\
+         static inline void sse_shufps(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ uint32_t t[4]; t[0]=a->w[imm&3]; t[1]=a->w[(imm>>2)&3]; t[2]=b->w[(imm>>4)&3]; t[3]=b->w[(imm>>6)&3]; memcpy(d->w,t,16); }\n\
+         static inline void sse_unpckhpd(Xmm*d,const Xmm*a,const Xmm*b){ uint64_t r0=a->q[1],r1=b->q[1]; d->q[0]=r0; d->q[1]=r1; }\n\
+         static inline void sse_packuswb(Xmm*d,const Xmm*a,const Xmm*b){ uint8_t t[16]; for(int i=0;i<8;i++){int16_t v=(int16_t)a->h[i]; t[i]=v<0?0:(v>255?255:(uint8_t)v);} for(int i=0;i<8;i++){int16_t v=(int16_t)b->h[i]; t[8+i]=v<0?0:(v>255?255:(uint8_t)v);} memcpy(d->b,t,16); }\n\
+         static inline void sse_packssdw(Xmm*d,const Xmm*a,const Xmm*b){ int16_t t[8]; for(int i=0;i<4;i++){int32_t v=(int32_t)a->w[i]; t[i]=v<-32768?-32768:(v>32767?32767:(int16_t)v);} for(int i=0;i<4;i++){int32_t v=(int32_t)b->w[i]; t[4+i]=v<-32768?-32768:(v>32767?32767:(int16_t)v);} memcpy(d->h,t,16); }\n\
+         static inline void sse_packusdw(Xmm*d,const Xmm*a,const Xmm*b){ uint16_t t[8]; for(int i=0;i<4;i++){int32_t v=(int32_t)a->w[i]; t[i]=v<0?0:(v>65535?65535:(uint16_t)v);} for(int i=0;i<4;i++){int32_t v=(int32_t)b->w[i]; t[4+i]=v<0?0:(v>65535?65535:(uint16_t)v);} memcpy(d->h,t,16); }\n\
+         static inline void sse_palignr(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ uint8_t t[32]; for(int i=0;i<16;i++) t[i]=b->b[i]; for(int i=0;i<16;i++) t[16+i]=a->b[i]; uint8_t r[16]; for(int i=0;i<16;i++){ unsigned k=(unsigned)i+imm; r[i]=k<32?t[k]:0;} memcpy(d->b,r,16); }\n\
+         static inline void sse_pmuludq(Xmm*d,const Xmm*a,const Xmm*b){ uint64_t r0=(uint64_t)a->w[0]*(uint64_t)b->w[0]; uint64_t r1=(uint64_t)a->w[2]*(uint64_t)b->w[2]; d->q[0]=r0; d->q[1]=r1; }\n\
+         static inline void sse_pmulhuw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++) d->h[i]=(uint16_t)(((uint32_t)a->h[i]*(uint32_t)b->h[i])>>16); }\n\
+         static inline void sse_pmulhw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++) d->h[i]=(uint16_t)(((int32_t)(int16_t)a->h[i]*(int32_t)(int16_t)b->h[i])>>16); }\n\
+         static inline void sse_cvtpd2ps(Xmm*d,const Xmm*s){ float a=(float)s->d[0],b=(float)s->d[1]; d->q[0]=0; d->q[1]=0; d->f[0]=a; d->f[1]=b; }\n\
+         static inline void sse_psadbw(Xmm*d,const Xmm*a,const Xmm*b){ unsigned s0=0,s1=0; for(int i=0;i<8;i++){int x=(int)a->b[i]-(int)b->b[i]; s0+=x<0?-x:x;} for(int i=8;i<16;i++){int x=(int)a->b[i]-(int)b->b[i]; s1+=x<0?-x:x;} d->q[0]=s0; d->q[1]=s1; }\n\
+         static inline void sse_pblendw(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ for(int i=0;i<8;i++) d->h[i]=((imm>>i)&1)?b->h[i]:a->h[i]; }\n\
+         static inline void sse_pblendd(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ for(int i=0;i<4;i++) d->w[i]=((imm>>i)&1)?b->w[i]:a->w[i]; }\n\
+         static inline void sse_psubusw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++){uint16_t x=a->h[i],y=b->h[i]; d->h[i]=x>y?(uint16_t)(x-y):0;} }\n\
+         static inline void sse_psubusb(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<16;i++){uint8_t x=a->b[i],y=b->b[i]; d->b[i]=x>y?(uint8_t)(x-y):0;} }\n\
+         static inline void sse_psrlw(Xmm*d,const Xmm*s,unsigned n){ for(int i=0;i<8;i++) d->h[i]= n>15?0:(uint16_t)(s->h[i]>>n); }\n\
+         static inline void sse_psllw(Xmm*d,const Xmm*s,unsigned n){ for(int i=0;i<8;i++) d->h[i]= n>15?0:(uint16_t)(s->h[i]<<n); }\n\
+         static inline void sse_psraw(Xmm*d,const Xmm*s,unsigned n){ unsigned k=n>15?15:n; for(int i=0;i<8;i++) d->h[i]=(uint16_t)((int16_t)s->h[i]>>k); }\n\
+         static inline void sse_cmppd(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ for(int i=0;i<2;i++){ double x=a->d[i],y=b->d[i]; int r; switch(imm&7){case 0:r=x==y;break;case 1:r=x<y;break;case 2:r=x<=y;break;case 3:r=(x!=x||y!=y);break;case 4:r=!(x==y);break;case 5:r=!(x<y);break;case 6:r=!(x<=y);break;default:r=!(x!=x||y!=y);} d->q[i]=r?~0ULL:0;} }\n\
+         static inline void sse_cmpps(Xmm*d,const Xmm*a,const Xmm*b,unsigned imm){ for(int i=0;i<4;i++){ float x=a->f[i],y=b->f[i]; int r; switch(imm&7){case 0:r=x==y;break;case 1:r=x<y;break;case 2:r=x<=y;break;case 3:r=(x!=x||y!=y);break;case 4:r=!(x==y);break;case 5:r=!(x<y);break;case 6:r=!(x<=y);break;default:r=!(x!=x||y!=y);} d->w[i]=r?~0U:0;} }\n\
+         static inline uint32_t sse_movmskps(const Xmm*s){ uint32_t r=0; for(int i=0;i<4;i++) r|=((s->w[i]>>31)&1)<<i; return r; }\n\
+         static inline uint32_t sse_movmskpd(const Xmm*s){ uint32_t r=0; for(int i=0;i<2;i++) r|=((uint32_t)(s->q[i]>>63)&1)<<i; return r; }\n\
+         static inline void sse_pmovzxbq(Xmm*d,const Xmm*s){ uint64_t a=s->b[0],b=s->b[1]; d->q[0]=a; d->q[1]=b; }\n\
+         static inline void sse_pmovzxdq(Xmm*d,const Xmm*s){ uint64_t a=s->w[0],b=s->w[1]; d->q[0]=a; d->q[1]=b; }\n",
+    );
+    // SHA-NI (SHA256): message schedule + 2-round compression
+    p.push_str(
+        "static inline uint32_t sha_bs0(uint32_t x){ return sse_ror32(x,2)^sse_ror32(x,13)^sse_ror32(x,22); }\n\
+         static inline uint32_t sha_bs1(uint32_t x){ return sse_ror32(x,6)^sse_ror32(x,11)^sse_ror32(x,25); }\n\
+         static inline uint32_t sha_ls0(uint32_t x){ return sse_ror32(x,7)^sse_ror32(x,18)^(x>>3); }\n\
+         static inline uint32_t sha_ls1(uint32_t x){ return sse_ror32(x,17)^sse_ror32(x,19)^(x>>10); }\n\
+         static inline void sse_sha256msg1(Xmm*d,const Xmm*s){ uint32_t w4=s->w[0]; uint32_t r0=d->w[0]+sha_ls0(d->w[1]); uint32_t r1=d->w[1]+sha_ls0(d->w[2]); uint32_t r2=d->w[2]+sha_ls0(d->w[3]); uint32_t r3=d->w[3]+sha_ls0(w4); d->w[0]=r0;d->w[1]=r1;d->w[2]=r2;d->w[3]=r3; }\n\
+         static inline void sse_sha256msg2(Xmm*d,const Xmm*s){ uint32_t w14=s->w[2],w15=s->w[3]; uint32_t w16=d->w[0]+sha_ls1(w14); uint32_t w17=d->w[1]+sha_ls1(w15); uint32_t w18=d->w[2]+sha_ls1(w16); uint32_t w19=d->w[3]+sha_ls1(w17); d->w[0]=w16;d->w[1]=w17;d->w[2]=w18;d->w[3]=w19; }\n\
+         static inline void sse_sha256rnds2(Xmm*dst,const Xmm*src,const Xmm*msg){ uint32_t A=src->w[3],B=src->w[2],C=dst->w[3],D=dst->w[2],E=src->w[1],F=src->w[0],G=dst->w[1],H=dst->w[0]; uint32_t WK[2]={msg->w[0],msg->w[1]}; for(int i=0;i<2;i++){ uint32_t ch=(E&F)^(~E&G); uint32_t maj=(A&B)^(A&C)^(B&C); uint32_t t1=H+sha_bs1(E)+ch+WK[i]; uint32_t t2=sha_bs0(A)+maj; uint32_t nA=t1+t2; uint32_t nE=D+t1; H=G;G=F;F=E;E=nE;D=C;C=B;B=A;A=nA; } dst->w[3]=A;dst->w[2]=B;dst->w[1]=E;dst->w[0]=F; }\n",
     );
     // SSE4.2 pcmpistri (byte, implicit-length): 4 aggregation modes + polarity +
     // lsb/msb index; writes CF (IntRes2!=0) and ZF (operand-b has a null byte).
@@ -2677,26 +2922,43 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
     } else {
         p.push_str("#include <windows.h>\n// ---- recovered imports (none inlined; thunks run via trampoline) ----\nstatic void init_imports(){}\n");
     }
+    let runnable = std::env::var_os("VMPX_RUNNABLE").is_some();
     p.push_str("// ---- recovered data (sized; pointers patched at init) ----\n");
-    for (rva, obj) in &data_objs {
-        match obj {
-            DataObj::Str(s) => p.push_str(&format!("static char DATA_{rva:x}[] = \"{s}\";\n")),
-            DataObj::Bytes(b) => {
-                // Stream the hex directly into the output; the former
-                // `Vec<String>` of per-byte strings peaked at ~34x the data size
-                // and OOM'd on large images. Trailing comma is valid C.
-                use std::fmt::Write as _;
-                let n = b.len().max(1);
-                p.reserve(b.len() * 5 + 48);
-                let _ = write!(p, "static uint8_t DATA_{rva:x}[{n}] = {{");
-                for x in b.iter() {
-                    let _ = write!(p, "0x{x:02x},");
+    if runnable {
+        // Runnable mode: every DATA object is an ALIAS into the live g_image (mapped
+        // at the image base, relocated, import-bound) instead of a private static
+        // copy. This collapses the DATA-vs-g_image split so data reads, relocated
+        // pointers and bound IAT slots are all coherent. Set in init_data.
+        for (rva, _) in &data_objs {
+            p.push_str(&format!("static uint8_t* DATA_{rva:x};\n"));
+        }
+    } else {
+        for (rva, obj) in &data_objs {
+            match obj {
+                DataObj::Str(s) => p.push_str(&format!("static char DATA_{rva:x}[] = \"{s}\";\n")),
+                DataObj::Bytes(b) => {
+                    // Stream the hex directly into the output; the former
+                    // `Vec<String>` of per-byte strings peaked at ~34x the data size
+                    // and OOM'd on large images. Trailing comma is valid C.
+                    use std::fmt::Write as _;
+                    let n = b.len().max(1);
+                    p.reserve(b.len() * 5 + 48);
+                    let _ = write!(p, "static uint8_t DATA_{rva:x}[{n}] = {{");
+                    for x in b.iter() {
+                        let _ = write!(p, "0x{x:02x},");
+                    }
+                    p.push_str("};\n");
                 }
-                p.push_str("};\n");
             }
         }
     }
     p.push_str("static void init_data(){\n");
+    if runnable {
+        // point every DATA alias at g_image+rva (g_image must be mapped first)
+        for (rva, _) in &data_objs {
+            p.push_str(&format!("    DATA_{rva:x} = (uint8_t*)(uintptr_t)(0x{:x}ULL);\n", image_base + u64::from(*rva)));
+        }
+    }
     for (d, off, is_code, t) in &fixups {
         // Code pointers resolve to the guest VA (the trampoline dispatches it); data
         // pointers to the sibling DATA object. In the run harness DATA_X == g_image+X
@@ -2906,7 +3168,7 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
             this whole .data tail zeroed and only the resolver touches it, so we\n\
             only ever overwrite still-zero slots. Count via VMPX_SEED_N, off via\n\
             VMPX_NOSEED. The VIAT then dispatches the resolved real imports. */\n\
-         static void vmpx_seed_iat(){{ if(getenv(\"VMPX_NOSEED\")) return; const char* sn=getenv(\"VMPX_SEED_N\"); int N=sn?atoi(sn):128; uint64_t cookie=*(uint64_t*)(uintptr_t)(g_image+0x148c858ULL); uint64_t* t=(uint64_t*)(uintptr_t)(g_image+0x149c340ULL); int filled=0; for(int i=0;i<N;i++){{ if(t[i]==0){{ t[i]=cookie; filled++; }} }} fprintf(stderr,\"vmpx_seed_iat: cookie=%llx filled=%d of %d\\n\",(unsigned long long)cookie,filled,N); }}\n\
+         static void vmpx_seed_iat(){{ if(!g_image || getenv(\"VMPX_NOSEED\")) return; const char* sn=getenv(\"VMPX_SEED_N\"); int N=sn?atoi(sn):128; uint64_t cookie=*(uint64_t*)(uintptr_t)(g_image+0x148c858ULL); uint64_t* t=(uint64_t*)(uintptr_t)(g_image+0x149c340ULL); int filled=0; for(int i=0;i<N;i++){{ if(t[i]==0){{ t[i]=cookie; filled++; }} }} fprintf(stderr,\"vmpx_seed_iat: cookie=%llx filled=%d of %d\\n\",(unsigned long long)cookie,filled,N); }}\n\
          /* Vectored exception handler: on an access violation, log the GUEST access\n\
             address (ExceptionInformation[1]; identity-mapped = guest addr) and the\n\
             current guest block, so a memory fault deep in the engine is localizable\n\
@@ -2950,7 +3212,56 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
          if(tr) fclose(tr); fprintf(stderr,\"vmpx_run: %llu blocks, %llu api, stop rip=%llx (prev block rva=%llx)\\n\",n,api,(unsigned long long)rip,(unsigned long long)(last-0x{image_base:x}ULL)); }}\n",
         hi = image_base + image_size
     ));
-    p.push_str("int main(){ stack_init(); seg_init(); init_imports(); init_data(); return 0; }\n");
+    if std::env::var_os("VMPX_RUNNABLE").is_some() {
+        let entry_rva = u64::from(report.optional.address_of_entry_point.0);
+        p.push_str(&format!(
+            "// ---- runnable bootstrap: map the image at its base, bind imports, call the entry ----\n\
+             static void vmpx_bind_imports(uint8_t* img){{\n\
+               uint32_t peoff=*(uint32_t*)(img+0x3c); uint8_t* opt=img+peoff+24;\n\
+               uint32_t imprva=*(uint32_t*)(opt+120); /* DataDirectory[1]=Import .VirtualAddress (PE32+) */\n\
+               if(!imprva) return; uint8_t* imp=img+imprva;\n\
+               for(;;){{ uint32_t olt=*(uint32_t*)(imp+0); uint32_t nameR=*(uint32_t*)(imp+12); uint32_t iat=*(uint32_t*)(imp+16);\n\
+                 if(nameR==0 && iat==0) break; const char* dll=(const char*)(img+nameR); HMODULE h=LoadLibraryA(dll);\n\
+                 uint64_t* lut=(uint64_t*)(img+(olt?olt:iat)); uint64_t* fp=(uint64_t*)(img+iat);\n\
+                 for(int i=0;;i++){{ uint64_t e=lut[i]; if(!e) break; void* pr=0;\n\
+                   if(e & 0x8000000000000000ULL){{ pr=(void*)GetProcAddress(h,(LPCSTR)(uintptr_t)(e&0xffff)); }}\n\
+                   else {{ const char* nm=(const char*)(img+(uint32_t)e+2); pr=(void*)GetProcAddress(h,nm); }}\n\
+                   fp[i]=(uint64_t)(uintptr_t)pr; }}\n\
+                 imp+=20; }}\n\
+             }}\n\
+             int main(int argc, char** argv){{ (void)argc;(void)argv;\n\
+               stack_init(); seg_init();\n\
+               /* self-view fix: the recompiled CRT inspects its own module via the\n\
+                  PEB. seg_init aims gs at the REAL host TEB, whose PEB->ImageBaseAddress\n\
+                  is the host exe (not g_image). Point it at the guest image base so\n\
+                  GetModuleHandle(NULL)/__ImageBase-relative self-inspection resolves\n\
+                  into g_image. */\n\
+             #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))\n\
+               {{ uint64_t _teb=0; __asm__ volatile(\"movq %%gs:0x30,%0\":\"=r\"(_teb)); \
+                  if(_teb){{ uint64_t* _peb=*(uint64_t**)(uintptr_t)(_teb+0x60); if(_peb) _peb[2]=0x{image_base:x}ULL; }} }}\n\
+             #endif\n\
+               const char* self=getenv(\"VMPX_SELF_IMAGE\");\n\
+               if(self){{ FILE* f=fopen(self,\"rb\"); if(!f){{ fprintf(stderr,\"VMPX_SELF_IMAGE open failed: %s\\n\",self); return 1; }}\n\
+                 fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET); uint8_t* raw=(uint8_t*)malloc((size_t)sz); if(fread(raw,1,(size_t)sz,f)!=(size_t)sz){{}} fclose(f);\n\
+                 uint8_t* img=(uint8_t*)VirtualAlloc((void*)0x{image_base:x}ULL,(SIZE_T)0x{image_size:x}ULL,0x1000|0x2000,0x40);\n\
+                 if(!img){{ fprintf(stderr,\"map at image base failed gle=%lu (relink host at a non-colliding base)\\n\",GetLastError()); return 1; }}\n\
+                 uint32_t peoff=*(uint32_t*)(raw+0x3c); uint16_t nsec=*(uint16_t*)(raw+peoff+6); uint16_t optsz=*(uint16_t*)(raw+peoff+20);\n\
+                 uint32_t hdrsz=*(uint32_t*)(raw+peoff+24+60); memcpy(img,raw,hdrsz);\n\
+                 uint8_t* sh=raw+peoff+24+optsz;\n\
+                 for(int i=0;i<nsec;i++){{ uint8_t* e=sh+i*40; uint32_t vrva=*(uint32_t*)(e+12); uint32_t rsz=*(uint32_t*)(e+16); uint32_t rptr=*(uint32_t*)(e+20); if(rsz) memcpy(img+vrva,raw+rptr,rsz); }}\n\
+                 g_image=img; free(raw);\n\
+               }}\n\
+               init_imports(); init_data();\n\
+               /* bind imports LAST so the resolved IAT addresses win over any\n\
+                  init_data fixup that touches an .idata slot. */\n\
+               if(g_image) vmpx_bind_imports(g_image);\n\
+               vmpx_run(0x{image_base:x}ULL + 0x{entry_rva:x}ULL);\n\
+               return 0;\n\
+             }}\n",
+        ));
+    } else {
+        p.push_str("int main(){ stack_init(); seg_init(); init_imports(); init_data(); return 0; }\n");
+    }
 
     let call_sites = bodies.values().map(|b| b.matches("fn_").count()).sum();
     let imports_bound = bodies.values().map(|b| b.matches("= IMP_").count()).sum();

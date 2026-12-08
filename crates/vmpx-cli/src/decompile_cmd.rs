@@ -77,6 +77,13 @@ pub(crate) struct Options {
     pub input: PathBuf,
     pub only: Vec<String>,
     pub rvas: Vec<u32>,
+    /// Structured whole-binary sweep: decompile every exception-table function
+    /// (the readable analog of `--emit-direct` with no `--rva`). Native path only.
+    pub all: bool,
+    /// With `--all`: group functions BY USE into themed files in this directory
+    /// (license.c / network.c / render.c / sim.c / runtime.c / other.c), keyed on
+    /// the bound imports each function calls. Needs bound imports (detonation).
+    pub group: Option<PathBuf>,
     pub native: bool,
     pub original: Option<PathBuf>,
     pub probe: bool,
@@ -475,6 +482,182 @@ fn print_tree(n: &vmpx_vmlift::RNode, depth: usize) {
     }
 }
 
+/// IAT-slot RVA -> (dll, function) for the bound import table.
+fn build_iat_map(pe: &PeImage<'_>) -> std::collections::HashMap<u32, (String, String)> {
+    let mut m = std::collections::HashMap::new();
+    for module in &pe.report().imports {
+        for e in &module.entries {
+            let func = e
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("ord#{}", e.ordinal.unwrap_or(0)));
+            m.insert(e.iat_rva.0, (module.name.clone(), func));
+        }
+    }
+    m
+}
+
+/// Which "use" category each imported API votes for; `dominant()` applies the
+/// priority order (the licence/network signals win over generic runtime).
+#[derive(Default)]
+struct ImportCats {
+    license: bool,
+    network: bool,
+    render: bool,
+    sim: bool,
+    runtime: bool,
+}
+impl ImportCats {
+    fn add(&mut self, dll: &str, func: &str) {
+        let d = dll.to_ascii_lowercase();
+        let f = func.to_ascii_lowercase();
+        if d.contains("crypt")
+            || f.starts_with("crypt")
+            || f.starts_with("bcrypt")
+            || f.starts_with("reg") // registry: RegOpenKey/RegQueryValue...
+            || f.contains("machineguid")
+            || f.contains("volumeinformation")
+            || f.contains("hwid")
+            || f.contains("hash")
+        {
+            self.license = true;
+        }
+        if d.starts_with("ws2_32")
+            || d.contains("wininet")
+            || d.contains("winhttp")
+            || d.contains("iphlpapi")
+            || f.starts_with("wsa")
+        {
+            self.network = true;
+        }
+        if d.contains("opengl") || f.starts_with("gl") || f.starts_with("wgl") {
+            self.render = true;
+        }
+        if d.contains("xplm") || d.contains("xpwidget") || func.starts_with("XP") {
+            self.sim = true;
+        }
+        if d.contains("msvcr")
+            || d.contains("ucrtbase")
+            || d.contains("vcruntime")
+            || f.starts_with("mem")
+            || f.starts_with("str")
+            || f == "malloc"
+            || f == "free"
+        {
+            self.runtime = true;
+        }
+    }
+    fn dominant(&self) -> &'static str {
+        if self.license {
+            "license"
+        } else if self.network {
+            "network"
+        } else if self.render {
+            "render"
+        } else if self.sim {
+            "sim"
+        } else if self.runtime {
+            "runtime"
+        } else {
+            "other"
+        }
+    }
+}
+
+/// Import thunks: `jmp qword [rip+IAT]` stubs the compiler routes `call rel32`
+/// through. Scans executable sections for `FF 25 disp32` and maps the thunk's
+/// own RVA -> the import whose IAT slot it jumps to, so a function's `call rel32`
+/// to the thunk resolves to the API. (A direct `call [rip+IAT]` is handled too.)
+fn build_thunk_map(
+    pe: &PeImage<'_>,
+    iat: &std::collections::HashMap<u32, (String, String)>,
+) -> std::collections::HashMap<u32, (String, String)> {
+    let mut m = std::collections::HashMap::new();
+    let data = pe.data();
+    for sec in &pe.sections {
+        if sec.characteristics & 0x2000_0000 == 0 {
+            continue; // not executable
+        }
+        let off = sec.pointer_to_raw_data.0 as usize;
+        let size = (sec.size_of_raw_data as usize).min(data.len().saturating_sub(off));
+        let Some(bytes) = data.get(off..off + size) else { continue };
+        let secrva = sec.virtual_address.0;
+        let mut i = 0usize;
+        while i + 6 <= bytes.len() {
+            if bytes[i] == 0xFF && bytes[i + 1] == 0x25 {
+                let disp = i32::from_le_bytes([bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5]]);
+                let jmp_rva = secrva + i as u32;
+                let target = (i64::from(jmp_rva) + 6 + i64::from(disp)) as u32;
+                if let Some(imp) = iat.get(&target) {
+                    m.insert(jmp_rva, imp.clone());
+                }
+            }
+            i += 1;
+        }
+    }
+    m
+}
+
+/// Classify a function by the bound imports it calls: disassemble its `.pdata`
+/// extent, and vote each rip-relative reference that lands on an IAT slot AND
+/// each `call`/`jmp rel32` whose target is an import thunk.
+fn function_category(
+    pe: &PeImage<'_>,
+    iat: &std::collections::HashMap<u32, (String, String)>,
+    thunks: &std::collections::HashMap<u32, (String, String)>,
+    begin: u32,
+    end: u32,
+) -> &'static str {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl};
+    let base = pe.optional.image_base.0;
+    let Ok(off) = pe.rva_to_file_offset(Rva(begin)) else {
+        return "other";
+    };
+    let off = off.0 as usize;
+    let len = (end.saturating_sub(begin)) as usize;
+    let data = pe.data();
+    let Some(window) = data.get(off..(off + len).min(data.len())) else {
+        return "other";
+    };
+    let mut dec = Decoder::with_ip(64, window, base + u64::from(begin), DecoderOptions::NONE);
+    let mut cats = ImportCats::default();
+    while dec.can_decode() {
+        let ins = dec.decode();
+        // direct `call/jmp/mov [rip+IAT]`
+        if ins.is_ip_rel_memory_operand() {
+            let ea = ins.ip_rel_memory_address();
+            if ea >= base {
+                if let Some((dll, func)) = iat.get(&((ea - base) as u32)) {
+                    cats.add(dll, func);
+                }
+            }
+        }
+        // `call/jmp rel32` to an import thunk
+        if matches!(
+            ins.flow_control(),
+            FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+        ) {
+            let t = ins.near_branch_target();
+            if t >= base {
+                if let Some((dll, func)) = thunks.get(&((t - base) as u32)) {
+                    cats.add(dll, func);
+                }
+            }
+        }
+    }
+    cats.dominant()
+}
+
+/// Dialect -> source-file extension for grouped output.
+fn dialect_ext(dialect: &str) -> &'static str {
+    match dialect {
+        "rust" => "rs",
+        "pseudo" => "txt",
+        "cpp" => "cpp",
+        _ => "c",
+    }
+}
+
 fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     let pe = PeImage::parse(bytes).context("not a supported PE")?;
     // RECOMPILABLE path: faithful in-order x86->C translation of the call-closure.
@@ -526,44 +709,178 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
         }
         return Ok(());
     }
-    // Explicit RVAs take precedence over the export scan: decompile exactly
+    // --all: structured whole-binary sweep -- every exception-table function.
+    // Enumerated internally (no per-function `--rva` args, so no command-line
+    // length limit), routed through the same structured recoverer as explicit RVAs.
+    let sweep: Vec<u32> = if o.all {
+        pe.report().exception_functions.iter().map(|f| f.begin.0).collect()
+    } else {
+        Vec::new()
+    };
+    // Explicit RVAs or --all take precedence over the export scan: decompile
     // those native functions (e.g. the mutated natives that `auto` relocates).
-    if !o.rvas.is_empty() {
-        for rva in &o.rvas {
+    let selected: Vec<u32> = if sweep.is_empty() { o.rvas.clone() } else { sweep };
+    if !selected.is_empty() {
+        // Render one function to a self-contained text block. Recovery is
+        // independent per function, so a whole-binary `--all` sweep (tens of
+        // thousands of functions) parallelizes across cores -- the dominant
+        // speedup over the old sequential loop.
+        let render_one = |rva: u32| -> String {
+            use std::fmt::Write as _;
+            let mut out = String::new();
             let name = format!("native_{rva:x}");
-            println!("// ==== {name} [{rva:#x}]");
-            // PROVEN_FP models call terminators (a `call` becomes Terminator::Call
-            // with the clobber modeled), so the lift can follow past it. The labeled
-            // stack-disjoint relaxation lifts blocks PROVEN_FP refuses only on a
-            // possible load/store alias (the dominant not-lifted cause on mutated
-            // engine code); blocks that use it carry `assumes_stack_disjoint`.
-            // Graceful degradation on a may-alias load (honest opaque value) keeps the
-            // block's independent flags, recovering branch conditions the aliasing
-            // refusal would otherwise sink. Sound for the readable decompile: the
-            // roundtrip check compares IR to IR, and the opaque load is self-evident.
+            let _ = writeln!(out, "// ==== {name} [{rva:#x}]");
+            // PROVEN_FP models call terminators; the labeled stack-disjoint
+            // relaxation + graceful may-alias degradation recover the branch
+            // conditions an aliasing refusal would sink. Sound for the readable
+            // decompile (the roundtrip compares IR to IR).
             let relaxed = CfgOptions {
                 assume_stack_disjoint: true,
                 opaque_unprovable_load: true,
                 ..CfgOptions::PROVEN_FP
             };
-            let cfg = match recover_native_cfg_pe_with(&pe, Rva(*rva), relaxed) {
+            let cfg = match recover_native_cfg_pe_with(&pe, Rva(rva), relaxed) {
                 Ok(c) => c,
                 Err(e) => {
-                    println!("// {name}: cfg recovery failed: {e}\n");
-                    continue;
+                    let _ = writeln!(out, "// {name}: cfg recovery failed: {e}\n");
+                    return out;
                 }
             };
             match vmpx_decompile::native::lower(&cfg, &name)
                 .and_then(|f| vmpx_decompile::decompile(&f))
             {
-                Err(e) => println!("// {name}: {e}\n"),
+                Err(e) => {
+                    let _ = writeln!(out, "// {name}: {e}\n");
+                }
                 Ok(d) => {
-                    print!("{}", d.text);
-                    println!(
+                    out.push_str(&d.text);
+                    let _ = writeln!(
+                        out,
                         "// structured={} loops={} ifs={} gotos={} fallback={:?} roundtrip={:?} ctext={:?}\n",
                         d.structured, d.loops, d.ifs, d.gotos, d.fallback_reason, d.check, d.text_check
                     );
                 }
+            }
+            out
+        };
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        // Parallel sweep for a large --all set; sequential for a handful of RVAs.
+        if o.all && selected.len() > 8 {
+            use rayon::prelude::*;
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(2).max(1))
+                .unwrap_or(4);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(1 << 30)
+                .build()
+                .map_err(|e| anyhow::anyhow!("decompile pool: {e}"))?;
+            if let Some(dir) = &o.group {
+                use std::fmt::Write as _;
+                // Group BY USE. Two phases:
+                //  1. classify every function by its bound imports (FAST -- just a
+                //     disasm-for-IAT scan) and write `manifest.txt` immediately.
+                //  2. decompile the bodies into per-category files, one category
+                //     and chunk at a time, flushing as it goes -- so a long run is
+                //     observable and survives an interrupt (the old version wrote
+                //     everything only at the very end).
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+                let iat = build_iat_map(&pe);
+                let thunks = build_thunk_map(&pe, &iat);
+                let extent: std::collections::HashMap<u32, u32> = pe
+                    .report()
+                    .exception_functions
+                    .iter()
+                    .map(|f| (f.begin.0, f.end.0))
+                    .collect();
+                if iat.is_empty() {
+                    eprintln!(
+                        "// --group WARNING: no bound imports found -- every function falls into other.* (run `auto` WITH detonation to bind the IAT)"
+                    );
+                }
+                let ext = dialect_ext(&o.dialect);
+                // Phase 1: classify (fast) + manifest.
+                let cats: Vec<(u32, &'static str)> = pool.install(|| {
+                    selected
+                        .par_iter()
+                        .map(|&rva| {
+                            let cat = extent.get(&rva).map_or("other", |&end| {
+                                function_category(&pe, &iat, &thunks, rva, end)
+                            });
+                            (rva, cat)
+                        })
+                        .collect()
+                });
+                let mut by_cat: std::collections::BTreeMap<&str, Vec<u32>> =
+                    std::collections::BTreeMap::new();
+                for (rva, cat) in &cats {
+                    by_cat.entry(cat).or_default().push(*rva);
+                }
+                let mut manifest = String::new();
+                for (cat, rvas) in &by_cat {
+                    let _ = writeln!(manifest, "{cat}: {} functions", rvas.len());
+                    for r in rvas {
+                        let _ = writeln!(manifest, "  0x{r:x}");
+                    }
+                }
+                std::fs::write(dir.join("manifest.txt"), &manifest)
+                    .map_err(|e| anyhow::anyhow!("write manifest: {e}"))?;
+                eprintln!(
+                    "// --group: {} functions, {} IAT slots -> manifest.txt written:",
+                    selected.len(),
+                    iat.len()
+                );
+                for (cat, rvas) in &by_cat {
+                    eprintln!("  {cat}: {} functions", rvas.len());
+                }
+                // Phase 2: decompile bodies. A small category -> one `<cat>.<ext>`
+                // file; a large one -> a `<cat>/` subdirectory split into
+                // `part_NNN.<ext>` files of PER_FILE functions each (so no single
+                // file holds tens of thousands of functions). Flushed per part.
+                const PER_FILE: usize = 2000;
+                eprintln!("// decompiling bodies into {} ...", dir.display());
+                let write_part = |path: &std::path::Path, part: &[u32]| -> anyhow::Result<()> {
+                    let rendered: Vec<String> =
+                        pool.install(|| part.par_iter().map(|&rva| render_one(rva)).collect());
+                    let mut fh = std::fs::File::create(path)
+                        .map_err(|e| anyhow::anyhow!("create {}: {e}", path.display()))?;
+                    for p in &rendered {
+                        let _ = fh.write_all(p.as_bytes());
+                    }
+                    let _ = fh.flush();
+                    eprintln!("  wrote {} ({} fns)", path.display(), part.len());
+                    Ok(())
+                };
+                for (cat, rvas) in &by_cat {
+                    if rvas.len() > PER_FILE {
+                        let sub = dir.join(cat);
+                        std::fs::create_dir_all(&sub)
+                            .map_err(|e| anyhow::anyhow!("create {}: {e}", sub.display()))?;
+                        for (pi, part) in rvas.chunks(PER_FILE).enumerate() {
+                            write_part(&sub.join(format!("part_{pi:03}.{ext}")), part)?;
+                        }
+                    } else {
+                        write_part(&dir.join(format!("{cat}.{ext}")), rvas)?;
+                    }
+                }
+                return Ok(());
+            }
+            eprintln!("// --all: {} functions across {threads} threads", selected.len());
+            // Chunk so output streams to disk and peak memory stays bounded
+            // instead of holding all N rendered blocks at once.
+            for chunk in selected.chunks(2048) {
+                let parts: Vec<String> =
+                    pool.install(|| chunk.par_iter().map(|&rva| render_one(rva)).collect());
+                for p in &parts {
+                    let _ = stdout.write_all(p.as_bytes());
+                }
+                let _ = stdout.flush();
+            }
+        } else {
+            for &rva in &selected {
+                let _ = stdout.write_all(render_one(rva).as_bytes());
             }
         }
         return Ok(());

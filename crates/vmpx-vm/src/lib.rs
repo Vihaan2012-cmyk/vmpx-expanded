@@ -14,6 +14,7 @@ mod entry_profile;
 mod exception_flow;
 mod expr;
 pub mod fp;
+mod handler_classify;
 mod handler_slice;
 mod image_concretize;
 mod immutable_image;
@@ -128,6 +129,7 @@ pub use expr::{
     BinaryOp, Expr, ExprError, ExprKind, ExprRef, ResizeOp, UnaryOp, distinct_node_count_bounded,
     interner_census,
 };
+pub use handler_classify::{HandlerClass, NetEffect, NetWrite, WriteTarget, classify};
 pub use handler_slice::{
     HandlerSliceConfig, NativeBackwardSlice, NativeInstructionDisposition, NativeSliceInstruction,
     NativeSliceReason, backward_slice_handler_trace,

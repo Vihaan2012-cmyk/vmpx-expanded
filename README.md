@@ -12,7 +12,7 @@
 
 <p align="center">
   <b>vmpx-expanded</b> &nbsp;·&nbsp;
-  <a href="tigress-expanded.md">tigress-expanded</a> &nbsp;·&nbsp;
+  <a href="#themida-expanded">Themida Expanded</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contributing</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -65,7 +65,12 @@ One command runs the whole chain, from a protected PE to a clean one:
 
 ```mermaid
 flowchart TD
-    A[Protected PE] --> B[unpack]
+    A[Protected PE] --> DET{SecureEngine detected?<br/>.winlice / .themida / .vm_sec}
+    DET -->|yes · Themida / WinLicense / Code Virtualizer| SE1[emulated-unpack to OEP]
+    SE1 --> SE2[rebuild clean PE + census VM stubs]
+    SE2 --> SE3[devirtualize the Oreans VM]
+    SE3 --> K[Clean PE]
+    DET -->|no · VMProtect| B[unpack]
     B --> C[analyse protector references]
     C --> D[rebuild layout + directories]
     D --> E[recover OEP]
@@ -74,8 +79,18 @@ flowchart TD
     G --> H[devirtualize guards]
     H --> I[rebind IAT]
     I --> J[verify no dangling refs]
-    J --> K[Clean PE]
+    J --> K
+    K --> DC[decompile --native]
+    UNP[Unprotected / recovered PE] --> DC
+    DC --> OUT{output format}
+    OUT -->|--emit-direct| EC[flat recompilable C<br/>whole image]
+    OUT -->|--dialect pseudo / c| SC[structured source<br/>per-function · --all · --group]
 ```
+
+The SecureEngine (Themida) lane is detailed in [Themida Expanded](#themida-expanded).
+The native decompile route raises a clean/unprotected PE back to source — `--emit-direct`
+for faithful recompilable C over the whole image, or `--dialect pseudo`/`c` for
+structured per-function output (`--all` for every function, `--group` to split by use).
 
 ## Where it stands
 
@@ -249,6 +264,38 @@ auto-detects SecureEngine (by its marker sections `.winlice` / `.themida` /
 # Auto-detects Themida/WinLicense/Code Virtualizer and recovers it:
 vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
 ```
+
+The SecureEngine lane mirrors the VMProtect chain, but unpacks by emulation and
+ends in a VM-devirtualization stage instead of a guard pass:
+
+```mermaid
+flowchart TD
+    A[Protected PE<br/>Themida · WinLicense · Code Virtualizer] --> B[detect SecureEngine<br/>.winlice / .themida / .vm_sec]
+    B --> C[emulated-unpack to OEP<br/>in-sandbox, no native run]
+    C --> D[validate byte-exact<br/>vs native dump]
+    D --> E[rebuild clean PE + flat mapped image]
+    E --> F[census .winlice VM entry stubs]
+    F --> G{devirtualize the Oreans VM}
+    G --> H[extract dispatch profile<br/>VIP · VSP · key · context]
+    H --> I[trace + classify handlers<br/>→ VmHandlerSemantic]
+    I --> J[recover the VM-function CFG]
+    J --> K[lift CFG → native + verify]
+```
+
+### Where the SecureEngine lane stands
+
+| capability | status |
+|---|---|
+| Detect SecureEngine (Themida / WinLicense / Code Virtualizer) and route automatically | ✅ |
+| Emulated-unpack to the OEP in the sandbox — no native execution | ✅ |
+| Validate the unpacked image **byte-exact** against a native dump | ✅ |
+| Rebuild a clean PE + flat mapped image | ✅ |
+| Census the `.winlice` VM entry stubs (the devirtualization targets) | ✅ |
+| Extract each function's VM dispatch profile (VIP / VSP / key / context) | ✅ |
+| Trace VM handlers and classify them into structured semantics | ✅ |
+| Recover each VM function's CFG from its handler trace | ✅ |
+| Lift a recovered VM CFG to native code and verify | ✅ back-end |
+| End-to-end devirtualization of a recovered VM function | ☐ frontier |
 
 SecureEngine is packed by an emulated `.boot` unpacker (which decrypts the real
 sections and fills a RWX `.winlice` region at run time), so the static VMProtect

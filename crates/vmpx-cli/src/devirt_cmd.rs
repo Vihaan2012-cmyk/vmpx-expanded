@@ -319,6 +319,8 @@ pub(crate) fn build_one_function(
     rva: u32,
     instruction_limit: usize,
 ) -> Result<vmpx_recompile::Function, String> {
+    let _phase = std::env::var_os("VMPX_GUARD_PHASE").is_some();
+    let _t0 = std::time::Instant::now();
     let rolled =
         crate::decoded_splice::with_entry_input(intact, Rva(rva), instruction_limit, |input| {
             let resolver = vmpx_vmlift::PeNestedEntries {
@@ -330,6 +332,9 @@ pub(crate) fn build_one_function(
             };
             vmpx_vmlift::roll_decoded_cfg_with_nested(input, Some(&resolver), 200_000)
         })??;
+    if _phase {
+        eprintln!("[phase {rva:#x}] roll={}ms", _t0.elapsed().as_millis());
+    }
     let mut has_loop = false;
     let mut paths = Vec::new();
     collect_legit_paths(&rolled.root, &mut Vec::new(), &mut has_loop, &mut paths);

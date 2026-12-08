@@ -358,6 +358,26 @@ type HandlerCodecMemo =
     HashMap<u64, (HandlerCodecRecoveryConfig, HandlerCodecRecoveryReport)>;
 static HANDLER_CODEC_MEMO: OnceLock<Mutex<HandlerCodecMemo>> = OnceLock::new();
 
+/// VMPX_CODEC_STATS=1: tally handler-codec cache hits/misses so the recovery
+/// redundancy across guards is visible (a low hit rate means the per-instance
+/// handler duplication defeats the content+RVA key).
+fn codec_stat(hit: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VMPX_CODEC_STATS").is_some()) {
+        return;
+    }
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISS: AtomicU64 = AtomicU64::new(0);
+    let counter = if hit { &HITS } else { &MISS };
+    let n = counter.fetch_add(1, Relaxed) + 1;
+    let (h, m) = (HITS.load(Relaxed), MISS.load(Relaxed));
+    if (h + m) % 200 == 0 {
+        eprintln!("[codec-cache] hits={h} misses={m} hit_rate={:.0}%", 100.0 * h as f64 / (h + m) as f64);
+    }
+    let _ = n;
+}
+
 /// A cheap FNV-1a hash of up to 1 KiB of the handler's bytes, enough to tell
 /// distinct handlers apart. `None` when the bytes are not addressable.
 fn handler_content_key(pe: &PeImage<'_>, entry: Rva) -> Option<u64> {
@@ -385,8 +405,10 @@ pub fn recover_handler_codecs(
         && let Some((cached_config, report)) = cache.get(&key)
         && cached_config == config
     {
+        codec_stat(true);
         return Ok(report.clone());
     }
+    codec_stat(false);
     let report = recover_handler_codecs_inner(pe, entry, config)?;
     if let Some(key) = key
         && let Ok(mut cache) = memo.lock()

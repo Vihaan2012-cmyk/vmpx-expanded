@@ -12,6 +12,7 @@ pub mod cse;
 pub mod ctext;
 pub mod direct;
 pub mod exec;
+pub mod frame;
 pub mod ir;
 pub mod mba;
 pub mod native;
@@ -88,6 +89,141 @@ fn display_name(v: &str, w: BitWidth) -> String {
 }
 
 const WIN64_ARGS: [&str; 4] = ["rcx", "rdx", "r8", "r9"];
+
+/// The register a value ultimately is, peeling width casts (`Truncate`/`Extract`
+/// etc.). `None` if the value is not rooted at a bare register.
+fn core_reg(e: &vmpx_vm::Expr) -> Option<&str> {
+    use vmpx_vm::ExprKind as K;
+    match &e.kind {
+        K::Register { name } => Some(name),
+        K::Resize { value, .. } | K::Extract { value, .. } => core_reg(value),
+        _ => None,
+    }
+}
+
+/// A value built only from constants and width casts (no register/load).
+fn is_const_value(e: &vmpx_vm::Expr) -> bool {
+    use vmpx_vm::ExprKind as K;
+    match &e.kind {
+        K::Const { .. } => true,
+        K::Resize { value, .. } | K::Extract { value, .. } => is_const_value(value),
+        _ => false,
+    }
+}
+
+/// Classify an assignment `v = e` as an additive self-update of `v`:
+/// `Some(true)`  — `v = v + <constants>` (a loop counter / induction variable),
+/// `Some(false)` — `v = v + <non-constant>` (an accumulator),
+/// `None`        — not an additive update of `v`.
+/// Only the top-level `+` chain is considered, so the match is exact and local.
+fn self_add_update(v: &str, e: &vmpx_vm::Expr) -> Option<bool> {
+    use vmpx_vm::{BinaryOp, ExprKind as K};
+    fn terms<'a>(e: &'a vmpx_vm::Expr, out: &mut Vec<&'a vmpx_vm::Expr>) {
+        if let K::Binary { op: BinaryOp::Add, left, right } = &e.kind {
+            terms(left, out);
+            terms(right, out);
+        } else {
+            out.push(e);
+        }
+    }
+    // Peel a width cast wrapping the whole RHS, e.g. `(u32)(rax + 2)`.
+    let mut inner = e;
+    while let K::Resize { value, .. } | K::Extract { value, .. } = &inner.kind {
+        inner = value;
+    }
+    if !matches!(inner.kind, K::Binary { op: BinaryOp::Add, .. }) {
+        return None;
+    }
+    let mut ts = Vec::new();
+    terms(inner, &mut ts);
+    let (mut selfs, mut others) = (0usize, Vec::new());
+    for t in ts {
+        if core_reg(t) == Some(v) {
+            selfs += 1;
+        } else {
+            others.push(t);
+        }
+    }
+    if selfs != 1 || others.is_empty() {
+        return None;
+    }
+    Some(others.iter().all(|t| is_const_value(t)))
+}
+
+/// Infer readable role names for register locals from their update pattern.
+/// Display-only (the text check re-validates the rendered C), and conservative:
+/// a variable whose self-update is `v = v + <const>` is an induction counter
+/// (`i`, `j`, …); one updated with a non-constant addend is an accumulator
+/// (`sum`, `acc`, …). Anything else keeps its register name. Accumulator wins if
+/// a variable shows both, since a plain counter never adds a non-constant.
+fn infer_role_names(
+    prologue: &[Stmt],
+    body: &[Stmt],
+    reserved: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Role {
+        Induction,
+        Accumulator,
+    }
+    fn visit(stmts: &[Stmt], role: &mut BTreeMap<String, Role>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign(v, e) => {
+                    if let Some(const_stride) = self_add_update(v, e) {
+                        let r = if const_stride { Role::Induction } else { Role::Accumulator };
+                        role.entry(v.clone())
+                            .and_modify(|cur| {
+                                if r == Role::Accumulator {
+                                    *cur = Role::Accumulator;
+                                }
+                            })
+                            .or_insert(r);
+                    }
+                }
+                Stmt::If { then, els, .. } => {
+                    visit(then, role);
+                    visit(els, role);
+                }
+                Stmt::Loop(b) | Stmt::While { body: b, .. } | Stmt::DoWhile { body: b, .. } => {
+                    visit(b, role);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut role: BTreeMap<String, Role> = BTreeMap::new();
+    visit(prologue, &mut role);
+    visit(body, &mut role);
+
+    const IND: [&str; 6] = ["i", "j", "k", "l", "m", "n"];
+    const ACC: [&str; 4] = ["sum", "acc", "total", "prod"];
+    let mut used = reserved.clone();
+    let (mut ind, mut acc) = (0usize, 0usize);
+    let mut names = BTreeMap::new();
+    for (v, r) in &role {
+        let base = match r {
+            Role::Induction => {
+                let n = IND.get(ind).map_or_else(|| format!("i{ind}"), |s| (*s).to_owned());
+                ind += 1;
+                n
+            }
+            Role::Accumulator => {
+                let n = ACC.get(acc).map_or_else(|| format!("sum{acc}"), |s| (*s).to_owned());
+                acc += 1;
+                n
+            }
+        };
+        let mut nm = base.clone();
+        let mut k = 2;
+        while !used.insert(nm.clone()) {
+            nm = format!("{base}{k}");
+            k += 1;
+        }
+        names.insert(v.clone(), nm);
+    }
+    names
+}
 
 fn flat(blocks: &BTreeMap<NodeId, LBlock>, entry: NodeId) -> Vec<Stmt> {
     let mut out = Vec::new();
@@ -322,9 +458,22 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
             Err(why) => (flat(&seqs, f.entry), false, Some(why)),
         };
 
+    // Opt-in stack-local recovery: scalarize fixed-offset frame slots into named
+    // locals before anything else reads `body`, so declaration, CSE and role
+    // naming all see the slots as ordinary variables. Fail-closed (see `frame`).
+    let frame_slots = if frame::enabled() {
+        frame::recover(&mut Vec::new(), &mut body)
+    } else {
+        Vec::new()
+    };
+
     // variable widths for declarations
     let mut decl: BTreeMap<String, BitWidth> = BTreeMap::new();
     collect_decls(&body, &mut decl);
+    // Read-only slots (never stored) have no defining assignment to infer from.
+    for (name, w) in &frame_slots {
+        decl.entry(name.clone()).or_insert(*w);
+    }
     let mut assigned: BTreeSet<String> = decl.keys().cloned().collect();
     // flat form: assignments live in label sections; collect from them
     let _ = &mut assigned;
@@ -406,6 +555,19 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     // function against these statements and so validates the rewrite.
     tidy::tidy_stmts(&mut prologue);
     tidy::tidy_stmts(&mut body);
+    // Role-based variable names: rename register locals whose update pattern makes
+    // the role plain (induction counter -> i/j, accumulator -> sum/acc). Only
+    // declared locals (never a parameter), display-only, and re-validated by the
+    // text check below; everything else keeps its register name.
+    {
+        let reserved: BTreeSet<String> = names.values().cloned().collect();
+        for (v, nm) in infer_role_names(&prologue, &body, &reserved) {
+            if decl.contains_key(&v) && !params.contains(&v) {
+                names.insert(format!("{v}_prev"), format!("{nm}_prev"));
+                names.insert(v, nm);
+            }
+        }
+    }
     // Give every subtree that is used more than once a name. The IR is a DAG
     // and rendering flattens it, so without this a value computed once and used
     // ten times is PRINTED ten times -- which is most of why the output reads as
@@ -720,4 +882,72 @@ fn check_text(
         }
     }
     Ok((checked, skipped))
+}
+
+#[cfg(test)]
+mod role_naming_tests {
+    use super::*;
+    use vmpx_vm::{BinaryOp, BitWidth, Expr};
+
+    fn reg(n: &str) -> Expr {
+        Expr::register(BitWidth::W32, n)
+    }
+    fn add(a: Expr, b: Expr) -> Expr {
+        Expr::binary(BinaryOp::Add, a, b).unwrap()
+    }
+    fn k(v: u64) -> Expr {
+        Expr::constant(BitWidth::W32, v)
+    }
+
+    #[test]
+    fn self_add_classifies_induction_and_accumulator() {
+        // v = v + 2  -> induction (constant stride)
+        assert_eq!(self_add_update("rax", &add(reg("rax"), k(2))), Some(true));
+        // v = v + w  -> accumulator (non-constant addend)
+        assert_eq!(self_add_update("rdx", &add(reg("rdx"), reg("rcx"))), Some(false));
+        // nested: v = v + (w*2) + 1 -> accumulator
+        let mul = Expr::binary(BinaryOp::Mul, reg("rax"), k(2)).unwrap();
+        assert_eq!(
+            self_add_update("rdx", &add(add(reg("rdx"), mul), k(1))),
+            Some(false)
+        );
+        // not a self-update
+        assert_eq!(self_add_update("rax", &add(reg("rcx"), k(2))), None);
+        assert_eq!(self_add_update("rax", &k(5)), None);
+        // peels a width cast on the whole RHS
+        let cast = Expr::resize(vmpx_vm::ResizeOp::Truncate, BitWidth::W32, add(reg("rax"), k(1)))
+            .unwrap();
+        assert_eq!(self_add_update("rax", &cast), Some(true));
+    }
+
+    #[test]
+    fn infer_assigns_i_and_sum() {
+        let body = vec![
+            Stmt::Assign("rax".into(), add(reg("rax"), k(1))), // induction -> i
+            Stmt::Assign("rdx".into(), add(reg("rdx"), reg("rax"))), // accumulator -> sum
+        ];
+        let roles = infer_role_names(&[], &body, &BTreeSet::new());
+        assert_eq!(roles.get("rax").map(String::as_str), Some("i"));
+        assert_eq!(roles.get("rdx").map(String::as_str), Some("sum"));
+    }
+
+    #[test]
+    fn accumulator_wins_when_both_patterns_seen() {
+        // A var that adds a constant once and a register once is an accumulator.
+        let body = vec![
+            Stmt::Assign("rdx".into(), add(reg("rdx"), k(1))),
+            Stmt::Assign("rdx".into(), add(reg("rdx"), reg("rcx"))),
+        ];
+        let roles = infer_role_names(&[], &body, &BTreeSet::new());
+        assert_eq!(roles.get("rdx").map(String::as_str), Some("sum"));
+    }
+
+    #[test]
+    fn reserved_names_are_avoided() {
+        let body = vec![Stmt::Assign("rax".into(), add(reg("rax"), k(1)))];
+        let mut reserved = BTreeSet::new();
+        reserved.insert("i".to_owned());
+        let roles = infer_role_names(&[], &body, &reserved);
+        assert_eq!(roles.get("rax").map(String::as_str), Some("i2"));
+    }
 }

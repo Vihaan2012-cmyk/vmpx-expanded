@@ -515,6 +515,34 @@ fn absent_slot(rip: u64) -> usize {
     ((rip ^ (rip >> 13)) as usize) & (ABSENT_SLOTS - 1)
 }
 
+thread_local! {
+    static HOT_BLOCKS: std::cell::RefCell<std::collections::HashMap<u64, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+/// VMPX_HOT_BLOCKS=1: accumulate a per-block-leader step histogram so the
+/// hottest unfolded loops (the fold candidates that keep the emulator off its
+/// accelerated path) are visible. Dumped alongside the detonation speed meter.
+fn hot_blocks_enabled() -> bool {
+    use std::sync::OnceLock;
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| std::env::var_os("VMPX_HOT_BLOCKS").is_some())
+}
+#[inline]
+fn hot_record(rip: u64, steps: u64) {
+    HOT_BLOCKS.with(|h| *h.borrow_mut().entry(rip).or_insert(0) += steps);
+}
+fn hot_dump(top: usize) {
+    HOT_BLOCKS.with(|h| {
+        let mut v: Vec<(u64, u64)> = h.borrow().iter().map(|(&k, &s)| (k, s)).collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let mut line = String::from("[hot] top blocks (rip=steps): ");
+        for (rip, steps) in v.into_iter().take(top) {
+            line.push_str(&format!("{rip:#x}={steps} "));
+        }
+        eprintln!("{line}");
+    });
+}
+
 /// Where a run's steps went. Plain counters: the interpreter is single-threaded
 /// and an increment is far cheaper than the step it measures.
 #[derive(Clone)]
@@ -1628,10 +1656,52 @@ impl Emulator {
 
     #[allow(clippy::collapsible_if)]
     fn run_loop(&mut self, target: Option<u64>, max_steps: u64) -> Stop {
+        // Opt-in live speed meter: VMPX_DETONATE_PROGRESS=1 prints throttled
+        // step/elapsed/rate lines to stderr so a long detonation is observable.
+        fn detonate_progress_enabled() -> bool {
+            use std::sync::OnceLock;
+            static E: OnceLock<bool> = OnceLock::new();
+            *E.get_or_init(|| std::env::var_os("VMPX_DETONATE_PROGRESS").is_some())
+        }
+        fn report_detonate_progress(steps: u64) -> bool {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            use std::sync::{Mutex, OnceLock};
+            use std::time::Instant;
+            const STRIDE: u64 = 1 << 26; // ~67M steps between reports
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            static MARK: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+            let next = NEXT.load(Relaxed);
+            if next == 0 {
+                let _ = MARK.get_or_init(|| Mutex::new((Instant::now(), steps)));
+                NEXT.store(steps + STRIDE, Relaxed);
+                return false;
+            }
+            if steps < next {
+                return false;
+            }
+            NEXT.store(steps + STRIDE, Relaxed);
+            if let Some(m) = MARK.get() {
+                if let Ok(mut g) = m.lock() {
+                    let dt = g.0.elapsed().as_secs_f64();
+                    let ds = steps.saturating_sub(g.1);
+                    let rate = if dt > 0.0 { ds as f64 / dt / 1e6 } else { 0.0 };
+                    eprintln!("[detonate] {steps} steps  (+{ds} in {dt:.2}s = {rate:.0} Msteps/s)");
+                    *g = (Instant::now(), steps);
+                    return true;
+                }
+            }
+            false
+        }
         let mut left = max_steps;
         // Per-step trace/detail capture needs the single-step path.
         let blocks = !self.record_trace && !self.observe.detail;
+        let progress = detonate_progress_enabled();
+        let hot = hot_blocks_enabled();
+        let meter = progress || hot;
         while left > 0 {
+            if meter && report_detonate_progress(self.steps) && hot {
+                hot_dump(12);
+            }
             let rip = self.cpu.rip;
             if target == Some(rip) {
                 return Stop::Reached;
@@ -1672,6 +1742,9 @@ impl Emulator {
                         self.prof.blocks += 1;
                         let (done, stop) = self.exec_block(&b);
                         self.prof.block_ops += done;
+                        if hot {
+                            hot_record(rip, done);
+                        }
                         self.bcache[slot] = Some(b);
                         left -= done;
                         if let Some(s) = stop {
@@ -1686,6 +1759,9 @@ impl Emulator {
                 }
             }
             self.prof.single += 1;
+            if hot {
+                hot_record(rip, 1);
+            }
             if let Err(s) = self.step() {
                 if self.try_fault_deliver(&s) {
                     continue;

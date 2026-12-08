@@ -30,6 +30,9 @@ fn sty(w: BitWidth) -> &'static str {
 
 const P_ATOM: u8 = 15;
 const P_UN: u8 = 14;
+/// The C ternary `?:` binds looser than every binary operator, so a recognized
+/// select renders at the lowest precedence and is parenthesized whenever nested.
+const P_TERNARY: u8 = 1;
 
 pub struct Renderer<'a> {
     pub names: &'a BTreeMap<String, String>,
@@ -130,6 +133,12 @@ impl Renderer<'_> {
         if p >= P_UN {
             return s;
         }
+        // A recognized select renders as a ternary even though its node is an
+        // `Xor`; it binds looser than any operator, so always parenthesize it as
+        // an operand rather than trust the node-kind precedence below.
+        if p == P_TERNARY {
+            return format!("({s})");
+        }
         let ExprKind::Binary { op, .. } = &c.kind else {
             return format!("({s})");
         };
@@ -169,6 +178,78 @@ impl Renderer<'_> {
         self.rx_body(e, ring_ok)
     }
 
+    /// The branchless conditional-move idiom.
+    ///
+    /// A branch-free `cmov s -> d` (and every `d = c ? s : d` a compiler lowers
+    /// without a jump) lifts to `d ^ ((d ^ s) & -c)`, where `c` is a 0/1 flag
+    /// predicate: `-c` is `0` or all-ones, so the value is `s` when `c` holds and
+    /// `d` otherwise. We recognize the shape and print the ternary `c ? s : d`.
+    ///
+    /// The rewrite is the exact identity `d ^ ((d ^ s) & -c) == (c ? s : d)` and
+    /// holds for `c ∈ {0, 1}` ONLY, so it fires only when `c` is *structurally
+    /// proven* boolean ([`provably_bool`]) — it never guesses. Display-only: the
+    /// IR and its evaluation are untouched, so the roundtrip check still governs.
+    /// Both commutative orderings of the outer xor and the inner `&`/`^` are
+    /// tried, so operand order in the lifted form does not matter.
+    fn select_idiom(&self, e: &Expr) -> Option<(String, u8)> {
+        let ExprKind::Binary {
+            op: BinaryOp::Xor,
+            left,
+            right,
+        } = &e.kind
+        else {
+            return None;
+        };
+        for (d, other) in [(&**left, &**right), (&**right, &**left)] {
+            let ExprKind::Binary {
+                op: BinaryOp::And,
+                left: m,
+                right: n,
+            } = &other.kind
+            else {
+                continue;
+            };
+            for (xor_part, mask_part) in [(&**m, &**n), (&**n, &**m)] {
+                let Some(c) = neg_mask_inner(mask_part) else {
+                    continue;
+                };
+                if !provably_bool(c) {
+                    continue;
+                }
+                let ExprKind::Binary {
+                    op: BinaryOp::Xor,
+                    left: x,
+                    right: y,
+                } = &xor_part.kind
+                else {
+                    continue;
+                };
+                let s = if &**x == d {
+                    &**y
+                } else if &**y == d {
+                    &**x
+                } else {
+                    continue;
+                };
+                let cond = self.bool_cond(c);
+                let ss = self.wrap_child(s, None, false);
+                let ds = self.wrap_child(d, None, false);
+                return Some((format!("{cond} ? {ss} : {ds}"), P_TERNARY));
+            }
+        }
+        None
+    }
+
+    /// Render a proven-boolean predicate `c` as a condition: a clean comparison
+    /// when its flag algebra is recognizable ([`recognize_cond`]), else the raw
+    /// 0/1 expression (nonzero == true in C, so this is always correct).
+    fn bool_cond(&self, c: &Expr) -> String {
+        match recognize_cond(c) {
+            Some(cond) => self.cond(&cond),
+            None => self.wrap_child(c, None, false),
+        }
+    }
+
     /// Renders a temporary's DEFINITION: the root is printed in full (or the
     /// definition would be `t3 = t3`), while nested named subtrees still
     /// substitute.
@@ -178,6 +259,15 @@ impl Renderer<'_> {
 
     fn rx_body(&self, e: &Expr, ring_ok: bool) -> (String, u8) {
         let narrow = e.width.bits() < 32;
+        if let Some((s, _)) = self.select_idiom(e) {
+            // A ternary is already the exact value at width `e.width`; a narrow
+            // result still needs the usual truncation cast when the consumer
+            // reads the whole width (not ring-only), matching every other op.
+            if narrow && !ring_ok {
+                return (format!("({}){}", ty(e.width), paren(&s)), P_UN);
+            }
+            return (s, P_TERNARY);
+        }
         match &e.kind {
             ExprKind::Const { value } => (self.const_str(e.width, *value), P_ATOM),
             ExprKind::Register { name } => (self.name(name), P_ATOM),
@@ -435,6 +525,239 @@ fn is_infix(op: BinaryOp) -> bool {
     )
 }
 
+/// `mask_part` is the `-c` operand of the select idiom's inner `&`: strip the
+/// negation and any width-adjusting resize wrapping the predicate, returning `c`.
+/// `-zext(c)` and `-trunc(c)` both produce the all-ones / zero mask the identity
+/// needs, so either resize is transparent here.
+fn neg_mask_inner(mask_part: &Expr) -> Option<&Expr> {
+    let ExprKind::Unary {
+        op: UnaryOp::Neg,
+        value,
+    } = &mask_part.kind
+    else {
+        return None;
+    };
+    let mut inner: &Expr = value;
+    while let ExprKind::Resize {
+        op: ResizeOp::ZeroExtend | ResizeOp::Truncate,
+        value,
+    } = &inner.kind
+    {
+        inner = value;
+    }
+    Some(inner)
+}
+
+/// True when `e` is *structurally* guaranteed to evaluate to 0 or 1 — the
+/// precondition that makes `-e` a clean bit mask. Conservative: unknown shapes
+/// return false, so the select idiom simply does not fire on them.
+fn provably_bool(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Const { value } => *value <= 1,
+        // Every x86 status-flag intrinsic yields 0/1 (see native_expr::eval_intrinsic).
+        ExprKind::Intrinsic { name, arguments } => is_bool_flag(name) && !arguments.is_empty(),
+        // Boolean algebra over booleans stays boolean.
+        ExprKind::Binary {
+            op: BinaryOp::And | BinaryOp::Or | BinaryOp::Xor,
+            left,
+            right,
+        } => provably_bool(left) && provably_bool(right),
+        // Zero/truncate of a 0/1 value is still 0/1.
+        ExprKind::Resize {
+            op: ResizeOp::ZeroExtend | ResizeOp::Truncate,
+            value,
+        } => provably_bool(value),
+        _ => false,
+    }
+}
+
+/// Base name of an intrinsic, dropping a trailing `_<digits>` hash-cons suffix.
+fn base_name(name: &str) -> &str {
+    match name.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => name,
+    }
+}
+
+fn is_bool_flag(name: &str) -> bool {
+    matches!(
+        base_name(name),
+        "zf" | "sf"
+            | "pf"
+            | "cf_add"
+            | "of_add"
+            | "af_add"
+            | "cf_sub"
+            | "of_sub"
+            | "af_sub"
+            | "cf_adc"
+            | "of_adc"
+            | "af_adc"
+            | "cf_sbb"
+            | "of_sbb"
+            | "af_sbb"
+    )
+}
+
+fn is_const(e: &Expr, v: u64) -> bool {
+    matches!(&e.kind, ExprKind::Const { value } if *value == v)
+}
+
+/// The `(a, b)` of a subtraction result `a - b`, for matching a flag's compare.
+fn sub_args(r: &Expr) -> Option<(&Expr, &Expr)> {
+    if let ExprKind::Binary {
+        op: BinaryOp::Sub,
+        left,
+        right,
+    } = &r.kind
+    {
+        Some((left, right))
+    } else {
+        None
+    }
+}
+
+/// The intrinsic's arguments if `e` is a call to `name` (ignoring hash suffix).
+fn intr<'a>(e: &'a Expr, name: &str) -> Option<&'a [Expr]> {
+    if let ExprKind::Intrinsic {
+        name: n,
+        arguments,
+    } = &e.kind
+        && base_name(n) == name
+    {
+        Some(arguments)
+    } else {
+        None
+    }
+}
+
+/// Recover the comparison a proven-boolean flag predicate `c` expresses, so a
+/// select condition prints as `a < b` rather than raw flag algebra. Mirrors the
+/// branch-side [`crate::native::build_cond`] but works bottom-up from the flag
+/// expression. Handles both operand orders and an outer logical negation
+/// (`c ^ 1`), covering the signed (`sf^of`), unsigned (`cf`), equality (`zf`)
+/// and sign (`sf`) families; anything else returns `None` and renders raw.
+fn recognize_cond(c: &Expr) -> Option<Cond> {
+    let (base, negated) = strip_bool_not(c);
+    let cond = base_cond(base)?;
+    Some(if negated { cond.negate() } else { cond })
+}
+
+/// Peel one logical negation expressed as `x ^ 1` (commutative).
+fn strip_bool_not(c: &Expr) -> (&Expr, bool) {
+    if let ExprKind::Binary {
+        op: BinaryOp::Xor,
+        left,
+        right,
+    } = &c.kind
+    {
+        if is_const(right, 1) {
+            return (left, true);
+        }
+        if is_const(left, 1) {
+            return (right, true);
+        }
+    }
+    (c, false)
+}
+
+fn base_cond(c: &Expr) -> Option<Cond> {
+    let mk = |op: Cmp, a: &Expr, b: &Expr| Cond::Cmp {
+        op,
+        a: a.clone(),
+        b: b.clone(),
+    };
+    // Below/less-or-equal: `strict< | zf(a - b)` (either order) — the `be`/`le`
+    // condition code. Promotes the strict comparison to its `<=` form.
+    if let ExprKind::Binary {
+        op: BinaryOp::Or,
+        left,
+        right,
+    } = &c.kind
+        && let Some(cond) = or_with_equal(left, right).or_else(|| or_with_equal(right, left))
+    {
+        return Some(cond);
+    }
+    // Signed less-than: `sf(a - b) ^ of_sub(a, b)` (either order).
+    if let ExprKind::Binary {
+        op: BinaryOp::Xor,
+        left,
+        right,
+    } = &c.kind
+        && let Some((a, b)) = sf_of_pair(left, right).or_else(|| sf_of_pair(right, left))
+    {
+        return Some(mk(Cmp::Slt, a, b));
+    }
+    match &c.kind {
+        // Unsigned below: `cf_sub(a, b)`.
+        _ if intr(c, "cf_sub").is_some() => {
+            let [a, b] = intr(c, "cf_sub")? else {
+                return None;
+            };
+            Some(mk(Cmp::Ult, a, b))
+        }
+        // Equality: `zf(a - b)`, or `zf(r)` == `r == 0`.
+        _ if intr(c, "zf").is_some() => {
+            let [r] = intr(c, "zf")? else { return None };
+            Some(match sub_args(r) {
+                Some((a, b)) => mk(Cmp::Eq, a, b),
+                None => Cond::Cmp {
+                    op: Cmp::Eq,
+                    a: r.clone(),
+                    b: Expr::constant(r.width, 0),
+                },
+            })
+        }
+        // Sign: `sf(a - b)` == signed `a < b`, or `sf(r)` == `r < 0` signed.
+        _ if intr(c, "sf").is_some() => {
+            let [r] = intr(c, "sf")? else { return None };
+            Some(match sub_args(r) {
+                Some((a, b)) => mk(Cmp::Slt, a, b),
+                None => Cond::Cmp {
+                    op: Cmp::Slt,
+                    a: r.clone(),
+                    b: Expr::constant(r.width, 0),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// If `x` is `sf(a - b)` and `y` is `of_sub(a, b)` over the same `(a, b)`,
+/// return that pair — the exact witness that `sf ^ of` is signed `a < b`.
+fn sf_of_pair<'a>(x: &'a Expr, y: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
+    let [r] = intr(x, "sf")? else { return None };
+    let (a, b) = sub_args(r)?;
+    let [oa, ob] = intr(y, "of_sub")? else {
+        return None;
+    };
+    if a == oa && b == ob { Some((a, b)) } else { None }
+}
+
+/// `lt` is a strict comparison (`cf`→unsigned `<`, `sf^of`→signed `<`) and
+/// `zf_part` is `zf(a - b)` over the SAME operands: together they are the `<=`
+/// form (`be`/`le`). Returns the promoted comparison.
+fn or_with_equal(lt: &Expr, zf_part: &Expr) -> Option<Cond> {
+    let Cond::Cmp { op, a, b } = base_cond(lt)? else {
+        return None;
+    };
+    let le = match op {
+        Cmp::Ult => Cmp::Ule,
+        Cmp::Slt => Cmp::Sle,
+        _ => return None,
+    };
+    let [r] = intr(zf_part, "zf")? else {
+        return None;
+    };
+    let (za, zb) = sub_args(r)?;
+    if &a == za && &b == zb {
+        Some(Cond::Cmp { op: le, a, b })
+    } else {
+        None
+    }
+}
+
 fn is_ring(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Binary { op, .. } if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Xor | BinaryOp::And | BinaryOp::Or))
         || matches!(&e.kind, ExprKind::Unary { .. })
@@ -588,4 +911,146 @@ pub fn node_label(n: NodeId) -> String {
 
 pub fn cmp_name(c: Cmp) -> &'static str {
     c.c_op()
+}
+
+#[cfg(test)]
+mod select_idiom_tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap};
+    use vmpx_vm::{BinaryOp, BitWidth, Expr, ResizeOp, UnaryOp};
+
+    fn render(e: &Expr) -> String {
+        let names = BTreeMap::new();
+        let temps = HashMap::new();
+        let exit_common = BTreeMap::new();
+        Renderer { names: &names, image_base: 0, temps: &temps, exit_common: &exit_common }.expr(e)
+    }
+
+    fn reg(n: &str) -> Expr {
+        Expr::register(BitWidth::W32, n)
+    }
+    fn xor(a: Expr, b: Expr) -> Expr {
+        Expr::binary(BinaryOp::Xor, a, b).unwrap()
+    }
+    fn and(a: Expr, b: Expr) -> Expr {
+        Expr::binary(BinaryOp::And, a, b).unwrap()
+    }
+
+    /// Build `d ^ ((d ^ s) & -zext32(c8))` with an 8-bit boolean predicate `c8`.
+    fn select(d: &Expr, s: &Expr, c8: Expr) -> Expr {
+        let cext = Expr::resize(ResizeOp::ZeroExtend, BitWidth::W32, c8).unwrap();
+        let mask = Expr::unary(UnaryOp::Neg, cext);
+        xor(d.clone(), and(xor(d.clone(), s.clone()), mask))
+    }
+
+    // c8 = (sf(a-b) ^ of_sub(a,b)) [^ 1]  -- the signed-compare predicate.
+    fn sf_of(a: &Expr, b: &Expr, negate: bool) -> Expr {
+        let sub = Expr::binary(BinaryOp::Sub, a.clone(), b.clone()).unwrap();
+        let sf = Expr::intrinsic(BitWidth::W8, "sf".to_owned(), vec![sub]);
+        let of = Expr::intrinsic(BitWidth::W8, "of_sub".to_owned(), vec![a.clone(), b.clone()]);
+        let base = xor(sf, of);
+        if negate { xor(base, Expr::constant(BitWidth::W8, 1)) } else { base }
+    }
+
+    #[test]
+    fn branchless_signed_max_becomes_a_ternary() {
+        // d = b, s = a, c = (a >= b) signed  => (a>=b) ? a : b  == signed max.
+        let a = reg("a");
+        let b = reg("b");
+        let e = select(&b, &a, sf_of(&a, &b, true));
+        let out = render(&e);
+        assert!(out.contains("? a : b"), "ternary shape: {out}");
+        assert!(out.contains(">="), "signed >= comparison: {out}");
+        assert!(out.contains("(i32)"), "signed cast: {out}");
+        // The branchless mask must be gone.
+        assert!(!out.contains('&'), "no residual mask: {out}");
+        assert!(!out.contains("sf("), "flag algebra collapsed: {out}");
+    }
+
+    #[test]
+    fn branchless_signed_min_uses_less_than() {
+        // No outer `^1`: c = (a < b) signed => (a<b) ? a : b == signed min.
+        let a = reg("a");
+        let b = reg("b");
+        let e = select(&b, &a, sf_of(&a, &b, false));
+        let out = render(&e);
+        assert!(out.contains("? a : b"), "ternary: {out}");
+        assert!(out.contains('<') && !out.contains("<="), "strict <: {out}");
+    }
+
+    #[test]
+    fn unsigned_below_predicate_is_recovered() {
+        let a = reg("a");
+        let b = reg("b");
+        let cf = Expr::intrinsic(BitWidth::W8, "cf_sub".to_owned(), vec![a.clone(), b.clone()]);
+        let e = select(&b, &a, cf);
+        let out = render(&e);
+        assert!(out.contains("? a : b"), "ternary: {out}");
+        assert!(out.contains('<'), "unsigned <: {out}");
+        assert!(!out.contains("(i32)"), "unsigned, no signed cast: {out}");
+    }
+
+    #[test]
+    fn equality_predicate_is_recovered() {
+        let a = reg("a");
+        let b = reg("b");
+        let sub = Expr::binary(BinaryOp::Sub, a.clone(), b.clone()).unwrap();
+        let zf = Expr::intrinsic(BitWidth::W8, "zf".to_owned(), vec![sub]);
+        let e = select(&b, &a, zf);
+        let out = render(&e);
+        assert!(out.contains("? a : b") && out.contains("=="), "eq ternary: {out}");
+    }
+
+    #[test]
+    fn unsigned_below_or_equal_is_recovered() {
+        // cmovbe: cond = cf_sub(a,b) | zf(a-b)  =>  a <= b unsigned.
+        let a = reg("a");
+        let b = reg("b");
+        let sub = Expr::binary(BinaryOp::Sub, a.clone(), b.clone()).unwrap();
+        let cf = Expr::intrinsic(BitWidth::W8, "cf_sub".to_owned(), vec![a.clone(), b.clone()]);
+        let zf = Expr::intrinsic(BitWidth::W8, "zf".to_owned(), vec![sub]);
+        let cond = Expr::binary(BinaryOp::Or, cf, zf).unwrap();
+        let e = select(&b, &a, cond);
+        let out = render(&e);
+        assert!(out.contains("? a : b"), "ternary: {out}");
+        assert!(out.contains("<="), "below-or-equal: {out}");
+        assert!(!out.contains("(i32)"), "unsigned, no signed cast: {out}");
+        assert!(!out.contains("cf_sub"), "flag algebra collapsed: {out}");
+    }
+
+    #[test]
+    fn signed_less_or_equal_is_recovered() {
+        // cmovle: cond = (sf^of) | zf  =>  a <= b signed.
+        let a = reg("a");
+        let b = reg("b");
+        let sub = Expr::binary(BinaryOp::Sub, a.clone(), b.clone()).unwrap();
+        let zf = Expr::intrinsic(BitWidth::W8, "zf".to_owned(), vec![sub]);
+        let cond = Expr::binary(BinaryOp::Or, sf_of(&a, &b, false), zf).unwrap();
+        let e = select(&b, &a, cond);
+        let out = render(&e);
+        assert!(out.contains("? a : b") && out.contains("<="), "signed le: {out}");
+        assert!(out.contains("(i32)"), "signed cast: {out}");
+    }
+
+    #[test]
+    fn nonboolean_mask_does_not_fire() {
+        // mask = -(a plain register), which is NOT provably 0/1: must stay raw.
+        let a = reg("a");
+        let b = reg("b");
+        let mask = Expr::unary(UnaryOp::Neg, reg("junk"));
+        let e = xor(b.clone(), and(xor(b.clone(), a.clone()), mask));
+        let out = render(&e);
+        assert!(!out.contains('?'), "no ternary on unproven predicate: {out}");
+    }
+
+    #[test]
+    fn ternary_is_parenthesized_as_an_operand() {
+        // A select nested under another operator must be wrapped.
+        let a = reg("a");
+        let b = reg("b");
+        let sel = select(&b, &a, sf_of(&a, &b, true));
+        let outer = Expr::binary(BinaryOp::Add, sel, Expr::constant(BitWidth::W32, 1)).unwrap();
+        let out = render(&outer);
+        assert!(out.contains("(") && out.contains("? a : b)"), "wrapped ternary: {out}");
+    }
 }
