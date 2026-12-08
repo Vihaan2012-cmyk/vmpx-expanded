@@ -74,8 +74,11 @@ flowchart TD
     SN --> SE2
     SE2 --> SE3[devirtualize the Oreans VM<br/>--symex static · --dynamic traced]
     SE3 --> K[Clean PE]
-    DET -->|no · VMProtect| B[unpack to analysis image]
+    DET -->|no · VMProtect| VU{unpack}
+    VU -->|static lzma / sandbox<br/>STATIC-safe, no native run| B[unpack to analysis image]
+    VU -->|--nativeexec · DANGEROUS<br/>DYNAMIC, real CPU| VN[native-exec dump]
     B --> C[analyse protector references]
+    VN --> C
     C --> D[rebuild layout + directories]
     D --> E[recover OEP]
     E --> F[strip every .vmp*]
