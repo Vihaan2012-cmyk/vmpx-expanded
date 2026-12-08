@@ -33,7 +33,7 @@ pub use native_expr::{NativeAlgebra, NativeExpr, NativeNode};
 pub use native_lift::{
     Algebra, AlgebraError, BinOp, BlockSemantics, DeferredAlias, Flag, FlagState, Gpr, LiftError, LiftOptions,
     MemoryRead, MemoryWrite, Resize, UnOp, Width, lift_block, lift_block_with, lift_bytes,
-    lift_bytes_with,
+    lift_bytes_with, set_observed_image_loads,
 };
 pub use trace::{
     DirectJumpFragment, DirectJumpTrace, DirectJumpTraceLimits, DirectJumpTraceStop,

@@ -341,6 +341,25 @@ pub struct LiftOptions {
     pub opaque_unprovable_load: bool,
 }
 
+/// Dynamic-assist: instruction VAs of loads a detonation observed to always read
+/// image memory (never the stack frame). Set once before a bulk decompile from a
+/// `.loadobs` sidecar; read-only across worker threads. A load whose VA is here is
+/// taken to be disjoint from `rsp`-relative frame stores, so it resolves to a real
+/// load instead of degrading to an opaque `unmodeled_aliased_load`. OBSERVED over
+/// the exercised paths, not proven -- used only for the readable decompile.
+static OBSERVED_IMAGE_LOADS: std::sync::OnceLock<std::collections::HashSet<u64>> =
+    std::sync::OnceLock::new();
+
+/// Install the observed image-disjoint load VAs (from a `.loadobs` sidecar). No-op
+/// if already set this process.
+pub fn set_observed_image_loads(vas: std::collections::HashSet<u64>) {
+    let _ = OBSERVED_IMAGE_LOADS.set(vas);
+}
+
+fn observed_image_load(ip: u64) -> bool {
+    OBSERVED_IMAGE_LOADS.get().is_some_and(|s| s.contains(&ip))
+}
+
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum LiftError {
     #[error("unsupported instruction #{index} `{instruction}`: {reason}")]
@@ -921,6 +940,14 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                         && key.sym.is_none()
                         && store.key.frame =>
                 {
+                    skipped_by_assumption = true;
+                    Rel::Disjoint
+                }
+                // Dynamic-assist: a detonation observed this load always reads
+                // image memory, so it does not alias an rsp-relative frame store.
+                // Resolves the frame-derived pointer chases that dominate the
+                // opaque-load count. Observed (labeled), not proven.
+                Rel::Unknown if store.key.frame && observed_image_load(self.current_ip) => {
                     skipped_by_assumption = true;
                     Rel::Disjoint
                 }

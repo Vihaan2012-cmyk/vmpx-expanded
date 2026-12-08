@@ -663,8 +663,49 @@ fn dialect_ext(dialect: &str) -> &'static str {
     }
 }
 
+/// Load a `.loadobs` sidecar (from the `load_observe` detonation tool) and install
+/// the instruction VAs of loads observed to always read image memory. Path comes
+/// from `VMPX_LOADOBS`, else `<input>.loadobs` next to the decompiled image.
+fn load_observed_image_loads(o: &Options, pe: &PeImage) {
+    let path = std::env::var_os("VMPX_LOADOBS").map(PathBuf::from).or_else(|| {
+        let p = PathBuf::from(format!("{}.loadobs", o.input.display()));
+        p.exists().then_some(p)
+    });
+    let Some(path) = path else { return };
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let base = pe.optional.image_base.0;
+    let lo = base;
+    let hi = base + u64::from(pe.optional.size_of_image);
+    let mut set = std::collections::HashSet::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(rva_s), Some(class), detail) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(rva) = u64::from_str_radix(rva_s.trim_start_matches("0x"), 16) else { continue };
+        // image-class, or a constant address that lands in the image, is disjoint
+        // from the (stack) frame.
+        let disjoint = class == "image"
+            || (class == "const"
+                && detail
+                    .and_then(|d| u64::from_str_radix(d.trim_start_matches("0x"), 16).ok())
+                    .is_some_and(|a| a >= lo && a < hi));
+        if disjoint {
+            set.insert(base.wrapping_add(rva));
+        }
+    }
+    if !set.is_empty() {
+        eprintln!("// loadobs: {} observed image-disjoint loads from {}", set.len(), path.display());
+        vmpx_disasm::set_observed_image_loads(set);
+    }
+}
+
 fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     let pe = PeImage::parse(bytes).context("not a supported PE")?;
+    // Dynamic-assist for aliasing: if a `.loadobs` sidecar exists (from
+    // `load_observe`), install the VAs of loads a detonation saw always reading
+    // image memory, so they resolve instead of degrading to unmodeled_aliased_load.
+    load_observed_image_loads(o, &pe);
     // RECOMPILABLE path: faithful in-order x86->C translation of the call-closure.
     if o.emit_direct {
         // No --rva seed => whole-exe mode: translate every function in the image.
