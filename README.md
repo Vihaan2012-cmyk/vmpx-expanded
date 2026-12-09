@@ -1,9 +1,7 @@
 <h1 align="center">vmpx-expanded</h1>
 
 <p align="center">
-  <b>Static devirtualization and unpacking for VMProtect-protected x64 Windows binaries.</b><br>
-  Strip the protector, recover the entry point and imports, devirtualize the
-  guards — in one command.
+  Static devirtualization and unpacking for VMProtect-protected x64 Windows binaries.
 </p>
 
 <p align="center">
@@ -21,13 +19,9 @@
 
 ---
 
-A fork of [vmpx](https://github.com/skyboundfs/vmpx) that carries the pipeline all
-the way to a clean, behaviour-preserving PE. The original stops short of emitting a
-binary; this fork adds the final stages — entry-point recovery, import
-reconstruction, native relocation, guard devirtualization — behind one command.
-
-> **Roadmap:** finishing Themida — end-to-end devirtualization of the recovered
-> Oreans VM (the ☐ frontier in [themida-expanded.md](themida-expanded.md)).
+Carries VMProtect recovery to a clean, behaviour-preserving PE — entry-point
+recovery, import reconstruction, native relocation, and guard devirtualization —
+in one command.
 
 ## Quick start
 
@@ -35,34 +29,13 @@ reconstruction, native relocation, guard devirtualization — behind one command
 vmpx auto protected.dll clean.exe --dir out --log
 ```
 
-One command runs the whole pipeline and reports each stage:
+Detects the protector, unpacks, strips every `.vmp*`, recovers the OEP and IAT,
+devirtualizes guards, and writes a clean PE — discovering its own targets and
+settings. `--log` prints the per-step trace (also written to `out/clean.log`).
+The protected sample is never run; a contained emulator supplies a separate
+observed-only result.
 
-```
-[vmpx] » ▶ start   Devirtualizing protected.dll
-[vmpx] » i info    27 sections, image base 0x36b9a0000, 1259 import symbol(s)
-[vmpx] » i info    protection: VmprotectLikely
-[vmpx] » ▶ start   Analysing the application's protector references
-[vmpx] » i info    reached 21 protector target(s): 14 guard(s), 7 mutated native(s)
-[vmpx] » ▶ start   Rebuilding directories and stripping the protector   prev 69 ms
-[vmpx] » ▶ start   Relocating mutated native functions                  prev 424 ms
-[vmpx] » ▶ start   Devirtualizing guard functions                       prev 1.4 s
-[vmpx] » ▶ start   Rebuilding the application import table              prev 69.1 s
-[vmpx] » ▶ start   Verifying and writing                                prev 168 ms
-[vmpx] » · file    out/clean.exe                                        204376064 bytes
-[vmpx] » ✓ success clean PE written, 2 residual reference(s)            in 72.4 s
-```
-
-It analyses the binary and **chooses its own settings and targets** — the guard
-and mutated-native addresses are discovered, not supplied. `--log` prints the
-full per-step trace; a complete transcript is always written to `out/clean.log`.
-With a packed input it unpacks first; `--snapshot <VMPXSNP1>` recovers the
-application's imports (otherwise it asks before writing an image that will not
-run). It never executes the protected sample — a contained software emulator
-supplies a separate observed-only result, and that is the only thing that runs code.
-
-## What it does
-
-One command runs the whole chain, from a protected PE to a clean one:
+## Pipeline
 
 ```mermaid
 flowchart TD
@@ -95,14 +68,11 @@ flowchart TD
     OUT -->|--dialect pseudo / c| SC[structured source<br/>per-function · --all · --group]
 ```
 
-The SecureEngine (Themida) lane is detailed in [Themida Expanded](themida-expanded.md).
-The native decompile route raises a clean/unprotected PE back to source — `--emit-direct`
-for faithful recompilable C over the whole image, or `--dialect pseudo`/`c` for
-structured per-function output (`--all` for every function, `--group` to split by use).
+The native decompile route raises a clean PE back to source: `--emit-direct` for
+recompilable C over the whole image, `--dialect pseudo`/`c` for structured
+per-function output.
 
-## Where it stands
-
-What the pipeline can do today, end to end:
+## Status
 
 | capability | status |
 |---|---|
@@ -117,218 +87,80 @@ What the pipeline can do today, end to end:
 | Report each entry with the assumptions it rests on — or none (*proven*) | ✅ |
 | Prove the rebuilt code equivalent to the original at the PE level | ☐ planned |
 
-Each recovered VM entry is reported with the assumptions it rests on, never as a
-single headline number — an entry counts as *proven* only when it closes with an
-**empty** assumption set (nothing taken on trust).
+Entries are reported in honest tiers, never one pass/fail number: **N1**
+(every path reaches a VM exit under labeled assumptions), **N2** (N1 with an
+*empty* assumption set — proven), **N3** (bit-exact against a ground-truth build
+via the SMT gate). Single-detonation / unproven completions are counted
+separately, never folded into N2.
 
-## Soundness discipline
+## Soundness
 
-The parts worth knowing before trusting any output:
+- **Fail closed** — every step refuses rather than guesses; a stall is recorded
+  with its cause.
+- **Labeled, not silent** — anything unproven becomes a named assumption on that
+  entry.
+- **Self-checks where they run** — IR round-trip, C re-evaluation, linkage check;
+  each result records which ran. A function that reads hardware state has no fixed
+  value to evaluate and reports *not evaluable*, not a pass. *Emitted* is not
+  *fully verified*.
+- **Honest widening** — generalization widens to an explicit unknown, surfacing as
+  a downstream refusal instead of a convenient value.
 
-- **Fail closed.** Every recovery step refuses rather than guessing. A stall is
-  recorded with its cause and the entry stays incomplete.
-- **Labeled, not silent.** Anything unproven becomes a named assumption attached
-  to that entry's result.
-- **Self-checks, where they can run.** Each emitted function is put through an IR
-  round-trip (the structured program against its own IR on random vectors), a
-  C-text re-evaluation under real C typing and UB rules, and a linkage check
-  against the independently unrolled recovered paths. The round-trip only runs
-  when the function's values are evaluable: one that reads hardware state
-  (`cpuid`, `gs`/TEB, `rdtsc`) has no fixed value to evaluate, so that check
-  reports *not evaluable* rather than a pass — such a function is compile- and
-  (partially) C-checked but **not round-trip-verified**. Each result records
-  which checks actually ran; *emitted* is not *fully verified*.
-- **Honest widening.** Where abstract interpretation must generalize, it widens to
-  an explicit unknown rather than narrowing to a convenient value, and the
-  resulting imprecision shows up as a refusal downstream instead of as output.
-
-## Build
-
-## Capabilities
-
-Recovery is reported in **honest tiers**, never as a single pass/fail — every
-completed function is labeled with the assumptions its recovery depended on:
-
-- **N1 — CFG-complete:** every path through the virtualized function reaches a VM
-  exit, under any labeled assumption.
-- **N2 — proven:** N1 with an *empty* assumption set.
-- **N3 — proven-equivalent:** bit-exact against a ground-truth build via the SMT
-  equivalence gate (`diff-original`).
-- **Experimental / observed tiers:** completions that depend on a single
-  detonation (observed branch targets, recursion depths, globals) or on an
-  unproven assumption; counted and labeled separately, never folded into N2.
-
-What the engine recovers from a VMProtect-protected image:
-
-- **VM handler discovery and dispatch-codec recovery** — the per-handler
-  bytecode-fetch / key-schedule, recovered structurally (never guessed).
-- **Symbolic VM execution** with cross-profile transitions, nested VM entries
-  (`pushfq`- and `push`-led re-entry stubs), and cut-point **loop segmentation**
-  for input-dependent loops.
-- **VM↔native SSE/FP chains** — VMProtect runs floating-point natively around the
-  integer VM; the lifter follows the VM→native→VM hand-off and models Win64 calls.
-- **Anti-analysis, handled soundly (not just detected):** CPUID / RDTSC /
-  timestamp and PEB/TEB/API-return environment gates are resolved by *both-target
-  over-approximation* (no path dropped, no guard rewritten); the init-time
-  rewrite of declared-read-only `.vmp` pages is handled by a volatility veto plus
-  post-init **snapshot serving**.
-- **Ground-truth differential (`diff-original`):** a function recovered from the
-  protected binary is compared, path by path, against the same function lifted
-  from an unprotected build, and proven bit-exact under an explicit
-  calling-convention policy — a false *proven* is treated as catastrophic, so the
-  gate fails closed on any doubt.
-
-### Commands
-
-`vmpx auto` runs the whole pipeline in one command — it detects the protector
-(VMProtect **or** Oreans SecureEngine), unpacks, strips, recovers the OEP,
-relocates natives, devirtualizes guards, and emits a clean PE, prompting only
-when a choice matters (`--no-prompt` takes the default every time). The recovery
-settings (`--serve-ro`, snapshots, the init folds) are turned on automatically —
-you no longer wire them by hand:
+## Commands
 
 ```bash
 cargo build --release
 
-# One command: detect -> unpack -> recover -> clean PE.
-vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
-
-# Tiered static report over discovered VM entries.
-cargo run -p vmpx-cli -- report <image> --all --threads 4
-
-# Ground-truth differential against an unprotected build.
-cargo run -p vmpx-cli -- diff-original <protected> <original>
+vmpx auto <protected.exe> recovered.exe --dir out --no-prompt   # detect → unpack → recover → clean PE
+vmpx report <image> --all --threads 16 --serve-ro               # tiered report over VM entries
+vmpx decompile <image> --rva 0x...                              # raise to C-like pseudocode
+vmpx diff-original <protected> <original>                       # ground-truth differential
+vmpx vm-list <image>                                            # discover VM entry stubs
 ```
 
-`vmpx auto` already unpacks and emits a clean PE for VMProtect and SecureEngine
-targets; full devirtualization of every virtualized function (across the whole
-image) is the frontier the staged roadmap is still working toward.
+`report` and `decompile` analyse only — they write and run nothing (except
+`--nativeexec`). Desktop front end: `cargo run --release -p vmpx-ui`.
+
+### Recovery modes (global flags, accepted on every subcommand)
 
 ```bash
-cargo run -p vmpx-cli -- --help
+vmpx auto <image> <out> --symex        # symbolic decode when static handler recovery fails
+vmpx auto <image> <out> --bf           # best-effort, maximal coverage (UNPROVEN); implies --symex
+vmpx auto <image> <out> --nativeexec   # DANGEROUS: run the target natively to self-unpack, then dump
 ```
 
-Useful entry points:
+`--nativeexec` executes untrusted code on the real CPU in a separate helper
+process (never inside vmpx), and prints a warning.
+
+## Lanes
+
+- **[Themida Expanded](themida-expanded.md)** — Oreans SecureEngine (Themida /
+  WinLicense / Code Virtualizer). Auto-detected by its marker sections; routes to
+  emulated-unpack to OEP, clean PE, and Oreans-VM devirtualization.
+- **[vmprotect-instrumented](instrument-expanded.md)** — the dynamic lane. A
+  declarative `.vmpx` config of nine composable methods, applied via a transient
+  PAGE_GUARD + VEH mechanism that never modifies code bytes (so CRC checks pass).
+  Plan-only by default; `--apply` is the explicit, warned opt-in.
 
 ```bash
-# tiered report over every discovered VM entry
-vmpx report <image> --all --threads 16 --serve-ro
-
-# raise recovered functions to C-like pseudocode
-VMPX_DECOMPILE_SERVE_RO=1 vmpx decompile <image> --rva 0x...
-
-# discover VM entry stubs and bootstrap profiles
-vmpx vm-list <image>
+vmpx instrument config.vmpx          # plan only — attaches to nothing, runs nothing
+vmpx instrument config.vmpx --apply  # attach + apply (Windows; DANGEROUS)
 ```
-
-`report` and `decompile` write nothing and execute nothing; they analyse. (The
-one exception is `--nativeexec` below, which deliberately runs the target.)
-
-### Recovery modes (global flags)
-
-Three flags, accepted on **every** subcommand, change how recovery runs:
-
-```bash
-# Symbolic-execution decode: when static handler/role recovery fails, recover the
-# decode codec symbolically (lift_native_block + Expr::simplify) -- VMProtect's
-# reversible key/VIP data-mutation cancels under simplification. Also enables the
-# multi-stage/semantic codec. (sets VMPX_SYMBOLIC_DECODE + MULTI_STAGE_CODEC_RECOVERY)
-vmpx auto <image> <out> --symex
-vmpx decompile <image> --rva 0x... --symex
-
-# Best-effort / brute force: push PAST the default escalation to the most
-# aggressive, coverage-maximal config. Implies --symex and turns on the
-# completeness levers that are off by default because they trade soundness/speed
-# for coverage (stalled-block-exit assumption, retry-every-tainted-block,
-# taint-try-resolve, deeper nested cap). The extra coverage is UNPROVEN.
-vmpx auto <image> <out> --bf
-
-# Native execution (DANGEROUS, explicit opt-in): obtain the mapped analysis image
-# by running the target NATIVELY -- its own loader self-unpacks/decrypts -- and
-# dumping it, instead of the sandbox emulator. This EXECUTES UNTRUSTED CODE on the
-# real CPU, in a SEPARATE helper process (never inside vmpx); a warning is printed.
-# DLLs use in-process LoadLibrary; EXEs use CreateProcess + ReadProcessMemory.
-# auto/decompile consume the native dump; native-dump is the standalone form.
-vmpx auto <image> <out> --nativeexec
-vmpx decompile <image> --rva 0x... --nativeexec
-vmpx native-dump <target> <dump.bin> --nativeexec   # [wait_ms] 3rd arg for EXEs
-```
-
-There is also a desktop front end, `vmpx-ui`, which drives the CLI and renders
-its JSON reports — pick a binary, tick the flags, set the environment, run:
-
-```bash
-cargo run --release -p vmpx-ui
-```
-
-## Themida Expanded
-
-The same engine handles **Oreans SecureEngine** — Themida, WinLicense, and Code
-Virtualizer — not just VMProtect. `vmpx auto` auto-detects SecureEngine (by its
-marker sections `.winlice` / `.themida` / `.vm_sec`) and routes to a dedicated
-recovery lane: emulated-unpack to OEP, rebuild a clean PE, census the `.winlice`
-VM entry stubs, and devirtualize the Oreans VM.
-
-**→ See [themida-expanded.md](themida-expanded.md)** for the pipeline flowchart,
-the status table, and the SecureEngine settings.
-
-## vmprotect-instrumented
-
-Where the static lane recovers *what* a protected function does without running
-it, the **dynamic** lane — **vmprotect-instrumented** — acts on a running target, using the recovered struct
-layouts, RVAs and branch map to force a verdict, spoof an input through the
-target's own verified code, swap a key, flip a branch, route a function through a
-devirtualized shadow copy, serve plaintext data, or answer a license server
-locally. It is driven by a single declarative `.vmpx` config of nine composable
-methods, applied via a transient PAGE_GUARD + VEH mechanism that never modifies
-code bytes (so CRC integrity checks still pass).
-
-```bash
-vmpx instrument config.vmpx            # plan only — attaches to nothing, runs nothing
-vmpx instrument config.vmpx --apply    # attach + apply (Windows; DANGEROUS, explicit opt-in)
-```
-
-**→ See [instrument-expanded.md](instrument-expanded.md)** for the method table,
-the config-driven flowchart, the static↔dynamic / in-process↔cross-process axes,
-and the safety discipline.
 
 ## Crates
 
-`vmpx-pe`, `vmpx-disasm`, `vmpx-detect`, `vmpx-unpack` cover the file and
-instruction layers. `vmpx-vm` holds the VM model, handler/codec recovery,
-symbolic execution and CFG recovery; `vmpx-vmlift` lifts a recovered CFG to IR;
-`vmpx-decompile` raises IR to C; `vmpx-verify` and `vmpx-solvers` provide the
-equivalence machinery; `vmpx-mutation`, `vmpx-demutate` and `vmpx-tournament`
-address native mutation; `vmpx-rebuild`, `vmpx-recompile` and `vmpx-emulate`
-cover image emission and contained emulation. `vmpx-instrument-config`,
-`vmpx-instrument-rt` and `vmpx-instrument` are the runtime-instrumentation lane
-(the `.vmpx` schema/resolver, the Windows VEH/memory primitives, and the nine-method
-engine). `vmpx-cli` is the front end.
-
-## Design documents
-
-Stage designs live in [`docs/superpowers/specs/`](docs/superpowers/specs/) —
-native reintegration, generalized OEP recovery, the mutation engine, and the
-dynamic engine.
+`vmpx-pe`/`-disasm`/`-detect`/`-unpack` (file + instruction layers); `vmpx-vm`
+(VM model, codec recovery, symbolic execution, CFG); `vmpx-vmlift` (CFG→IR);
+`vmpx-decompile` (IR→C); `vmpx-verify`/`-solvers` (equivalence);
+`vmpx-mutation`/`-demutate`/`-tournament` (native mutation);
+`vmpx-rebuild`/`-recompile`/`-emulate` (emission + emulation);
+`vmpx-instrument-config`/`-rt`/`-instrument` (runtime-instrumentation lane);
+`vmpx-cli` (front end).
 
 ## Legal and ethical use
 
-This software is intended exclusively for:
-
-- Defensive malware analysis in isolated laboratory VMs
-- Academic and classroom instruction in reverse engineering
-- Incident-response work where the analyst has lawful possession of the sample
-- Security research published openly
-
-You must not use this tool:
-
-- Against software you do not own or do not have written permission to analyse
-- To defeat licensing or DRM on commercial software
-- To distribute unpacked malware binaries to parties who would not otherwise
-  have lawful access
-
-Nothing here is a grant of permission to analyse a particular binary. Lawful
-possession and, where it applies, written authorisation are the user's
-responsibility.
-
-MIT licensed, as the upstream project.
+For defensive malware analysis in isolated VMs, instruction, lawful
+incident-response work, and openly published research. Do not use it against
+software you do not own or have written permission to analyse, to defeat
+licensing or DRM, or to distribute unpacked malware. Lawful possession and, where
+it applies, written authorisation are the user's responsibility. MIT licensed.
