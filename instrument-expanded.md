@@ -17,6 +17,9 @@ vmpx instrument config.vmpx --apply --run-secs 60 # keep servicing polling trigg
 Plan-only by default; `--apply` is the explicit, warned opt-in — the dynamic
 counterpart to `--nativeexec`.
 
+A minimal loader GUI lists every `.vmpx` detected under the working directory and
+plans one on click: `cargo run -p vmpx-ui --bin vmpx-loader`.
+
 ## The nine methods
 
 All nine are **transient and code-non-modifying**: the PAGE_GUARD + VEH mechanism
