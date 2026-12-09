@@ -2,41 +2,27 @@
 
 [← back to vmpx-expanded](README.md)
 
-The static lane never runs the sample; this is the **dynamic** lane. Once a
-function has been devirtualized, *runtime instrumentation* uses what the static
-analysis recovered — struct layouts, function RVAs, branch sites, the embedded
-key — to observe and steer a running target: force a verdict, feed a crafted
-input through the target's own verified code, swap a key, flip a branch, route a
-function through a devirtualized shadow copy, serve plaintext data, or answer a
-license server locally.
-
-It is **config-driven**. A single declarative `.vmpx` file describes the target
-and the methods; the engine parses it, resolves every address against the live
-process, and applies the methods in dependency order. Nothing is hard-coded —
-addresses are expressions (`module + MANAGER_RVA -> deref + VERDICT_OFS`), not
-literals baked into a build.
+This tool instruments running VMProtect-protected binaries. It's the dynamic
+counterpart to the static lane: a declarative `.vmpx` config of composable methods
+(force a verdict, swap a key, redirect a branch or function, substitute data, mock
+comms) applied to a live target. Addresses are expressions
+(`module + MANAGER_RVA -> deref + VERDICT_OFS`), not literals.
 
 ```bash
-# Plan only — parse the config, resolve nothing, attach to nothing, run nothing:
-vmpx instrument config.vmpx
-
-# Apply — attach to the live target and apply every method (Windows; DANGEROUS):
-vmpx instrument config.vmpx --apply
-vmpx instrument config.vmpx --apply --run-secs 60   # keep servicing polling triggers
+vmpx instrument config.vmpx                       # plan only — attaches to nothing, runs nothing
+vmpx instrument config.vmpx --apply               # attach + apply (Windows; DANGEROUS)
+vmpx instrument config.vmpx --apply --run-secs 60 # keep servicing polling triggers
 ```
 
-`vmpx instrument` is **plan-only by default**: without `--apply` it reads the
-config and prints what it *would* do without touching any process. `--apply` is
-the explicit, warned opt-in that attaches to and modifies a live process — the
-dynamic counterpart to `--nativeexec` on the static side.
+Plan-only by default; `--apply` is the explicit, warned opt-in — the dynamic
+counterpart to `--nativeexec`.
 
 ## The nine methods
 
-All nine are **transient and code-non-modifying** where it matters: the
-PAGE_GUARD + VEH mechanism changes only the saved thread context and page
-protection, never code bytes, so the target's own CRC integrity checks still
-pass. Data-only methods (spoof, key swap, memory writes) touch heap/`.data`,
-which the protector does not checksum.
+All nine are **transient and code-non-modifying**: the PAGE_GUARD + VEH mechanism
+changes only the saved thread context and page protection, never code bytes, so
+the target's CRC integrity checks still pass. Data-only methods (spoof, key swap,
+memory writes) touch heap/`.data`, which the protector does not checksum.
 
 ```mermaid
 flowchart TD
@@ -96,27 +82,17 @@ a read-only `sinks.vmpx` (file + net sinks only).
 
 ## Static ↔ dynamic, and in-process ↔ cross-process
 
-Two independent axes, like the Themida lane's unpack/devirt split:
-
-- **Static vs dynamic.** The static lane recovers *what* a function does without
-  running it; this lane *acts* on a running target. Devirtualization output
-  (struct layouts, RVAs, the branch map) is the input that makes the dynamic
-  methods precise rather than guessed.
-- **In-process vs cross-process.** A `pid` / `process` / `window` target is
-  driven **cross-process** (`OpenProcess` + `ReadProcessMemory` /
-  `WriteProcessMemory` / `VirtualProtectEx`): data-only methods (verdict once,
-  spoof, key swap, memory writes, mock server) work directly. The **VEH**
-  methods — `immediate` pinning, branch flip, RIP redirect, the 4-arg native
-  call — and the **in-process hooks** — `CreateFileW`/`A` redirect, the file
-  sink, the `ws2_32!connect` redirect/block and net sink — run in the target's
-  own address space. When the config needs any of them and the target is
-  cross-process, the engine **injects its own agent DLL** (`vmpx_instrument.dll`,
-  the crate's `cdylib`): it writes the config to a handshake file keyed by the
-  target PID, `LoadLibrary`-injects the DLL, and the agent's `DllMain` re-attaches
-  **in-process** and runs the whole config where those mechanisms work. The sink
-  `log` files are the channel back to the host. A `module` target (or no target
-  selector) binds in-process directly, no injection needed. `needs_injection()`
-  decides this, and the plan prints it ahead of time.
+- **Static vs dynamic.** The static lane recovers *what* a function does; this
+  lane *acts* on a running target, using that output to be precise rather than
+  guess.
+- **In-process vs cross-process.** A `pid`/`process`/`window` target is driven
+  cross-process (`OpenProcess` + `ReadProcessMemory`/`WriteProcessMemory`), where
+  the data-only methods work directly. The VEH methods and the IAT hooks (file/net
+  sinks, `CreateFileW`/`A`, `ws2_32!connect`) need the target's own address space,
+  so when the config requires them the engine injects its agent DLL
+  (`vmpx_instrument.dll`), which re-attaches in-process and runs the whole config;
+  the sink `log` files are the channel back. A `module` target binds in-process
+  directly. `needs_injection()` decides, and the plan prints it ahead of time.
 
 ## Soundness & safety discipline
 
@@ -126,19 +102,11 @@ Two independent axes, like the Themida lane's unpack/devirt split:
   is for malware analysis in isolated VMs, auditing software you own or are
   authorised to analyse, interoperability research, QA of your own product, and
   preservation — never to defeat licensing on software you have no right to.
-- **Labeled, not silent.** Every applied method is recorded as an action; a
-  method that could not be delivered (a signature that did not match, a pipe that
-  could not bind, a `to` host that would not resolve) is reported, not faked. A
-  cross-process config that needs the in-process mechanisms is delivered by
-  injecting the agent, and the injection itself is recorded. Branch choice is
-  decoded, not guessed: `auto`/`select`/`verdict` all run on the function's real
-  instructions, and `verdict`'s path-sensitive lifter returns `None` (reported,
-  not forced) when the CFG does not separate cleanly into authorized/unauthorized
-  returns, or when its bounded state budget trips. `shadow_source` is assembled at
-  attach time by the integer+SSE/AVX/x87 assembler; DNS-name
-  `connect` redirects resolve through the OS resolver (a local `getaddrinfo`, not
-  a network crate). The named-pipe IPC responder stops cleanly (overlapped
-  `ConnectNamedPipe` + a stop event), so it does not outlive the engine.
+- **Labeled, not silent.** Every applied method is recorded; anything that could
+  not be delivered (a signature miss, a pipe that won't bind, a host that won't
+  resolve) is reported, not faked. Branch choice is decoded, not guessed —
+  `verdict`'s path-sensitive lifter returns `None` when the CFG doesn't separate
+  cleanly, rather than forcing a wrong one.
 - **Observe before you steer.** The file and net sinks change nothing — they
   only record what the target opens and dials. A sink-only config (see
   `examples/sinks.vmpx`) is the read-only first pass before any patching.
@@ -147,21 +115,13 @@ Two independent axes, like the Themida lane's unpack/devirt split:
 
 ## Crates
 
-`vmpx-instrument-config` is the platform-agnostic front half — the `.vmpx`
-schema, a dependency-free YAML-subset parser, the address-expression resolver,
-and AOB patterns (fully unit-tested, no target needed). `vmpx-instrument-rt` is
-the Windows runtime layer — process/self memory, `VirtualProtect`, the VEH
-PAGE_GUARD/single-step dispatcher, a reusable IAT lookup/patch primitive, module
-enumeration, injection (raw Win32 FFI, so it opts out of the workspace
-`unsafe_code = forbid`). `vmpx-instrument` is the engine: the nine methods, the
-file/net sinks, the `CreateFileW`/`A` and `ws2_32!connect` hooks, the named-pipe
-IPC responder, the mock server, the raw-RSA re-signer, the event layer, and the
-iced-backed analysis/codegen — `disasm` (jcc enumeration + semantic selection),
-`cfg` (the verdict-branch CFG lifter), and `asm` (the `shadow_source` assembler).
-It builds both as a normal
-`lib` (linked by the CLI) and as a `cdylib` — the injectable agent
-(`vmpx_instrument.dll`) whose `DllMain` re-runs a config in-process. `vmpx
-instrument` is the front-end command.
-
-The engine finds the agent DLL beside the running executable (override with
-`VMPX_INSTRUMENT_AGENT`); a normal `cargo build` emits it next to `vmpx.exe`.
+- **`vmpx-instrument-config`** — platform-agnostic: the `.vmpx` schema, a
+  dependency-free YAML-subset parser, the address resolver, AOB patterns.
+- **`vmpx-instrument-rt`** — Windows primitives: process/self memory, the VEH
+  PAGE_GUARD dispatcher, a reusable IAT lookup/patch, module enumeration,
+  injection (raw Win32 FFI).
+- **`vmpx-instrument`** — the engine: nine methods, file/net sinks, the hooks and
+  named-pipe responder, the mock server, the raw-RSA re-signer, the event layer,
+  and the iced-backed `disasm`/`cfg`/`asm`. Builds as a `lib` and a `cdylib` (the
+  injectable agent `vmpx_instrument.dll`, found beside the exe or via
+  `VMPX_INSTRUMENT_AGENT`).

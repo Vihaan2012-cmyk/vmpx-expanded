@@ -64,26 +64,16 @@ flowchart TD
 | Lift a recovered VM CFG to native code and verify | ✅ back-end |
 | End-to-end devirtualization of a recovered VM function | ☐ frontier |
 
-SecureEngine is packed by an emulated `.boot` unpacker (which decrypts the real
-sections and fills a RWX `.winlice` region at run time), so the static VMProtect
-unpacker does not apply. Instead the lane **emulated-unpacks to the OEP inside the
-sandbox** — no native execution — then rebuilds a clean PE and censuses the
-`.winlice` VM entry stubs (the devirtualization targets). The emulated unpack is
-**validated byte-exact against a native dump** of the same binary.
-
-What the recovery lane does today:
-
-- **Detect** SecureEngine and pick the emulated-unpack method automatically.
-- **Unpack to OEP** faithfully (the in-memory image matches a native run), with a
-  library of SecureEngine runtime shims (SID/ACL/token/elevation, locale, thread,
-  registry, device, MAC) so init reaches the OEP without fail-closing.
-- **Rebuild** a clean PE + flat mapped image, and **census** the VM entry stubs.
+SecureEngine is packed by an emulated `.boot` unpacker (no static lzma unpack), so
+the lane emulated-unpacks to the OEP in the sandbox — validated byte-exact against
+a native dump — then rebuilds a clean PE and censuses the `.winlice` VM entry
+stubs. Runtime shims (SID/ACL/token, locale, thread, registry, device, MAC) let
+init reach the OEP without fail-closing.
 
 The Oreans VM is the same *class* as VMProtect's (handler-table dispatch with a
 VIP/VSP/key/context), so it reuses the structural VM discovery, the semantic
-symbolic decode (`--symex`), the `Expr` simplifier, and the SMT gate — the
-reversible key/VIP mutations cancel under simplification exactly as VMProtect's
-do. Full devirtualization of the recovered VM functions is the active frontier.
+symbolic decode (`--symex`), the `Expr` simplifier, and the SMT gate. Full
+devirtualization of the recovered VM functions is the active frontier.
 
 ## Settings that silently change the result
 

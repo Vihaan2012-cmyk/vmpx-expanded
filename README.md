@@ -87,12 +87,6 @@ per-function output.
 | Report each entry with the assumptions it rests on — or none (*proven*) | ✅ |
 | Prove the rebuilt code equivalent to the original at the PE level | ☐ planned |
 
-Entries are reported in honest tiers, never one pass/fail number: **N1**
-(every path reaches a VM exit under labeled assumptions), **N2** (N1 with an
-*empty* assumption set — proven), **N3** (bit-exact against a ground-truth build
-via the SMT gate). Single-detonation / unproven completions are counted
-separately, never folded into N2.
-
 ## Soundness
 
 - **Fail closed** — every step refuses rather than guesses; a stall is recorded
@@ -105,6 +99,40 @@ separately, never folded into N2.
   *fully verified*.
 - **Honest widening** — generalization widens to an explicit unknown, surfacing as
   a downstream refusal instead of a convenient value.
+
+## Capabilities
+
+Recovery is reported in **honest tiers**, never a single pass/fail — every
+completed function is labeled with the assumptions its recovery depended on:
+
+- **N1 — CFG-complete:** every path through the virtualized function reaches a VM
+  exit, under any labeled assumption.
+- **N2 — proven:** N1 with an *empty* assumption set.
+- **N3 — proven-equivalent:** bit-exact against a ground-truth build via the SMT
+  equivalence gate (`diff-original`).
+- **Experimental / observed tiers:** completions that depend on a single
+  detonation (observed branch targets, recursion depths, globals) or on an
+  unproven assumption; counted and labeled separately, never folded into N2.
+
+What the engine recovers from a VMProtect-protected image:
+
+- **VM handler discovery and dispatch-codec recovery** — the per-handler
+  bytecode-fetch / key-schedule, recovered structurally (never guessed).
+- **Symbolic VM execution** with cross-profile transitions, nested VM entries
+  (`pushfq`- and `push`-led re-entry stubs), and cut-point **loop segmentation**
+  for input-dependent loops.
+- **VM↔native SSE/FP chains** — VMProtect runs floating-point natively around the
+  integer VM; the lifter follows the VM→native→VM hand-off and models Win64 calls.
+- **Anti-analysis, handled soundly (not just detected):** CPUID / RDTSC /
+  timestamp and PEB/TEB/API-return environment gates are resolved by *both-target
+  over-approximation* (no path dropped, no guard rewritten); the init-time rewrite
+  of declared-read-only `.vmp` pages is handled by a volatility veto plus post-init
+  **snapshot serving**.
+- **Ground-truth differential (`diff-original`):** a function recovered from the
+  protected binary is compared, path by path, against the same function lifted from
+  an unprotected build, and proven bit-exact under an explicit calling-convention
+  policy — a false *proven* is treated as catastrophic, so the gate fails closed on
+  any doubt.
 
 ## Commands
 
