@@ -22,6 +22,9 @@ members = [
     "crates/vmpx-demutate",
     "crates/vmpx-decompile",
     "crates/vmpx-nativedump",
+    "crates/vmpx-instrument-config",
+    "crates/vmpx-instrument-rt",
+    "crates/vmpx-instrument",
 ]
 
 [workspace.package]
@@ -39,6 +42,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 lzma-rs = "0.3"
 iced-x86 = "1.21"
+num-bigint = "0.4"
 
 # Faster dev/test builds: drop debuginfo for deps entirely (we never debug into
 # egui/iced-x86/etc.) and keep only line tables for our own crates.

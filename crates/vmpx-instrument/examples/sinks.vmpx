@@ -1,0 +1,17 @@
+# Observability-only config: no patching, just the file and net sinks.
+# Attaching cross-process (process:/pid:/window:) makes the engine inject its
+# agent so the hooks run inside the target; the sink `log` files are the channel.
+target:
+  process: "protected.exe"
+
+# File sink — record every path the target opens (CreateFileW/A).
+data:
+  sink:
+    log: "out/file_opens.log"
+    # filter: "config"   # optional case-insensitive substring filter
+
+# Net sink — record every outbound connection (ws2_32!connect).
+comms:
+  network:
+    sink:
+      log: "out/connects.log"

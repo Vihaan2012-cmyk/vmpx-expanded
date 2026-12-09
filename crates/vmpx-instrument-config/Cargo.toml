@@ -1,0 +1,15 @@
+[package]
+name = "vmpx-instrument-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Declarative .vmpx runtime-instrumentation config: schema, YAML parser, and the address-expression resolver (module+RVA, deref chains, AOB scans). Platform-agnostic, no unsafe."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

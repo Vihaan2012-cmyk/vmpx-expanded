@@ -31,6 +31,8 @@ vmpx-vmlift = { path = "../vmpx-vmlift" }
 vmpx-verify = { path = "../vmpx-verify" }
 vmpx-mutation = { path = "../vmpx-mutation" }
 vmpx-decompile = { path = "../vmpx-decompile" }
+vmpx-instrument = { path = "../vmpx-instrument" }
+vmpx-instrument-config = { path = "../vmpx-instrument-config" }
 
 [features]
 smt-z3 = ["vmpx-verify/smt-z3"]

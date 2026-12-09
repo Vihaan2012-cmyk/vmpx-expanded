@@ -48,6 +48,7 @@ mod diff_original;
 mod equiv_gate;
 mod generic_unpack;
 mod input_closed_functions;
+mod instrument_cmd;
 mod logkit;
 mod native_chain;
 mod native_exec;
@@ -424,6 +425,25 @@ enum Command {
         target: PathBuf,
         /// Output mapped-image dump.
         out: PathBuf,
+    },
+    /// Runtime instrumentation driven by a declarative `.vmpx` config (the nine
+    /// dynamic methods: verdict override, input spoofing, key substitution,
+    /// branch redirection, native callback, RIP redirect, data substitution,
+    /// comms interception, memory-overwrite engine). Without `--apply` this only
+    /// parses the config and prints the plan — it attaches to nothing and runs
+    /// nothing. `--apply` attaches to the target and applies the methods
+    /// (Windows; DANGEROUS — it writes to and intercepts a live process you must
+    /// have authorization to analyse).
+    Instrument {
+        /// Path to the `.vmpx` configuration.
+        config: PathBuf,
+        /// Attach to the target and apply the methods (default is plan-only).
+        #[arg(long)]
+        apply: bool,
+        /// With `--apply`, keep servicing polling triggers for this many seconds
+        /// (0 = apply once and return).
+        #[arg(long, default_value_t = 0)]
+        run_secs: u64,
     },
     /// Research-only structural comparison; never used as recovery input.
     Compare {
@@ -1663,6 +1683,11 @@ fn main() -> Result<()> {
         })
         .map_err(|error| anyhow::anyhow!(error))?,
         Command::NativeDump { target, out } => native_exec::run_native_dump(&target, &out)?,
+        Command::Instrument {
+            config,
+            apply,
+            run_secs,
+        } => instrument_cmd::run(&config, apply, run_secs)?,
         Command::Verify { input, json } => {
             let (data, report) = inspect(&input)?;
             let digest = sha256(&data);

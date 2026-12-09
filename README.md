@@ -13,6 +13,7 @@
 <p align="center">
   <b>vmpx-expanded</b> &nbsp;·&nbsp;
   <a href="themida-expanded.md">Themida Expanded</a> &nbsp;·&nbsp;
+  <a href="instrument-expanded.md">vmprotect-instrumented</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contributing</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -271,6 +272,26 @@ VM entry stubs, and devirtualize the Oreans VM.
 **→ See [themida-expanded.md](themida-expanded.md)** for the pipeline flowchart,
 the status table, and the SecureEngine settings.
 
+## vmprotect-instrumented
+
+Where the static lane recovers *what* a protected function does without running
+it, the **dynamic** lane — **vmprotect-instrumented** — acts on a running target, using the recovered struct
+layouts, RVAs and branch map to force a verdict, spoof an input through the
+target's own verified code, swap a key, flip a branch, route a function through a
+devirtualized shadow copy, serve plaintext data, or answer a license server
+locally. It is driven by a single declarative `.vmpx` config of nine composable
+methods, applied via a transient PAGE_GUARD + VEH mechanism that never modifies
+code bytes (so CRC integrity checks still pass).
+
+```bash
+vmpx instrument config.vmpx            # plan only — attaches to nothing, runs nothing
+vmpx instrument config.vmpx --apply    # attach + apply (Windows; DANGEROUS, explicit opt-in)
+```
+
+**→ See [instrument-expanded.md](instrument-expanded.md)** for the method table,
+the config-driven flowchart, the static↔dynamic / in-process↔cross-process axes,
+and the safety discipline.
+
 ## Crates
 
 `vmpx-pe`, `vmpx-disasm`, `vmpx-detect`, `vmpx-unpack` cover the file and
@@ -279,7 +300,10 @@ symbolic execution and CFG recovery; `vmpx-vmlift` lifts a recovered CFG to IR;
 `vmpx-decompile` raises IR to C; `vmpx-verify` and `vmpx-solvers` provide the
 equivalence machinery; `vmpx-mutation`, `vmpx-demutate` and `vmpx-tournament`
 address native mutation; `vmpx-rebuild`, `vmpx-recompile` and `vmpx-emulate`
-cover image emission and contained emulation. `vmpx-cli` is the front end.
+cover image emission and contained emulation. `vmpx-instrument-config`,
+`vmpx-instrument-rt` and `vmpx-instrument` are the runtime-instrumentation lane
+(the `.vmpx` schema/resolver, the Windows VEH/memory primitives, and the nine-method
+engine). `vmpx-cli` is the front end.
 
 ## Design documents
 

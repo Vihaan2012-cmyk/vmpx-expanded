@@ -1,0 +1,10 @@
+# Minimal verdict-override config: pin one authorization byte.
+# Resolve the manager pointer, follow it, and pin the verdict field to 1.
+target:
+  module: "protected.dll"
+
+memory:
+  writes:
+    - address: "module + 0x1A2B3C -> deref + 0x100"
+      value: { type: u8, data: 1 }
+      trigger: immediate

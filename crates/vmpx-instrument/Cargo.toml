@@ -1,0 +1,36 @@
+[package]
+name = "vmpx-instrument"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Runtime instrumentation engine for VM-obfuscated binaries: the nine methods (verdict override, input spoofing, key substitution, branch redirection, native callback, RIP redirect, data substitution, comms interception, memory-overwrite engine) driven by a .vmpx config, with an event/automation layer. Dynamic counterpart to the static devirt lane."
+
+# `lib` so the CLI links it as a normal crate; `cdylib` so it also builds the
+# injectable agent DLL (vmpx_instrument.dll) the engine drops into a cross-process
+# target to run the in-process VEH methods and sinks.
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+vmpx-instrument-config = { path = "../vmpx-instrument-config" }
+vmpx-instrument-rt = { path = "../vmpx-instrument-rt" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+sha2 = { workspace = true }
+num-bigint = { workspace = true }
+# Decoder for `auto` branch-site detection; code_asm assembler for runtime
+# `shadow_source` compilation. Cached in the offline registry.
+iced-x86 = { workspace = true, features = ["code_asm"] }
+
+# The native-callback trampoline and the CreateFileW IAT hook need Win32 FFI /
+# transmute (the hook closes over this crate's FileResolver, so it cannot live in
+# the rt crate), so this crate opts out of the workspace-wide unsafe_code=forbid.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
