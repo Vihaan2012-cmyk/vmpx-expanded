@@ -51,6 +51,7 @@ struct Ctx<'a> {
     inputs: Vec<ExpressionInput>,
     /// Phi name -> its persistent spill slot, in declaration order.
     phi_slots: Vec<(String, SpillSlot)>,
+    all_phi_slots: BTreeMap<String, SpillSlot>,
     /// Output register -> its result slot, written by whichever exit runs.
     result_slots: BTreeMap<X64NativeRegister, SpillSlot>,
     /// Base of the small "park" region: transient slots that hold a value across
@@ -126,7 +127,26 @@ impl Ctx<'_> {
             RNode::Fork { selector, arms, .. } => self.emit_fork(selector, arms),
             RNode::Exit(exit) => self.emit_exit(exit),
             RNode::BackEdge { next } => self.emit_back_edge(next),
-            RNode::Loop { .. } => Err("nested loop not yet supported".to_owned()),
+            RNode::Loop { phis, body, .. } => {
+                let mut loop_phi_slots = Vec::with_capacity(phis.len());
+                for phi in phis {
+                    let slot = *self
+                        .all_phi_slots
+                        .get(&phi.name)
+                        .ok_or_else(|| format!("missing slot for loop phi {}", phi.name))?;
+                    let value = self.lower(&phi.init)?;
+                    self.operations.push(Operation::SpillStore { slot, source: value });
+                    loop_phi_slots.push((phi.name.clone(), slot));
+                }
+                let loop_header = self.fresh_label();
+                self.operations.push(Operation::Label(loop_header));
+                let prev_header = self.header;
+                let prev_phis = std::mem::replace(&mut self.phi_slots, loop_phi_slots);
+                let res = self.emit(body);
+                self.header = prev_header;
+                self.phi_slots = prev_phis;
+                res
+            }
             RNode::Dead(_) => {
                 // An arm the roller proved cannot reach a function exit (it spins
                 // on a repeated block). It must never run on a live path; emit a
@@ -315,6 +335,24 @@ fn is_entry_value(expr: &Expr, register: &X64NativeRegister) -> bool {
     }
 }
 
+fn collect_loop_phis(node: &RNode, out: &mut Vec<(String, BitWidth)>) {
+    match node {
+        RNode::Stores { next, .. } => collect_loop_phis(next, out),
+        RNode::Fork { arms, .. } => {
+            for (_, arm) in arms {
+                collect_loop_phis(arm, out);
+            }
+        }
+        RNode::Loop { phis, body, .. } => {
+            for phi in phis {
+                out.push((phi.name.clone(), phi.width));
+            }
+            collect_loop_phis(body, out);
+        }
+        RNode::Exit(_) | RNode::BackEdge { .. } | RNode::Dead(_) => {}
+    }
+}
+
 /// Collect every output register any exit in the tree writes.
 fn collect_exit_registers(node: &RNode, out: &mut BTreeMap<X64NativeRegister, ()>) {
     match node {
@@ -464,12 +502,30 @@ pub fn build_control_flow_function(
         ));
     }
     let mut phi_slots: Vec<(String, SpillSlot)> = Vec::new();
-    for (index, phi) in phis.iter().enumerate() {
-        let slot = SpillSlot(input_count + u16::try_from(index).unwrap_or(0));
-        inputs.push(ExpressionInput::slot(phi.name.clone(), phi.width, slot));
-        phi_slots.push((phi.name.clone(), slot));
+    let mut all_phi_slots: BTreeMap<String, SpillSlot> = BTreeMap::new();
+    let mut all_phis: Vec<(String, vmpx_vm::BitWidth)> = Vec::new();
+    if matches!(cursor, RNode::Loop { .. }) {
+        // Top-level loop phis are placed first; any nested loops follow.
+        for phi in phis {
+            all_phis.push((phi.name.clone(), phi.width));
+        }
+        if let RNode::Loop { body: top_body, .. } = cursor {
+            collect_loop_phis(top_body, &mut all_phis);
+        }
+    } else {
+        collect_loop_phis(cursor, &mut all_phis);
     }
-    let phi_count = u16::try_from(phis.len()).map_err(|_| "too many phis".to_owned())?;
+    for (index, (name, width)) in all_phis.iter().enumerate() {
+        let slot = SpillSlot(input_count + u16::try_from(index).unwrap_or(0));
+        inputs.push(ExpressionInput::slot(name.clone(), *width, slot));
+        all_phi_slots.insert(name.clone(), slot);
+    }
+    for phi in phis {
+        if let Some(&slot) = all_phi_slots.get(&phi.name) {
+            phi_slots.push((phi.name.clone(), slot));
+        }
+    }
+    let phi_count = u16::try_from(all_phis.len()).map_err(|_| "too many phis".to_owned())?;
 
     let mut result_registers = BTreeMap::new();
     collect_exit_registers(cursor, &mut result_registers);
@@ -550,6 +606,7 @@ pub fn build_control_flow_function(
         config,
         inputs,
         phi_slots,
+        all_phi_slots,
         result_slots,
         park_base,
         shared_end,
