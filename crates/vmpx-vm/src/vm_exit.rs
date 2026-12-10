@@ -964,6 +964,84 @@ fn analyze_vm_exit_semantic(
                         _ => ExitVal::Unknown,
                     };
                     write_reg(&mut regs, dst, out);
+                } else if ins.op0_kind() == OpKind::Memory
+                    && let Some(ExitVal::VspOffset(off)) = eval_ea(&regs, ins)
+                    && let ExitVal::Const(cnt) =
+                        read_op(&regs, &stack_slots, &stack_bytes, ins, 1, decoded.rva)
+                {
+                    let sz = ins.memory_size().size();
+                    let bits = u32::try_from(sz * 8).unwrap_or(64);
+                    let m = exit_reg_mask(sz);
+                    let n = (cnt as u32) & if bits == 64 { 63 } else { 31 };
+                    let cur = read_stack(&stack_slots, &stack_bytes, off, sz, decoded.rva);
+                    if let ExitVal::Const(a) = cur {
+                        let a = a & m;
+                        let msb = 1_u64 << (bits - 1);
+                        let res = match ins.mnemonic() {
+                            Mnemonic::Shl | Mnemonic::Sal => {
+                                if n > 0 && n <= bits {
+                                    cf = ((a >> (bits - n)) & 1) != 0;
+                                }
+                                (a << n) & m
+                            }
+                            Mnemonic::Shr => {
+                                if n > 0 && n <= bits {
+                                    cf = ((a >> (n - 1)) & 1) != 0;
+                                }
+                                a >> n
+                            }
+                            Mnemonic::Sar => {
+                                if n > 0 && n <= bits {
+                                    cf = ((exit_sext(a, sz) as i64 >> (n - 1)) & 1) != 0;
+                                }
+                                ((exit_sext(a, sz) as i64) >> n) as u64 & m
+                            }
+                            Mnemonic::Rol => {
+                                let r = match bits {
+                                    8 => u64::from((a as u8).rotate_left(n)),
+                                    16 => u64::from((a as u16).rotate_left(n)),
+                                    32 => u64::from((a as u32).rotate_left(n)),
+                                    _ => a.rotate_left(n),
+                                };
+                                if n > 0 {
+                                    cf = (r & 1) != 0;
+                                }
+                                r
+                            }
+                            Mnemonic::Ror => {
+                                let r = match bits {
+                                    8 => u64::from((a as u8).rotate_right(n)),
+                                    16 => u64::from((a as u16).rotate_right(n)),
+                                    32 => u64::from((a as u32).rotate_right(n)),
+                                    _ => a.rotate_right(n),
+                                };
+                                if n > 0 {
+                                    cf = (r & msb) != 0;
+                                }
+                                r
+                            }
+                            _ => 0,
+                        };
+                        write_stack(&mut stack_slots, &mut stack_bytes, off, sz, ExitVal::Const(res));
+                    } else if matches!(ins.mnemonic(), Mnemonic::Shl | Mnemonic::Sal) && n > 0 && n < 8 {
+                        let old: Vec<Option<u8>> = (0..sz)
+                            .map(|b| stack_bytes.get(&off.wrapping_add(b as i64)).copied())
+                            .collect();
+                        write_stack(&mut stack_slots, &mut stack_bytes, off, sz, ExitVal::Unknown);
+                        if let Some(b0) = old.first().and_then(|v| *v) {
+                            stack_bytes.insert(off, (b0 << n) & 0xff);
+                        }
+                        for i in 1..sz {
+                            if let (Some(hi), Some(lo)) = (old[i], old[i - 1]) {
+                                stack_bytes.insert(
+                                    off.wrapping_add(i as i64),
+                                    ((hi << n) | (lo >> (8 - n))) & 0xff,
+                                );
+                            }
+                        }
+                    } else {
+                        write_stack(&mut stack_slots, &mut stack_bytes, off, sz, ExitVal::Unknown);
+                    }
                 }
             }
             Mnemonic::Cmovae | Mnemonic::Cmovb => {

@@ -332,12 +332,16 @@ pub(crate) fn build_one_function(
             };
             vmpx_vmlift::roll_decoded_cfg_with_nested(input, Some(&resolver), 200_000)
         })??;
-    if _phase {
-        eprintln!("[phase {rva:#x}] roll={}ms", _t0.elapsed().as_millis());
-    }
     let mut has_loop = false;
     let mut paths = Vec::new();
     collect_legit_paths(&rolled.root, &mut Vec::new(), &mut has_loop, &mut paths);
+    if _phase {
+        eprintln!(
+            "[phase {rva:#x}] roll={}ms has_loop={has_loop} paths={}",
+            _t0.elapsed().as_millis(),
+            paths.len()
+        );
+    }
     if !has_loop && paths.is_empty() {
         return Err("no exit path (all nested, dead, or loop)".to_owned());
     }
@@ -381,6 +385,9 @@ pub(crate) fn build_one_function(
         // once its accumulator is bound to its constant init -- preferred, because
         // it reuses the proven flat emitter and leaves no runtime table read.
         if let Some((registers, effects)) = try_fold_loop_to_constant(&rolled.root, &loop_fold) {
+            if _phase {
+                eprintln!("[phase {rva:#x}] try_fold_loop_to_constant hit!");
+            }
             let config = ReplacementConfig {
                 inputs: replacement_inputs(),
                 max_expression_nodes: 400_000,
@@ -516,6 +523,13 @@ pub(crate) fn build_one_function(
         .iter()
         .filter(|path| path.region == region_only)
         .collect();
+    if _phase {
+        eprintln!(
+            "[phase {rva:#x}] folded_paths={} region_only={region_only} chosen={}",
+            folded_paths.len(),
+            chosen.len()
+        );
+    }
     let first = chosen[0];
     if chosen.iter().any(|path| {
         path.registers != first.registers

@@ -412,7 +412,7 @@ pub fn concretize_with_immutable_image(
         if name.starts_with("memory_load_epoch_")
             && let [address] = arguments
             && let Some(address) = constant(address)
-            && let Some(value) = read_image_value(pe, address, width)
+            && let Some(value) = read_readonly_image_value(pe, address, width)
         {
             resolved_intrinsics = resolved_intrinsics.saturating_add(1);
             return Some(Expr::constant(width, value));
