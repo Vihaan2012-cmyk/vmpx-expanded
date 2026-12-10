@@ -9,7 +9,7 @@ use crate::{
     BytecodeDirection, HandlerRegisterRoles, KeyedTransformCodec, NativeBackwardSlice,
     TransformChain,
     dispatch_extract::{
-        canonical, immediate_transform, instruction_writes_value, is_active, is_source_load,
+        canonical, instruction_writes_value, is_active, is_source_load,
         key_operation, recover_key_updates, same_register_value, signed_immediate,
         source_load_width, vip_self_offset_delta, writes_register,
     },
@@ -218,30 +218,114 @@ fn reads_register_value(
 
 /// Keyless operand: a raw `mov`/`movzx` of `[vip]` whose register is never
 /// written before its first consumer and whose VIP advance equals its width.
+fn register_is_zero_before(
+    prefix: &[&vmpx_disasm::DecodedInstruction],
+    register: iced_x86::Register,
+) -> bool {
+    let target = canonical(register);
+    let mut const_regs: BTreeMap<iced_x86::Register, u64> = BTreeMap::new();
+    let mut factory = InstructionInfoFactory::new();
+    for decoded in prefix {
+        let instruction = &decoded.instruction;
+        match instruction.mnemonic() {
+            Mnemonic::Mov
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register().size() >= 4 =>
+            {
+                if let Some(imm) = signed_immediate(instruction, 1) {
+                    let val = if instruction.op0_register().size() == 4 {
+                        u64::from(u32::try_from(imm.cast_unsigned() & u64::from(u32::MAX)).unwrap_or(0))
+                    } else {
+                        imm.cast_unsigned()
+                    };
+                    const_regs.insert(canonical(instruction.op0_register()), val);
+                    continue;
+                }
+            }
+            Mnemonic::Bswap
+                if instruction.op0_kind() == OpKind::Register
+                    && let Some(&val) = const_regs.get(&canonical(instruction.op0_register())) =>
+            {
+                let swapped = if instruction.op0_register().size() == 4 {
+                    u64::from((val as u32).swap_bytes())
+                } else {
+                    val.swap_bytes()
+                };
+                const_regs.insert(canonical(instruction.op0_register()), swapped);
+                continue;
+            }
+            Mnemonic::Cdqe => {
+                if let Some(&val) = const_regs.get(&iced_x86::Register::RAX) {
+                    const_regs.insert(iced_x86::Register::RAX, ((val as u32) as i32) as i64 as u64);
+                } else {
+                    const_regs.remove(&iced_x86::Register::RAX);
+                }
+                continue;
+            }
+            Mnemonic::Xor | Mnemonic::Sub
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op0_register() == instruction.op1_register()
+                    && instruction.op0_register().size() >= 4 =>
+            {
+                const_regs.insert(canonical(instruction.op0_register()), 0);
+                continue;
+            }
+            _ => {}
+        }
+        for used in factory.info(instruction).used_registers() {
+            if matches!(
+                used.access(),
+                iced_x86::OpAccess::Write
+                    | iced_x86::OpAccess::CondWrite
+                    | iced_x86::OpAccess::ReadWrite
+                    | iced_x86::OpAccess::ReadCondWrite
+            ) {
+                const_regs.remove(&canonical(used.register()));
+            }
+        }
+    }
+    const_regs.get(&target) == Some(&0)
+}
+
 fn attempt_keyless_operand(
     active: &[&vmpx_disasm::DecodedInstruction],
     roles: HandlerRegisterRoles,
     direction: BytecodeDirection,
     mut vip_delta: i64,
+    zeroed_before_source: bool,
+    facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> Result<KeyedOperandCodecCandidate, String> {
     let source = active
         .first()
         .copied()
         .ok_or_else(|| "empty VIP-load interval".to_owned())?;
-    if !matches!(
-        source.instruction.mnemonic(),
-        Mnemonic::Mov | Mnemonic::Movzx
-    ) {
+    let zero_accum = zeroed_before_source
+        && (matches!(
+            source.instruction.mnemonic(),
+            Mnemonic::Add | Mnemonic::Xor | Mnemonic::Or
+        ) || (source.instruction.mnemonic() == Mnemonic::Adc
+            && facts.known_cf.get(&source.rva) == Some(&false)));
+    if !zero_accum
+        && !matches!(
+            source.instruction.mnemonic(),
+            Mnemonic::Mov | Mnemonic::Movzx
+        )
+    {
         return Err("keyless operand load is not a raw mov/movzx".to_owned());
     }
     let destination = source.instruction.op0_register();
     let width = source_load_width(&source.instruction)
         .ok_or_else(|| "unsupported operand width".to_owned())?;
-    let full_register_value_proven = match source.instruction.mnemonic() {
-        Mnemonic::Movzx => destination.size() >= 4,
-        _ => {
-            destination.size() == 8 && width == crate::BitWidth::W64
-                || destination.size() == 4 && width == crate::BitWidth::W32
+    let full_register_value_proven = if zero_accum {
+        true
+    } else {
+        match source.instruction.mnemonic() {
+            Mnemonic::Movzx => destination.size() >= 4,
+            _ => {
+                destination.size() == 8 && width == crate::BitWidth::W64
+                    || destination.size() == 4 && width == crate::BitWidth::W32
+            }
         }
     };
     let mut factory = InstructionInfoFactory::new();
@@ -250,24 +334,19 @@ fn attempt_keyless_operand(
         let instruction = &decoded.instruction;
         if instruction.op0_kind() == OpKind::Register
             && canonical(instruction.op0_register()) == canonical(roles.vip)
-            && matches!(
-                instruction.mnemonic(),
-                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec
+            && let Some(delta) = crate::dispatch_extract::vip_advance_delta(
+                instruction,
+                roles.vip,
+                facts.known_cf.get(&decoded.rva).copied(),
+                facts.known_regs_before.get(&decoded.rva),
             )
         {
             if instruction.op0_register().size() != 8 {
                 return Err("VIP adjustment is not a full-width write".to_owned());
             }
-            let delta = match instruction.mnemonic() {
-                Mnemonic::Inc | Mnemonic::Dec => 1,
-                _ => signed_immediate(instruction, 1)
-                    .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?,
-            };
-            vip_delta = match instruction.mnemonic() {
-                Mnemonic::Add | Mnemonic::Inc => vip_delta.checked_add(delta),
-                _ => vip_delta.checked_sub(delta),
-            }
-            .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
@@ -335,6 +414,8 @@ fn attempt_operand(
     roles: HandlerRegisterRoles,
     direction: BytecodeDirection,
     mut vip_delta: i64,
+    zeroed_before_source: bool,
+    facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> Result<KeyedOperandCodecCandidate, String> {
     let source = active
         .first()
@@ -362,13 +443,31 @@ fn attempt_operand(
     let mut transforms = Vec::new();
     let mut last_transform_index = None;
     let mut factory = InstructionInfoFactory::new();
-    let mut full_register_value_proven = match source.instruction.mnemonic() {
-        Mnemonic::Movzx => destination.size() >= 4,
-        Mnemonic::Mov => {
-            destination.size() == 8 && width == crate::BitWidth::W64
-                || destination.size() == 4 && width == crate::BitWidth::W32
+    let zero_accum = zeroed_before_source
+        && (matches!(
+            source.instruction.mnemonic(),
+            Mnemonic::Add | Mnemonic::Xor | Mnemonic::Or
+        ) || (source.instruction.mnemonic() == Mnemonic::Adc
+            && facts.known_cf.get(&source.rva) == Some(&false)));
+    if !zero_accum
+        && matches!(
+            source.instruction.mnemonic(),
+            Mnemonic::Add | Mnemonic::Xor | Mnemonic::Or
+        )
+    {
+        return Err("mutated operand load destination is not proven zero".to_owned());
+    }
+    let mut full_register_value_proven = if zero_accum {
+        true
+    } else {
+        match source.instruction.mnemonic() {
+            Mnemonic::Movzx => destination.size() >= 4,
+            Mnemonic::Mov => {
+                destination.size() == 8 && width == crate::BitWidth::W64
+                    || destination.size() == 4 && width == crate::BitWidth::W32
+            }
+            _ => false,
         }
-        _ => false,
     };
 
     for (index, decoded) in active.iter().enumerate().take(update_index + 1).skip(1) {
@@ -376,25 +475,19 @@ fn attempt_operand(
         if direction == BytecodeDirection::Ascending
             && instruction.op0_kind() == OpKind::Register
             && canonical(instruction.op0_register()) == canonical(roles.vip)
-            && matches!(
-                instruction.mnemonic(),
-                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Inc | Mnemonic::Dec
+            && let Some(delta) = crate::dispatch_extract::vip_advance_delta(
+                instruction,
+                roles.vip,
+                facts.known_cf.get(&decoded.rva).copied(),
+                facts.known_regs_before.get(&decoded.rva),
             )
         {
             if instruction.op0_register().size() != 8 {
                 return Err("VIP adjustment is not a full-width write".to_owned());
             }
-            let delta = match instruction.mnemonic() {
-                Mnemonic::Inc | Mnemonic::Dec => 1,
-                _ => signed_immediate(instruction, 1)
-                    .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?,
-            };
-            vip_delta = match instruction.mnemonic() {
-                Mnemonic::Add | Mnemonic::Inc => vip_delta.checked_add(delta),
-                Mnemonic::Sub | Mnemonic::Dec => vip_delta.checked_sub(delta),
-                _ => unreachable!(),
-            }
-            .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
@@ -422,8 +515,13 @@ fn attempt_operand(
                 input_key_index = Some(index);
                 continue;
             }
-            let transform = immediate_transform(instruction, width)
-                .ok_or_else(|| format!("unsupported operand-register write at {}", decoded.rva))?;
+            let transform = crate::dispatch_extract::immediate_transform_with_facts(
+                instruction,
+                width,
+                facts.known_cf.get(&decoded.rva).copied(),
+                facts.known_regs_before.get(&decoded.rva),
+            )
+            .ok_or_else(|| format!("unsupported operand-register write at {}", decoded.rva))?;
             transforms.push(transform);
             last_transform_index = Some(index);
         }
@@ -493,17 +591,17 @@ fn attempt_operand(
             ));
         }
         if first_consumer.is_none()
+            && reads_register_value(&mut factory, instruction, destination, width)
+        {
+            first_consumer = Some(decoded.rva);
+        }
+        if first_consumer.is_none()
             && instruction_writes_value(&mut factory, instruction, destination, width)
         {
             return Err(format!(
                 "decoded operand is overwritten before its first consumer at {}",
                 decoded.rva
             ));
-        }
-        if first_consumer.is_none()
-            && reads_register_value(&mut factory, instruction, destination, width)
-        {
-            first_consumer = Some(decoded.rva);
         }
     }
     Ok(KeyedOperandCodecCandidate {
@@ -573,6 +671,26 @@ pub fn extract_operand_codecs_mode(
     dispatch_sources: &BTreeSet<Rva>,
     direction: BytecodeDirection,
     keyless: bool,
+) -> KeyedOperandCodecReport {
+    extract_operand_codecs_with_facts(
+        trace,
+        slice,
+        roles,
+        dispatch_sources,
+        direction,
+        keyless,
+        &crate::semantic_bootstrap::TraceSemanticFacts::default(),
+    )
+}
+
+pub(crate) fn extract_operand_codecs_with_facts(
+    trace: &DirectJumpTrace,
+    slice: &NativeBackwardSlice,
+    roles: HandlerRegisterRoles,
+    dispatch_sources: &BTreeSet<Rva>,
+    direction: BytecodeDirection,
+    keyless: bool,
+    facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> KeyedOperandCodecReport {
     let dispositions: BTreeMap<_, _> = slice
         .instructions
@@ -660,7 +778,12 @@ pub fn extract_operand_codecs_mode(
             {
                 continue;
             }
-            let Some(delta) = vip_self_offset_delta(&decoded.instruction, roles.vip) else {
+            let Some(delta) = crate::dispatch_extract::vip_advance_delta(
+                &decoded.instruction,
+                roles.vip,
+                facts.known_cf.get(&decoded.rva).copied(),
+                facts.known_regs_before.get(&decoded.rva),
+            ) else {
                 prefix_error = Some(format!(
                     "{} VIP has an unmodelled pre-source write at {}",
                     if direction == BytecodeDirection::Descending {
@@ -691,10 +814,36 @@ pub fn extract_operand_codecs_mode(
                     .is_some_and(is_active)
             })
             .collect();
+        let zeroed_before_source = facts
+            .known_regs_before
+            .get(&source.rva)
+            .and_then(|regs| {
+                regs.get(&canonical(source.instruction.op0_register()))
+                    .copied()
+            })
+            == Some(0)
+            || register_is_zero_before(
+                &decoded[..source_index],
+                source.instruction.op0_register(),
+            );
         let attempt = if keyless {
-            attempt_keyless_operand(&active, roles, direction, prefix_vip_delta)
+            attempt_keyless_operand(
+                &active,
+                roles,
+                direction,
+                prefix_vip_delta,
+                zeroed_before_source,
+                facts,
+            )
         } else {
-            attempt_operand(&active, roles, direction, prefix_vip_delta)
+            attempt_operand(
+                &active,
+                roles,
+                direction,
+                prefix_vip_delta,
+                zeroed_before_source,
+                facts,
+            )
         };
         match attempt {
             Ok(candidate) => candidates.push(candidate),
@@ -767,6 +916,8 @@ mod tests {
             },
             BytecodeDirection::Ascending,
             0,
+            false,
+            &crate::semantic_bootstrap::TraceSemanticFacts::default(),
         )
         .expect("assembled codec must be recovered");
 
@@ -848,6 +999,8 @@ mod tests {
             },
             BytecodeDirection::Ascending,
             0,
+            false,
+            &crate::semantic_bootstrap::TraceSemanticFacts::default(),
         )
         .expect_err("overwritten decoded operands must be rejected");
 
@@ -898,6 +1051,8 @@ mod tests {
                     },
                     BytecodeDirection::Ascending,
                     0,
+                    false,
+                    &crate::semantic_bootstrap::TraceSemanticFacts::default(),
                 )
                 .is_err()
             );
@@ -941,6 +1096,8 @@ mod tests {
             },
             BytecodeDirection::Ascending,
             0,
+            false,
+            &crate::semantic_bootstrap::TraceSemanticFacts::default(),
         )
         .expect_err("late VIP changes must invalidate the operand interval");
 
@@ -988,6 +1145,8 @@ mod tests {
             },
             BytecodeDirection::Ascending,
             0,
+            false,
+            &crate::semantic_bootstrap::TraceSemanticFacts::default(),
         )
         .expect("low-byte codec remains valid as a byte value");
 
@@ -1107,6 +1266,8 @@ mod tests {
             },
             BytecodeDirection::Ascending,
             0,
+            false,
+            &crate::semantic_bootstrap::TraceSemanticFacts::default(),
         )
     }
 

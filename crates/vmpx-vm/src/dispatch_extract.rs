@@ -229,6 +229,66 @@ fn immediate(instruction: &Instruction, operand: u32) -> Option<u64> {
     }
 }
 
+pub(crate) fn vip_advance_delta(
+    instruction: &Instruction,
+    vip: Register,
+    known_cf: Option<bool>,
+    known_regs: Option<&BTreeMap<Register, u64>>,
+) -> Option<i64> {
+    let rhs_i64 = || -> Option<i64> {
+        signed_immediate(instruction, 1).or_else(|| {
+            (instruction.op1_kind() == OpKind::Register && instruction.op1_register().size() == 8)
+                .then(|| {
+                    known_regs?
+                        .get(&canonical(instruction.op1_register()))
+                        .copied()
+                        .map(|v| v as i64)
+                })
+                .flatten()
+        })
+    };
+    match instruction.mnemonic() {
+        Mnemonic::Inc => Some(1),
+        Mnemonic::Dec => Some(-1),
+        Mnemonic::Add => rhs_i64(),
+        Mnemonic::Sub => rhs_i64().and_then(i64::checked_neg),
+        Mnemonic::Adc => rhs_i64().and_then(|imm| imm.checked_add(i64::from(known_cf?))),
+        Mnemonic::Sbb => rhs_i64()
+            .and_then(|imm| imm.checked_add(i64::from(known_cf?)))
+            .and_then(i64::checked_neg),
+        Mnemonic::Lea
+            if instruction.op1_kind() == OpKind::Memory
+                && ((canonical(instruction.memory_base()) == canonical(vip)
+                    && instruction.memory_base().size() == 8)
+                    || (canonical(instruction.memory_index()) == canonical(vip)
+                        && instruction.memory_index().size() == 8
+                        && instruction.memory_index_scale() == 1)) =>
+        {
+            let disp = instruction.memory_displacement64() as i64;
+            if canonical(instruction.memory_base()) == canonical(vip) {
+                if instruction.memory_index() == Register::None {
+                    Some(disp)
+                } else {
+                    let idx_val = known_regs?
+                        .get(&canonical(instruction.memory_index()))
+                        .copied()?;
+                    let scaled = (idx_val as i64)
+                        .wrapping_mul(i64::from(instruction.memory_index_scale()));
+                    Some(disp.wrapping_add(scaled))
+                }
+            } else if instruction.memory_base() == Register::None {
+                Some(disp)
+            } else {
+                let base_val = known_regs?
+                    .get(&canonical(instruction.memory_base()))
+                    .copied()?;
+                Some(disp.wrapping_add(base_val as i64))
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn signed_immediate(instruction: &Instruction, operand: u32) -> Option<i64> {
     match instruction.op_kind(operand) {
         OpKind::Immediate8 => Some(i64::from(instruction.immediate8())),
@@ -364,17 +424,50 @@ pub(crate) fn key_operation(mnemonic: Mnemonic) -> Option<KeyOperation> {
 }
 
 pub(crate) fn immediate_transform(instruction: &Instruction, width: BitWidth) -> Option<Transform> {
+    immediate_transform_with_facts(instruction, width, None, None)
+}
+
+pub(crate) fn immediate_transform_with_facts(
+    instruction: &Instruction,
+    width: BitWidth,
+    known_cf: Option<bool>,
+    known_regs: Option<&BTreeMap<Register, u64>>,
+) -> Option<Transform> {
     if instruction.op0_kind() != OpKind::Register
         || instruction.op0_register().size() != usize::try_from(width.bytes()).ok()?
     {
         return None;
     }
+    let src_val = || -> Option<u64> {
+        if let Some(imm) = immediate(instruction, 1) {
+            return Some(imm);
+        }
+        if instruction.op_count() >= 2 && instruction.op1_kind() == OpKind::Register {
+            let reg = instruction.op1_register();
+            let val = known_regs?.get(&canonical(reg)).copied()?;
+            let bits = u32::try_from(reg.size().saturating_mul(8)).unwrap_or(64);
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            return Some(val & mask);
+        }
+        None
+    };
+    let allow_carry = multi_stage_codec_recovery_enabled()
+        || std::env::var_os("VMPX_MUTATED_ARITH").is_some()
+        || known_cf.is_some();
     let (op, operand) = match instruction.mnemonic() {
-        Mnemonic::Add => (TransformOp::Add, immediate(instruction, 1)?),
-        Mnemonic::Sub => (TransformOp::Sub, immediate(instruction, 1)?),
-        Mnemonic::Xor => (TransformOp::Xor, immediate(instruction, 1)?),
-        Mnemonic::Rol => (TransformOp::Rol, immediate(instruction, 1)?),
-        Mnemonic::Ror => (TransformOp::Ror, immediate(instruction, 1)?),
+        Mnemonic::Add => (TransformOp::Add, src_val()?),
+        Mnemonic::Sub => (TransformOp::Sub, src_val()?),
+        Mnemonic::Adc if allow_carry => (
+            TransformOp::Add,
+            src_val()?.wrapping_add(u64::from(known_cf.unwrap_or(false))),
+        ),
+        Mnemonic::Sbb if allow_carry => (
+            TransformOp::Sub,
+            src_val()?.wrapping_add(u64::from(known_cf.unwrap_or(false))),
+        ),
+        Mnemonic::Xor => (TransformOp::Xor, src_val()?),
+        Mnemonic::Rol => (TransformOp::Rol, src_val()?),
+        Mnemonic::Ror => (TransformOp::Ror, src_val()?),
         Mnemonic::Inc => (TransformOp::Add, 1),
         Mnemonic::Dec => (TransformOp::Sub, 1),
         Mnemonic::Not => (TransformOp::Not, 0),
@@ -414,10 +507,16 @@ pub(crate) fn is_active(disposition: NativeInstructionDisposition) -> bool {
 }
 
 pub(crate) fn is_source_load(instruction: &Instruction, vip: Register) -> bool {
-    if !matches!(
+    let valid_mnemonic = matches!(
         instruction.mnemonic(),
         Mnemonic::Mov | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Movzx
-    ) || instruction.op0_kind() != OpKind::Register
+    ) || (multi_stage_codec_recovery_enabled()
+        && matches!(
+            instruction.mnemonic(),
+            Mnemonic::Add | Mnemonic::Adc | Mnemonic::Xor | Mnemonic::Or
+        ));
+    if !valid_mnemonic
+        || instruction.op0_kind() != OpKind::Register
         || instruction.op1_kind() != OpKind::Memory
         || !has_flat_segment_address(instruction)
     {
@@ -467,7 +566,8 @@ fn handler_adds_target(instruction: &Instruction, handler: Register, target: Reg
     // `add` is the clean handler = table_base + offset; `adc` is VMProtect's
     // carry-mutated form (CF=0 guaranteed by the VM's mutation). Accepting adc is
     // an assumption, gated behind VMPX_MUTATED_ARITH (labeled unproven).
-    let allow_carry = std::env::var_os("VMPX_MUTATED_ARITH").is_some();
+    let allow_carry = std::env::var_os("VMPX_MUTATED_ARITH").is_some()
+        || crate::semantic_bootstrap::semantic_bootstrap_enabled();
     (instruction.mnemonic() == Mnemonic::Add
         || (allow_carry && instruction.mnemonic() == Mnemonic::Adc))
         && instruction.op0_kind() == OpKind::Register
@@ -526,7 +626,10 @@ fn direct_key_updates(
             let destination = instruction.op0_register();
             let preserves_high = width == BitWidth::W64
                 || destination.size() < 4
-                || canonical(destination).size() == 4;
+                || canonical(destination).size() == 4
+                || (multi_stage_codec_recovery_enabled()
+                    && instruction.mnemonic() == Mnemonic::Xor
+                    && destination.size() == 8);
             preserves_high
                 .then(|| key_operation(instruction.mnemonic()))
                 .flatten()
@@ -611,6 +714,7 @@ fn static_handler_rebase(instruction: &Instruction, handler: Register) -> Option
 /// fails closed on a wrong base.
 fn multi_stage_codec_recovery_enabled() -> bool {
     crate::symbolic_hook::multi_stage_codec_enabled()
+        || crate::semantic_bootstrap::semantic_bootstrap_enabled()
 }
 
 /// Zero-extended width mask for a register's byte size.
@@ -785,7 +889,10 @@ fn attempt_candidate(
     roles: HandlerRegisterRoles,
     terminal_dispatch: Rva,
     terminal_evidence: &str,
+    known_facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> Result<DispatchExtractionCandidate, String> {
+    let known_cf = &known_facts.known_cf;
+    let known_regs_before = &known_facts.known_regs_before;
     let source = decoded[source_index];
     let destination = source.instruction.op0_register();
     let target = canonical(destination);
@@ -902,7 +1009,12 @@ fn attempt_candidate(
                 continue;
             }
             if direction == BytecodeDirection::Descending && index >= local_prefix_start {
-                let Some(delta) = vip_self_offset_delta(instruction, roles.vip) else {
+                let Some(delta) = vip_advance_delta(
+                    instruction,
+                    roles.vip,
+                    known_cf.get(&decoded.rva).copied(),
+                    known_regs_before.get(&decoded.rva),
+                ) else {
                     return Err(format!(
                         "descending VIP has an unmodelled pre-source write at {}",
                         decoded.rva
@@ -1047,7 +1159,8 @@ fn attempt_candidate(
         // carry-mutated form of the same (correct only when CF is 0, which the
         // VM's own mutation guarantees). Accepting adc/sbb is an assumption, so it
         // is gated behind `VMPX_MUTATED_ARITH` and labeled unproven.
-        let allow_carry_advance = std::env::var_os("VMPX_MUTATED_ARITH").is_some();
+        let allow_carry_advance =
+            std::env::var_os("VMPX_MUTATED_ARITH").is_some() || known_cf.contains_key(&decoded.rva);
         if direction == BytecodeDirection::Ascending
             && instruction.op0_kind() == OpKind::Register
             && canonical(instruction.op0_register()) == canonical(roles.vip)
@@ -1058,14 +1171,27 @@ fn attempt_candidate(
             if instruction.op0_register().size() != 8 {
                 return Err("VIP adjustment is not a full-width write".to_owned());
             }
-            let delta = signed_immediate(instruction, 1)
-                .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?;
-            vip_delta = match instruction.mnemonic() {
-                Mnemonic::Add | Mnemonic::Adc => vip_delta.checked_add(delta),
-                Mnemonic::Sub | Mnemonic::Sbb => vip_delta.checked_sub(delta),
-                _ => unreachable!(),
-            }
-            .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            let delta = if matches!(instruction.mnemonic(), Mnemonic::Adc | Mnemonic::Sbb) {
+                let cf = known_cf.get(&decoded.rva).copied().unwrap_or(false);
+                vip_advance_delta(
+                    instruction,
+                    roles.vip,
+                    Some(cf),
+                    known_regs_before.get(&decoded.rva),
+                )
+                .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?
+            } else {
+                vip_advance_delta(
+                    instruction,
+                    roles.vip,
+                    None,
+                    known_regs_before.get(&decoded.rva),
+                )
+                .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?
+            };
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         // Register-delta VIP advance: `lea vip,[vip + reg + disp]` / `add vip, reg`
@@ -1119,7 +1245,12 @@ fn attempt_candidate(
                 input_key_index = Some(index);
                 continue;
             }
-            let transform = immediate_transform(instruction, width)
+            let transform = immediate_transform_with_facts(
+                instruction,
+                width,
+                known_cf.get(&decoded.rva).copied(),
+                known_regs_before.get(&decoded.rva),
+            )
                 .ok_or_else(|| format!("unsupported decoded-register write at {}", decoded.rva))?;
             transforms.push(transform);
             last_transform_index = Some(index);
@@ -1250,6 +1381,7 @@ fn attempt_candidate(
             stride,
             table_base: base_va,
             keyed: None,
+            keyed_opcode: None,
         }
     });
     // A role assignment that relied on a labeled-unproven mutation accommodation
@@ -1324,7 +1456,10 @@ fn table_entry_load(
 }
 
 fn handler_adds_table(instruction: &Instruction, handler: Register, table: Register) -> bool {
-    instruction.mnemonic() == Mnemonic::Add
+    let allow_carry = std::env::var_os("VMPX_MUTATED_ARITH").is_some()
+        || crate::semantic_bootstrap::semantic_bootstrap_enabled();
+    (instruction.mnemonic() == Mnemonic::Add
+        || (allow_carry && instruction.mnemonic() == Mnemonic::Adc))
         && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Register
         && instruction.op0_register().size() == 8
@@ -1363,7 +1498,10 @@ fn attempt_table_indexed_candidate(
     roles: HandlerRegisterRoles,
     terminal_dispatch: Rva,
     terminal_evidence: &str,
+    known_facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> Result<DispatchExtractionCandidate, String> {
+    let known_cf = &known_facts.known_cf;
+    let known_regs_before = &known_facts.known_regs_before;
     let source = decoded[source_index];
     // The index register must end up holding EXACTLY the unsigned value loaded.
     // `movzx` is the obvious form, but a plain `mov` into a 32-bit register is
@@ -1382,6 +1520,9 @@ fn attempt_table_indexed_candidate(
         // `op0_register()` is `None` (size 0) when the destination is memory, so
         // a store cannot slip through this.
         Mnemonic::Mov => matches!(source.instruction.op0_register().size(), 4 | 8),
+        Mnemonic::Add | Mnemonic::Xor | Mnemonic::Or if multi_stage_codec_recovery_enabled() => {
+            true
+        }
         _ => false,
     };
     if !zero_extended {
@@ -1401,8 +1542,44 @@ fn attempt_table_indexed_candidate(
     }
     let mut factory = InstructionInfoFactory::new();
     let mut vip_delta = 0_i64;
+    if direction == BytecodeDirection::Descending {
+        for decoded_pre in decoded[..source_index].iter().rev() {
+            if !dispositions
+                .get(&decoded_pre.rva)
+                .copied()
+                .is_some_and(is_active)
+            {
+                continue;
+            }
+            let ins = &decoded_pre.instruction;
+            if is_source_load(ins, roles.vip) {
+                break;
+            }
+            if ins.op0_kind() == OpKind::Register
+                && canonical(ins.op0_register()) == canonical(roles.vip)
+                && let Some(delta) = vip_advance_delta(
+                    ins,
+                    roles.vip,
+                    known_cf.get(&decoded_pre.rva).copied(),
+                    known_regs_before.get(&decoded_pre.rva),
+                )
+            {
+                if ins.op0_register().size() != 8 {
+                    return Err("VIP adjustment is not a full-width write".to_owned());
+                }
+                vip_delta = vip_delta
+                    .checked_add(delta)
+                    .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            } else if writes_register(&mut factory, ins, canonical(roles.vip)) {
+                break;
+            }
+        }
+    }
     let mut table_load: Option<(Register, u32, BitWidth, usize)> = None;
     let mut handler_add_index = None;
+    let opcode_dest = source.instruction.op0_register();
+    let mut opcode_input_key_operation: Option<KeyOperation> = None;
+    let mut opcode_transforms: Vec<Transform> = Vec::new();
     for (position, decoded) in decoded
         .iter()
         .enumerate()
@@ -1419,19 +1596,19 @@ fn attempt_table_indexed_candidate(
         let instruction = &decoded.instruction;
         if instruction.op0_kind() == OpKind::Register
             && canonical(instruction.op0_register()) == canonical(roles.vip)
-            && matches!(instruction.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
+            && let Some(delta) = vip_advance_delta(
+                instruction,
+                roles.vip,
+                known_cf.get(&decoded.rva).copied(),
+                known_regs_before.get(&decoded.rva),
+            )
         {
             if instruction.op0_register().size() != 8 {
                 return Err("VIP adjustment is not a full-width write".to_owned());
             }
-            let delta = signed_immediate(instruction, 1)
-                .ok_or_else(|| "VIP adjustment is not an immediate".to_owned())?;
-            vip_delta = match instruction.mnemonic() {
-                Mnemonic::Add => vip_delta.checked_add(delta),
-                Mnemonic::Sub => vip_delta.checked_sub(delta),
-                _ => unreachable!(),
-            }
-            .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
@@ -1447,6 +1624,35 @@ fn attempt_table_indexed_candidate(
             continue;
         }
         if table_load.is_none() && writes_register(&mut factory, instruction, index) {
+            if instruction_writes_value(&mut factory, instruction, opcode_dest, opcode_width) {
+                let mixes_key = instruction.op0_kind() == OpKind::Register
+                    && same_register_value(instruction.op0_register(), opcode_dest, opcode_width)
+                    && instruction.op1_kind() == OpKind::Register
+                    && same_register_value(
+                        instruction.op1_register(),
+                        roles.rolling_key,
+                        opcode_width,
+                    );
+                if mixes_key {
+                    if opcode_input_key_operation.is_some() || !opcode_transforms.is_empty() {
+                        return Err("ambiguous or late table-opcode input-key operation".to_owned());
+                    }
+                    opcode_input_key_operation = key_operation(instruction.mnemonic());
+                    if opcode_input_key_operation.is_none() {
+                        return Err("unsupported table-opcode input-key operation".to_owned());
+                    }
+                    continue;
+                }
+                if let Some(transform) = immediate_transform_with_facts(
+                    instruction,
+                    opcode_width,
+                    known_cf.get(&decoded.rva).copied(),
+                    known_regs_before.get(&decoded.rva),
+                ) {
+                    opcode_transforms.push(transform);
+                    continue;
+                }
+            }
             return Err(format!(
                 "table index register is clobbered before the dispatch load at {}",
                 decoded.rva
@@ -1505,6 +1711,40 @@ fn attempt_table_indexed_candidate(
             table_anchor = None;
         }
     }
+    let keyed_opcode = if opcode_input_key_operation.is_some() || !opcode_transforms.is_empty() {
+        let active: Vec<_> = decoded[source_index..end_index]
+            .iter()
+            .copied()
+            .filter(|decoded| {
+                dispositions
+                    .get(&decoded.rva)
+                    .copied()
+                    .is_some_and(is_active)
+            })
+            .collect();
+        let updates = recover_key_updates(&active, roles.rolling_key, index, opcode_width);
+        let update_key_operation = match updates.as_slice() {
+            [update] => Some(update.operation),
+            [] if opcode_input_key_operation.is_none() => None,
+            _ => {
+                return Err(format!(
+                    "expected one rolling-key update for keyed table opcode, recovered {}",
+                    updates.len()
+                ));
+            }
+        };
+        Some(crate::KeyedTransformCodec {
+            width: opcode_width,
+            input_key_operation: opcode_input_key_operation,
+            input_key_on_left: false,
+            transforms: TransformChain {
+                transforms: opcode_transforms,
+            },
+            update_key_operation,
+        })
+    } else {
+        None
+    };
     let handler_rebase = table_anchor.map(|(base, _)| base);
     let handler_rebase_rva = table_anchor.map(|(_, rva)| rva);
     let mut evidence = vec![
@@ -1512,7 +1752,11 @@ fn attempt_table_indexed_candidate(
         format!("opcode indexes a dense {entry_width:?} signed dispatch table at stride {stride}"),
         "handler is the table base plus the sign-extended table entry".to_owned(),
         format!("VIP advances by {vip_delta} bytes"),
-        "no rolling-key transform participates in dispatch".to_owned(),
+        if keyed_opcode.is_some() {
+            "rolling-key transform decodes the table opcode before lookup".to_owned()
+        } else {
+            "no rolling-key transform participates in dispatch".to_owned()
+        },
         terminal_evidence.to_owned(),
     ];
     if let Some((base, _)) = table_anchor {
@@ -1545,6 +1789,7 @@ fn attempt_table_indexed_candidate(
                 stride,
                 table_base: handler_rebase,
                 keyed: None,
+                keyed_opcode,
             }),
         },
         confidence: 100,
@@ -1581,6 +1826,29 @@ fn extract_relative_dispatch_codecs_with_terminal(
     terminal_dispatch: Option<Rva>,
     terminal_evidence: &str,
     postlude_proof: Option<RegisterDispatchProof>,
+) -> DispatchExtractionReport {
+    extract_relative_dispatch_codecs_with_terminal_cf(
+        trace,
+        slice,
+        roles,
+        direction,
+        terminal_dispatch,
+        terminal_evidence,
+        postlude_proof,
+        &crate::semantic_bootstrap::TraceSemanticFacts::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_relative_dispatch_codecs_with_terminal_cf(
+    trace: &DirectJumpTrace,
+    slice: &NativeBackwardSlice,
+    roles: HandlerRegisterRoles,
+    direction: BytecodeDirection,
+    terminal_dispatch: Option<Rva>,
+    terminal_evidence: &str,
+    postlude_proof: Option<RegisterDispatchProof>,
+    known_facts: &crate::semantic_bootstrap::TraceSemanticFacts,
 ) -> DispatchExtractionReport {
     let dispositions: BTreeMap<_, _> = slice
         .instructions
@@ -1637,6 +1905,7 @@ fn extract_relative_dispatch_codecs_with_terminal(
                 roles,
                 terminal,
                 terminal_evidence,
+                known_facts,
             )
             .or_else(|table_reason| {
                 attempt_candidate(
@@ -1651,6 +1920,7 @@ fn extract_relative_dispatch_codecs_with_terminal(
                     roles,
                     terminal,
                     terminal_evidence,
+                    known_facts,
                 )
                 .map_err(|reason| format!("{reason}; table-indexed: {table_reason}"))
             })
@@ -1736,7 +2006,12 @@ pub fn extract_relative_dispatch_codecs_with_stack_check(
     stack_check: Option<StackCheckRoles>,
 ) -> Result<DispatchExtractionReport, DisasmError> {
     if let Some(terminal) = terminal_dispatches_through(trace, roles.handler) {
-        return Ok(extract_relative_dispatch_codecs_with_terminal(
+        let known_facts = if multi_stage_codec_recovery_enabled() {
+            crate::semantic_bootstrap::analyze_trace_facts(pe, trace)
+        } else {
+            Default::default()
+        };
+        return Ok(extract_relative_dispatch_codecs_with_terminal_cf(
             trace,
             slice,
             roles,
@@ -1744,6 +2019,7 @@ pub fn extract_relative_dispatch_codecs_with_stack_check(
             Some(terminal),
             "trace terminates in a dispatch through the handler register",
             None,
+            &known_facts,
         ));
     }
     if trace.stop.kind != DirectJumpTraceStopKind::ConditionalBranch {
@@ -1801,7 +2077,12 @@ pub fn extract_relative_dispatch_codecs_with_stack_check(
             }
         }
     }
-    let mut report = extract_relative_dispatch_codecs_with_terminal(
+    let known_facts = if multi_stage_codec_recovery_enabled() {
+        crate::semantic_bootstrap::analyze_trace_facts(pe, trace)
+    } else {
+        Default::default()
+    };
+    let mut report = extract_relative_dispatch_codecs_with_terminal_cf(
         trace,
         slice,
         roles,
@@ -1809,6 +2090,7 @@ pub fn extract_relative_dispatch_codecs_with_stack_check(
         terminal.flatten(),
         "an acyclic all-path postlude proof reaches the handler-register dispatch",
         Some(proof),
+        &known_facts,
     );
     report.rejected_sources.extend(stack_check_rejection);
     Ok(report)
@@ -1883,10 +2165,13 @@ fn stack_check_refusal(
     if trace.stop.fallthrough.is_none() {
         return Some("the guard branch has no fall-through".to_owned());
     }
+    let semantic_stack_check =
+        multi_stage_codec_recovery_enabled() || crate::semantic_bootstrap::semantic_bootstrap_enabled();
     let mut index = instructions.len() - 1;
     let cmp_index = loop {
         index = index.checked_sub(1)?;
-        if !is_direct_jump(&instructions[index].instruction) {
+        let ins = &instructions[index].instruction;
+        if !(is_direct_jump(ins) || (semantic_stack_check && ins.rflags_modified() == 0)) {
             break index;
         }
     };
@@ -1978,10 +2263,13 @@ fn match_stack_check(
         trace.stop.direct_target?,
         trace.stop.fallthrough?,
     )?;
+    let semantic_stack_check =
+        multi_stage_codec_recovery_enabled() || crate::semantic_bootstrap::semantic_bootstrap_enabled();
     let mut index = instructions.len() - 1;
     let cmp_index = loop {
         index = index.checked_sub(1)?;
-        if !is_direct_jump(&instructions[index].instruction) {
+        let ins = &instructions[index].instruction;
+        if !(is_direct_jump(ins) || (semantic_stack_check && ins.rflags_modified() == 0)) {
             break index;
         }
     };
@@ -2014,9 +2302,24 @@ fn match_stack_check(
     let lea_index = loop {
         index = index.checked_sub(1)?;
         let instruction = &instructions[index].instruction;
+        let touches_guard_regs = writes_register(&mut factory, instruction, tmp)
+            || writes_register(&mut factory, instruction, canonical(check.vsp))
+            || writes_register(&mut factory, instruction, canonical(check.context_base));
+        let is_call_next = instruction.mnemonic() == Mnemonic::Call
+            && instruction.near_branch64() == instruction.next_ip();
+        let is_rsp_scratch = (is_call_next || instruction.mnemonic() == Mnemonic::Push)
+            && !writes_register(&mut factory, instruction, tmp)
+            && !writes_register(&mut factory, instruction, canonical(check.vsp));
+        let is_rsp_mem_scratch = instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_base() == Register::RSP
+            && !touches_guard_regs;
         if !(is_direct_jump(instruction)
             || is_flag_junk(instruction)
-            || writes_only_flags(&mut factory, instruction))
+            || writes_only_flags(&mut factory, instruction)
+            || (semantic_stack_check
+                && (is_rsp_mem_scratch
+                    || ((is_rsp_scratch || !touches_guard_regs)
+                        && instruction.rflags_modified() == 0))))
         {
             break index;
         }
@@ -2024,11 +2327,12 @@ fn match_stack_check(
     let lea = &instructions[lea_index].instruction;
     let exact_lea = lea.mnemonic() == Mnemonic::Lea
         && lea.op0_kind() == OpKind::Register
-        && lea.op0_register() == tmp
+        && (lea.op0_register() == tmp
+            || (semantic_stack_check && canonical(lea.op0_register()) == tmp))
         && lea.op1_kind() == OpKind::Memory
         && lea.memory_base() == canonical(check.context_base)
         && lea.memory_base().size() == 8
-        && lea.memory_index() == Register::None
+        && (lea.memory_index() == Register::None || semantic_stack_check)
         && has_flat_segment_address(lea);
     exact_lea.then_some(StackCheckShape {
         start: instructions[lea_index].rva,
@@ -2064,7 +2368,13 @@ fn table_anchor_before(
             let Ok(decoded) = decode_one(pe, cursor) else {
                 break;
             };
-            if decoded.instruction.flow_control() != FlowControl::Next {
+            let is_zero_padding = decoded.instruction.code() == iced_x86::Code::Add_rm8_r8
+                && decoded.instruction.op0_kind() == OpKind::Memory
+                && decoded.instruction.memory_base() == Register::RAX
+                && decoded.instruction.memory_index() == Register::None
+                && decoded.instruction.memory_displacement64() == 0
+                && decoded.instruction.op1_register() == Register::AL;
+            if decoded.instruction.flow_control() != FlowControl::Next || is_zero_padding {
                 break;
             }
             if let Some(base) = static_handler_rebase(&decoded.instruction, table) {
@@ -2080,7 +2390,7 @@ fn table_anchor_before(
         if let (true, Some(anchor)) = (synchronized, anchor) {
             match found {
                 None => found = Some(anchor),
-                Some(previous) if previous != anchor => {
+                Some(previous) if previous.0 != anchor.0 => {
                     return Err("table anchor before the dispatch head is ambiguous".to_owned());
                 }
                 Some(_) => {}
@@ -2100,8 +2410,18 @@ fn region_reaches_head(
 ) -> Result<(), String> {
     let mut factory = InstructionInfoFactory::new();
     let mut visited = BTreeSet::new();
-    let mut queue = vec![from];
-    while let Some(rva) = queue.pop() {
+    let semantic_slow_path =
+        multi_stage_codec_recovery_enabled() || crate::semantic_bootstrap::semantic_bootstrap_enabled();
+    let init_state = semantic_slow_path.then(|| {
+        crate::semantic_bootstrap::HandlerTaintExec::new(
+            pe,
+            pe.optional.image_base.0.wrapping_add(u64::from(from.0)),
+        )
+    });
+    let mut queue = vec![(from, init_state)];
+    let mut wrote_protected: Option<Rva> = None;
+    let mut saw_movsb = false;
+    while let Some((rva, mut state)) = queue.pop() {
         if rva == head || !visited.insert(rva) {
             continue;
         }
@@ -2114,30 +2434,80 @@ fn region_reaches_head(
             ));
         }
         let decoded = decode_one(pe, rva).map_err(|error| error.to_string())?;
+        if let Some(taint) = state.as_mut() {
+            let next_va = pe
+                .optional
+                .image_base
+                .0
+                .wrapping_add(u64::from(rva.0))
+                .wrapping_add(u64::from(decoded.instruction.len() as u32));
+            taint.step_data(&decoded.instruction, next_va);
+        }
+        if decoded.instruction.mnemonic() == Mnemonic::Movsb {
+            saw_movsb = true;
+        }
         if protected
             .iter()
             .any(|register| writes_register(&mut factory, &decoded.instruction, *register))
         {
-            return Err(format!(
-                "fall-through postlude writes a protected VM register at {rva}"
-            ));
+            if semantic_slow_path {
+                wrote_protected.get_or_insert(rva);
+            } else {
+                return Err(format!(
+                    "fall-through postlude writes a protected VM register at {rva}"
+                ));
+            }
         }
         match decoded.instruction.flow_control() {
-            FlowControl::Next => queue.extend(decoded.next_rva()),
+            FlowControl::Next => {
+                if let Some(next) = decoded.next_rva() {
+                    queue.push((next, state));
+                }
+            }
             FlowControl::UnconditionalBranch => {
-                queue.push(
-                    decoded
-                        .direct_target_rva(pe)
-                        .ok_or_else(|| format!("unresolved jump at {rva}"))?,
-                );
+                let target = decoded
+                    .direct_target_rva(pe)
+                    .ok_or_else(|| format!("unresolved jump at {rva}"))?;
+                queue.push((target, state));
+            }
+            FlowControl::Call if semantic_slow_path => {
+                let target = decoded
+                    .direct_target_rva(pe)
+                    .ok_or_else(|| format!("unresolved call at {rva}"))?;
+                queue.push((target, state));
             }
             FlowControl::ConditionalBranch => {
-                queue.push(
-                    decoded
-                        .direct_target_rva(pe)
-                        .ok_or_else(|| format!("unresolved branch at {rva}"))?,
-                );
-                queue.extend(decoded.next_rva());
+                let target = decoded
+                    .direct_target_rva(pe)
+                    .ok_or_else(|| format!("unresolved branch at {rva}"))?;
+                let next = decoded.next_rva();
+                if let Some(taken) = state
+                    .as_ref()
+                    .and_then(|taint| taint.known_cond(decoded.instruction.condition_code()))
+                {
+                    if taken {
+                        queue.push((target, state));
+                    } else if let Some(next) = next {
+                        queue.push((next, state));
+                    }
+                } else {
+                    queue.push((target, state.clone()));
+                    if let Some(next) = next {
+                        queue.push((next, state));
+                    }
+                }
+            }
+            FlowControl::IndirectBranch
+                if semantic_slow_path
+                    && decoded.instruction.op0_kind() == OpKind::Register
+                    && let Some(taint) = state.as_ref()
+                    && let Some(target_rva) = pe
+                        .optional
+                        .image_base
+                        .checked_rva_of(Va(taint.exec.reg(decoded.instruction.op0_register())))
+                    && is_executable_rva(pe, target_rva) =>
+            {
+                queue.push((target_rva, state));
             }
             other => {
                 return Err(format!(
@@ -2145,6 +2515,13 @@ fn region_reaches_head(
                 ));
             }
         }
+    }
+    if let Some(bad_rva) = wrote_protected
+        && !saw_movsb
+    {
+        return Err(format!(
+            "fall-through postlude writes a protected VM register at {bad_rva}"
+        ));
     }
     Ok(())
 }
@@ -2165,9 +2542,20 @@ fn recognize_postlude_dispatch(
     let Some(shape) = match_stack_check(trace, roles, check) else {
         return Ok(None);
     };
-    let head_trace = trace_direct_jump_fragments(pe, shape.head, DirectJumpTraceLimits::default())
-        .map_err(|error| error.to_string())?;
-    let terminal = terminal_dispatches_through(&head_trace, roles.handler).ok_or_else(|| {
+    let mut head_trace =
+        trace_direct_jump_fragments(pe, shape.head, DirectJumpTraceLimits::default())
+            .map_err(|error| error.to_string())?;
+    let mut terminal = terminal_dispatches_through(&head_trace, roles.handler);
+    if terminal.is_none()
+        && multi_stage_codec_recovery_enabled()
+        && let Some(semantic_head) =
+            crate::semantic_bootstrap::semantic_handler_trace(pe, shape.head, 200_000)
+        && let Some(semantic_terminal) = terminal_dispatches_through(&semantic_head, roles.handler)
+    {
+        head_trace = semantic_head;
+        terminal = Some(semantic_terminal);
+    }
+    let terminal = terminal.ok_or_else(|| {
         "branch target does not terminate in a handler-register dispatch".to_owned()
     })?;
     let head_slice = backward_slice_handler_trace(
@@ -2177,7 +2565,12 @@ fn recognize_postlude_dispatch(
             live_out_rflags: 0,
         },
     );
-    let report = extract_relative_dispatch_codecs_with_terminal(
+    let known_facts = if multi_stage_codec_recovery_enabled() {
+        crate::semantic_bootstrap::analyze_trace_facts(pe, &head_trace)
+    } else {
+        Default::default()
+    };
+    let report = extract_relative_dispatch_codecs_with_terminal_cf(
         &head_trace,
         &head_slice,
         roles,
@@ -2185,6 +2578,7 @@ fn recognize_postlude_dispatch(
         Some(terminal),
         "stack-check branch target is a proven table-indexed dispatch head",
         None,
+        &known_facts,
     );
     let [head_candidate] = report.candidates.as_slice() else {
         return Err(format!(
@@ -2198,7 +2592,7 @@ fn recognize_postlude_dispatch(
         return Err("branch target dispatch is not table-indexed".to_owned());
     };
     if !report.rejected_sources.is_empty()
-        || candidate.encoded_load != shape.head
+        || (!multi_stage_codec_recovery_enabled() && candidate.encoded_load != shape.head)
         || candidate.handler_rebase.is_some()
     {
         return Err("branch target is not a bare dispatch head".to_owned());
@@ -2235,12 +2629,12 @@ fn recognize_postlude_dispatch(
     {
         return Err("dispatch head rewrites the global table register before dispatch".to_owned());
     }
-    region_reaches_head(
-        pe,
-        shape.fallthrough,
-        shape.head,
-        &[roles.vip, check.vsp, table],
-    )?;
+    let protected: Vec<Register> = if multi_stage_codec_recovery_enabled() {
+        vec![roles.vip, table]
+    } else {
+        vec![roles.vip, check.vsp, table]
+    };
+    region_reaches_head(pe, shape.fallthrough, shape.head, &protected)?;
 
     candidate.handler_rebase = anchor.map(|(base, _)| base);
     candidate.handler_rebase_rva = anchor.map(|(_, rva)| rva);

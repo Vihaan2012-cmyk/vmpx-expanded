@@ -115,12 +115,13 @@ fn msb(bytes: u32) -> u64 {
     1u64 << (bytes * 8 - 1)
 }
 
-struct Exec<'a> {
+#[derive(Clone)]
+pub(crate) struct Exec<'a> {
     pe: &'a PeImage<'a>,
     regs: HashMap<Register, u64>,
     scratch: HashMap<u64, u8>,
-    rsp: u64,
-    rip: u64,
+    pub(crate) rsp: u64,
+    pub(crate) rip: u64,
     cf: bool,
     zf: bool,
     sf: bool,
@@ -129,7 +130,7 @@ struct Exec<'a> {
 }
 
 impl<'a> Exec<'a> {
-    fn new(pe: &'a PeImage<'a>, entry_va: u64) -> Self {
+    pub(crate) fn new(pe: &'a PeImage<'a>, entry_va: u64) -> Self {
         Exec {
             pe,
             regs: HashMap::new(),
@@ -160,18 +161,18 @@ impl<'a> Exec<'a> {
         }
         let mut v = 0u64;
         for i in 0..u64::from(size) {
-            v |= u64::from(*self.scratch.get(&(va + i)).unwrap_or(&0)) << (i * 8);
+            v |= u64::from(*self.scratch.get(&va.wrapping_add(i)).unwrap_or(&0)) << (i * 8);
         }
         v
     }
     fn write_mem(&mut self, va: u64, size: u32, val: u64) {
         for i in 0..u64::from(size) {
             self.scratch
-                .insert(va + i, u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
+                .insert(va.wrapping_add(i), u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
         }
     }
 
-    fn reg(&self, r: Register) -> u64 {
+    pub(crate) fn reg(&self, r: Register) -> u64 {
         if r == Register::None {
             return 0;
         }
@@ -207,7 +208,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    fn ea(&self, ins: &Instruction) -> u64 {
+    pub(crate) fn ea(&self, ins: &Instruction) -> u64 {
         if ins.is_ip_rel_memory_operand() {
             return ins.ip_rel_memory_address();
         }
@@ -260,7 +261,7 @@ impl<'a> Exec<'a> {
 
     /// Execute `ins` for its data effect (control flow handled by the driver).
     #[allow(clippy::too_many_lines)]
-    fn exec_data(&mut self, ins: &Instruction, next: u64) {
+    pub(crate) fn exec_data(&mut self, ins: &Instruction, next: u64) {
         let m = ins.mnemonic();
         let sz = self.op_size(ins, 0);
         match m {
@@ -369,6 +370,18 @@ impl<'a> Exec<'a> {
                 self.set_pzs(r, sz);
                 self.store0(ins, r & mask(sz));
             }
+            Mnemonic::Cdqe => {
+                let a = self.reg(Register::EAX) as u32 as i32 as i64 as u64;
+                self.set_reg(Register::RAX, a);
+            }
+            Mnemonic::Cwde => {
+                let a = self.reg(Register::AX) as u16 as i16 as i32 as u32 as u64;
+                self.set_reg(Register::EAX, a);
+            }
+            Mnemonic::Cbw => {
+                let a = self.reg(Register::AL) as u8 as i8 as i16 as u16 as u64;
+                self.set_reg(Register::AX, a);
+            }
             Mnemonic::Bswap => {
                 let a = self.reg(ins.op_register(0));
                 let v = if sz == 4 {
@@ -382,7 +395,8 @@ impl<'a> Exec<'a> {
                 let a = self.src(ins, 0) & mask(sz);
                 let bits = sz * 8;
                 let n = u32::try_from(self.src(ins, 1) & if bits == 64 { 63u64 } else { 31u64 })
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    % bits;
                 let v = if n == 0 {
                     a
                 } else if m == Mnemonic::Rol {
@@ -392,6 +406,14 @@ impl<'a> Exec<'a> {
                 };
                 if n > 0 {
                     self.cf = if m == Mnemonic::Rol { v & 1 != 0 } else { v & msb(sz) != 0 };
+                    if n == 1 {
+                        self.of = if m == Mnemonic::Rol {
+                            (v & msb(sz) != 0) ^ self.cf
+                        } else {
+                            let msb_bit = msb(sz);
+                            ((v & msb_bit) != 0) ^ ((v & (msb_bit >> 1)) != 0)
+                        };
+                    }
                 }
                 self.store0(ins, v);
             }
@@ -399,7 +421,8 @@ impl<'a> Exec<'a> {
                 let a = self.src(ins, 0) & mask(sz);
                 let bits = sz * 8;
                 let n = u32::try_from(self.src(ins, 1) & if bits == 64 { 63u64 } else { 31u64 })
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    % bits;
                 let v = match m {
                     Mnemonic::Shl | Mnemonic::Sal => (a << n) & mask(sz),
                     Mnemonic::Shr => a >> n,
@@ -413,13 +436,20 @@ impl<'a> Exec<'a> {
                         Mnemonic::Shl | Mnemonic::Sal => (a >> (bits - n)) & 1 != 0,
                         _ => (a >> (n - 1)) & 1 != 0,
                     };
+                    if n == 1 {
+                        self.of = match m {
+                            Mnemonic::Shl | Mnemonic::Sal => (v & msb(sz) != 0) ^ self.cf,
+                            Mnemonic::Shr => a & msb(sz) != 0,
+                            _ => false,
+                        };
+                    }
                 }
                 self.set_pzs(v, sz);
                 self.store0(ins, v);
             }
             Mnemonic::Bt => {
-                let a = self.src(ins, 0);
-                let b = self.src(ins, 1) & 63;
+                let a = self.src(ins, 0) & mask(sz);
+                let b = self.src(ins, 1) & u64::from(sz * 8 - 1);
                 self.cf = (a >> b) & 1 != 0;
             }
             Mnemonic::Xadd => {
@@ -1116,5 +1146,466 @@ pub fn semantic_bootstrap_trace(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
             }
         }
         visited.insert(e.rip);
+    }
+}
+
+/// Evaluates `trace` using the concrete semantic bootstrap executor up to
+/// `stop_rva` and returns the architectural register values for `registers`.
+pub(crate) fn evaluate_trace_registers(
+    pe: &PeImage<'_>,
+    trace: &DirectJumpTrace,
+    stop_rva: Rva,
+    registers: &[Register],
+) -> Option<Vec<u64>> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(trace.entry.0))?;
+    let mut exec = Exec::new(pe, start_va);
+    let mut reached = false;
+    for decoded in trace.instructions() {
+        if decoded.rva == stop_rva {
+            reached = true;
+            break;
+        }
+        let next = decoded.va.0.wrapping_add(decoded.bytes.len() as u64);
+        exec.exec_data(&decoded.instruction, next);
+    }
+    if !reached {
+        return None;
+    }
+    Some(registers.iter().map(|&reg| exec.reg(reg)).collect())
+}
+
+#[derive(Clone)]
+pub(crate) struct HandlerTaintExec<'a> {
+    pub(crate) exec: Exec<'a>,
+    known_regs: HashSet<Register>,
+    known_mem: HashSet<u64>,
+    flags_known: bool,
+    cf_known: bool,
+}
+
+impl<'a> HandlerTaintExec<'a> {
+    pub(crate) fn new(pe: &'a PeImage<'a>, start_va: u64) -> Self {
+        Self {
+            exec: Exec::new(pe, start_va),
+            known_regs: HashSet::from([Register::RSP]),
+            known_mem: HashSet::new(),
+            flags_known: false,
+            cf_known: false,
+        }
+    }
+
+    pub(crate) fn known_cond(&self, cc: iced_x86::ConditionCode) -> Option<bool> {
+        if self.flags_known
+            || (matches!(cc, iced_x86::ConditionCode::b | iced_x86::ConditionCode::ae)
+                && self.cf_known)
+        {
+            Some(self.exec.cond(cc))
+        } else {
+            None
+        }
+    }
+
+    fn reg_known(&self, r: Register) -> bool {
+        r == Register::None || self.known_regs.contains(&r.full_register())
+    }
+
+    fn mem_bytes_known(&self, va: u64, sz: u32) -> bool {
+        (0..u64::from(sz)).all(|i| self.known_mem.contains(&va.wrapping_add(i)))
+    }
+
+    fn mark_mem(&mut self, va: u64, sz: u32, known: bool) {
+        for i in 0..u64::from(sz) {
+            let addr = va.wrapping_add(i);
+            if known {
+                self.known_mem.insert(addr);
+            } else {
+                self.known_mem.remove(&addr);
+            }
+        }
+    }
+
+    pub(crate) fn step_data(&mut self, ins: &Instruction, next: u64) -> bool {
+        use iced_x86::{OpAccess, UsedMemory};
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let info = factory.info(ins);
+        let regs_ok = info
+            .used_registers()
+            .iter()
+            .filter(|u| {
+                matches!(
+                    u.access(),
+                    OpAccess::Read
+                        | OpAccess::ReadWrite
+                        | OpAccess::CondRead
+                        | OpAccess::ReadCondWrite
+                )
+            })
+            .all(|u| self.reg_known(u.register()));
+        let mem_ea = if ins.memory_base() != Register::None
+            || ins.memory_index() != Register::None
+            || ins.is_ip_rel_memory_operand()
+        {
+            Some(self.exec.ea(ins))
+        } else {
+            None
+        };
+        let mems_ok = info
+            .used_memory()
+            .iter()
+            .filter(|m: &&UsedMemory| {
+                matches!(
+                    m.access(),
+                    OpAccess::Read
+                        | OpAccess::ReadWrite
+                        | OpAccess::CondRead
+                        | OpAccess::ReadCondWrite
+                )
+            })
+            .all(|m| {
+                let sz = u32::try_from(m.memory_size().size()).unwrap_or(8);
+                if ins.is_ip_rel_memory_operand() {
+                    self.exec.image_read(ins.ip_rel_memory_address(), sz).is_some()
+                } else {
+                    self.reg_known(m.base())
+                        && self.reg_known(m.index())
+                        && mem_ea.is_some_and(|ea| self.mem_bytes_known(ea, sz))
+                }
+            });
+        let self_zero = matches!(ins.mnemonic(), Mnemonic::Xor | Mnemonic::Sub)
+            && ins.op_count() >= 2
+            && ins.op0_kind() == OpKind::Register
+            && ins.op1_kind() == OpKind::Register
+            && ins.op0_register() == ins.op1_register();
+        let lea_ok = ins.mnemonic() == Mnemonic::Lea
+            && self.reg_known(ins.memory_base())
+            && self.reg_known(ins.memory_index());
+        let all_inputs_known = if ins.mnemonic() == Mnemonic::Lea {
+            lea_ok
+        } else if self_zero {
+            true
+        } else {
+            regs_ok && mems_ok
+        };
+
+        let reads_flags = ins.rflags_read() != 0;
+        let writes_flags = ins.rflags_modified() != 0;
+        let reads_cf = (ins.rflags_read() & iced_x86::RflagsBits::CF) != 0
+            && !matches!(
+                ins.mnemonic(),
+                Mnemonic::Rol
+                    | Mnemonic::Ror
+                    | Mnemonic::Shl
+                    | Mnemonic::Sal
+                    | Mnemonic::Shr
+                    | Mnemonic::Sar
+            );
+        let writes_cf = (ins.rflags_modified() & iced_x86::RflagsBits::CF) != 0;
+        let old_rsp = self.exec.rsp;
+        self.exec.exec_data(ins, next);
+
+        if ins.mnemonic() == Mnemonic::Popfq {
+            let mem_ok = self.mem_bytes_known(old_rsp, 8);
+            self.flags_known = mem_ok;
+            self.cf_known = mem_ok;
+        } else {
+            if writes_flags {
+                self.flags_known = all_inputs_known && (!reads_flags || self.flags_known);
+            }
+            if writes_cf {
+                self.cf_known = all_inputs_known && (!reads_cf || self.cf_known);
+            }
+        }
+
+        match ins.mnemonic() {
+            Mnemonic::Push => {
+                self.mark_mem(self.exec.rsp, 8, all_inputs_known);
+            }
+            Mnemonic::Pushfq => {
+                self.mark_mem(self.exec.rsp, 8, self.flags_known);
+            }
+            Mnemonic::Call => {
+                self.mark_mem(self.exec.rsp, 8, true);
+            }
+            Mnemonic::Pop if ins.op0_kind() == OpKind::Register => {
+                let k = self.mem_bytes_known(old_rsp, 8);
+                let dst = ins.op0_register().full_register();
+                if dst != Register::RSP {
+                    if k {
+                        self.known_regs.insert(dst);
+                    } else {
+                        self.known_regs.remove(&dst);
+                    }
+                }
+            }
+            _ => {
+                for u in info.used_registers() {
+                    if matches!(
+                        u.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    ) {
+                        let dst = u.register().full_register();
+                        if dst != Register::RSP {
+                            if all_inputs_known {
+                                self.known_regs.insert(dst);
+                            } else {
+                                self.known_regs.remove(&dst);
+                            }
+                        }
+                    }
+                }
+                if let Some(ea) = mem_ea {
+                    for m in info.used_memory() {
+                        if matches!(
+                            m.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        ) {
+                            let sz = u32::try_from(m.memory_size().size()).unwrap_or(8);
+                            self.mark_mem(ea, sz, all_inputs_known);
+                        }
+                    }
+                }
+            }
+        }
+        all_inputs_known
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TraceSemanticFacts {
+    pub(crate) known_cf: std::collections::BTreeMap<Rva, bool>,
+    pub(crate) known_regs_before:
+        std::collections::BTreeMap<Rva, std::collections::BTreeMap<Register, u64>>,
+    pub(crate) const_ops: std::collections::BTreeSet<Rva>,
+}
+
+/// Computes provably-constant incoming `CF` flags and register values at each
+/// instruction in `trace` using `HandlerTaintExec`.
+pub(crate) fn analyze_trace_facts(
+    pe: &PeImage<'_>,
+    trace: &DirectJumpTrace,
+) -> TraceSemanticFacts {
+    let mut facts = TraceSemanticFacts::default();
+    let Some(start_va) = pe
+        .optional
+        .image_base
+        .0
+        .checked_add(u64::from(trace.entry.0))
+    else {
+        return facts;
+    };
+    let mut state = HandlerTaintExec::new(pe, start_va);
+    for decoded in trace.instructions() {
+        if state.cf_known {
+            facts.known_cf.insert(decoded.rva, state.exec.cf);
+        }
+        let mut regs = std::collections::BTreeMap::new();
+        for &r in &state.known_regs {
+            if r != Register::RSP {
+                regs.insert(r, state.exec.reg(r));
+            }
+        }
+        if !regs.is_empty() {
+            facts.known_regs_before.insert(decoded.rva, regs);
+        }
+        let next = decoded.va.0.wrapping_add(decoded.bytes.len() as u64);
+        if state.step_data(&decoded.instruction, next) {
+            facts.const_ops.insert(decoded.rva);
+        }
+    }
+    facts
+}
+
+/// Returns a map of RVA -> known incoming `CF` flag for instructions in `trace`
+/// where `CF` is provably constant from prior handler-internal computations.
+pub(crate) fn trace_known_cf(
+    pe: &PeImage<'_>,
+    trace: &DirectJumpTrace,
+) -> std::collections::BTreeMap<Rva, bool> {
+    analyze_trace_facts(pe, trace).known_cf
+}
+
+/// Traces a VM handler from `start_rva` while folding provably-constant
+/// opaque conditional branches (e.g. `jnp`/`jp` driven by constant stack-slot
+/// arithmetic), stopping at real data-dependent branches or indirect dispatch.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn semantic_handler_trace(
+    pe: &PeImage<'_>,
+    start_rva: Rva,
+    max_steps: usize,
+) -> Option<DirectJumpTrace> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(start_rva.0))?;
+    let mut state = HandlerTaintExec::new(pe, start_va);
+    let mut instructions: Vec<DecodedInstruction> = Vec::new();
+    let mut visited: HashSet<u64> = HashSet::new();
+
+    for steps in 1..=max_steps {
+        let (ins, bytes) = decode_at(pe, state.exec.rip)?;
+        let rva = Rva(u32::try_from(state.exec.rip.checked_sub(base)?).ok()?);
+        instructions.push(DecodedInstruction {
+            rva,
+            va: Va(state.exec.rip),
+            bytes,
+            instruction: ins,
+        });
+        let flow = ins.flow_control();
+        let next = state.exec.rip.wrapping_add(ins.len() as u64);
+        match flow {
+            FlowControl::IndirectBranch | FlowControl::Return | FlowControl::IndirectCall => {
+                if flow == FlowControl::IndirectBranch
+                    && ins.op0_kind() == OpKind::Register
+                    && state.reg_known(ins.op0_register())
+                {
+                    let target = state.exec.reg(ins.op0_register());
+                    if pe.optional.image_base.checked_rva_of(Va(target)).is_some()
+                        && !visited.contains(&target)
+                    {
+                        visited.insert(target);
+                        state.exec.rip = target;
+                        continue;
+                    }
+                }
+                let stop_kind = match flow {
+                    FlowControl::Return => DirectJumpTraceStopKind::Return,
+                    _ => DirectJumpTraceStopKind::IndirectBranch,
+                };
+                let start = instructions.first().map_or(start_rva, |i| i.rva);
+                return Some(DirectJumpTrace {
+                    entry: start_rva,
+                    fragments: vec![DirectJumpFragment {
+                        start,
+                        end: rva,
+                        instructions,
+                        next_fragment: None,
+                    }],
+                    stop: DirectJumpTraceStop {
+                        kind: stop_kind,
+                        at: rva,
+                        direct_target: None,
+                        fallthrough: None,
+                        detail: Some("semantic-handler".to_owned()),
+                    },
+                    decoded_instructions: steps,
+                    conditional_continuations: Vec::new(),
+                });
+            }
+            FlowControl::ConditionalBranch => {
+                let target = ins.near_branch64();
+                let next_va = if target == next {
+                    next
+                } else if state.flags_known {
+                    if state.exec.cond(ins.condition_code()) {
+                        target
+                    } else {
+                        next
+                    }
+                } else {
+                    let start = instructions.first().map_or(start_rva, |i| i.rva);
+                    return Some(DirectJumpTrace {
+                        entry: start_rva,
+                        fragments: vec![DirectJumpFragment {
+                            start,
+                            end: rva,
+                            instructions,
+                            next_fragment: None,
+                        }],
+                        stop: DirectJumpTraceStop {
+                            kind: DirectJumpTraceStopKind::ConditionalBranch,
+                            at: rva,
+                            direct_target: pe
+                                .optional
+                                .image_base
+                                .checked_rva_of(Va(target)),
+                            fallthrough: pe
+                                .optional
+                                .image_base
+                                .checked_rva_of(Va(next)),
+                            detail: Some("semantic-handler".to_owned()),
+                        },
+                        decoded_instructions: steps,
+                        conditional_continuations: Vec::new(),
+                    });
+                };
+                if visited.contains(&next_va) {
+                    return None;
+                }
+                visited.insert(next_va);
+                state.exec.rip = next_va;
+                continue;
+            }
+            _ => {}
+        }
+
+        state.step_data(&ins, next);
+
+        state.exec.rip = match flow {
+            FlowControl::UnconditionalBranch | FlowControl::Call => {
+                let target = ins.near_branch64();
+                if target != 0 { target } else { next }
+            }
+            _ => next,
+        };
+    }
+    None
+}
+
+pub(crate) struct TransitionTraceEval {
+    pub regs: std::collections::BTreeMap<Register, u64>,
+    pub new_vsp_candidates: Vec<Register>,
+}
+
+pub(crate) fn evaluate_transition_trace(
+    pe: &PeImage<'_>,
+    entry_rva: Rva,
+    trace: &DirectJumpTrace,
+    old_vsp: Register,
+    popped_target: u64,
+) -> TransitionTraceEval {
+    const SYNTHETIC_VSP: u64 = 0x7FFF_0000_0000;
+    const GPRS: [Register; 16] = [
+        Register::RAX,
+        Register::RBX,
+        Register::RCX,
+        Register::RDX,
+        Register::RSI,
+        Register::RDI,
+        Register::RBP,
+        Register::RSP,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R11,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ];
+    let entry_va = pe.optional.image_base.0.wrapping_add(u64::from(entry_rva.0));
+    let mut exec = Exec::new(pe, entry_va);
+    exec.set_reg(old_vsp, SYNTHETIC_VSP);
+    exec.write_mem(SYNTHETIC_VSP, 8, popped_target);
+    for di in trace.instructions() {
+        let ins = &di.instruction;
+        exec.exec_data(ins, ins.next_ip());
+    }
+    let mut regs = std::collections::BTreeMap::new();
+    let mut new_vsp_candidates = Vec::new();
+    for gpr in GPRS {
+        let val = exec.reg(gpr);
+        regs.insert(gpr, val);
+        if gpr != Register::RSP && val == SYNTHETIC_VSP.wrapping_add(8) {
+            new_vsp_candidates.push(gpr);
+        }
+    }
+    TransitionTraceEval {
+        regs,
+        new_vsp_candidates,
     }
 }

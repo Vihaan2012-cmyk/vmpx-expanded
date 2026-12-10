@@ -82,6 +82,11 @@ pub struct TableIndexedDispatch {
     /// unlike the keyless table dispatch (`None`). See `decode_table_indexed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyed: Option<KeyedTransformCodec>,
+    /// Keyed-opcode table-indexed dispatch (VMProtect 3.x): the opcode byte
+    /// loaded from `[vip]` is transformed with the rolling key (updating the
+    /// key forward) before indexing into the static handler table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyed_opcode: Option<KeyedTransformCodec>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -355,7 +360,14 @@ impl RelativeDispatchCodec {
         // static data addressed by the table base, not the VIP.
         let (opcode_address, vip) = consume_vip(state.vip, table.opcode_width, direction)?;
         let encoded_opcode = read_bytes(pe, opcode_address, table.opcode_width.bytes())?;
-        let opcode = little_endian_value(&encoded_opcode);
+        let raw_opcode = little_endian_value(&encoded_opcode);
+        let (opcode, key_after_opcode) = match &table.keyed_opcode {
+            None => (raw_opcode, state.rolling_key),
+            Some(codec) => {
+                let decoded = codec.decode(raw_opcode, state.rolling_key)?;
+                (decoded.decoded, decoded.key_after)
+            }
+        };
         let table_base = table.table_base.unwrap_or(state.handler);
         let entry_offset = opcode.checked_mul(u64::from(table.stride)).ok_or_else(|| {
             BytecodeDecodeError::Address {
@@ -376,9 +388,9 @@ impl RelativeDispatchCodec {
         // self-protection) transforms the entry with the rolling key first, and
         // threads the updated key forward.
         let (displacement_value, rolling_key_after) = match &table.keyed {
-            None => (entry_value, state.rolling_key),
+            None => (entry_value, key_after_opcode),
             Some(codec) => {
-                let decoded = codec.decode(entry_value, state.rolling_key)?;
+                let decoded = codec.decode(entry_value, key_after_opcode)?;
                 (decoded.decoded, decoded.key_after)
             }
         };

@@ -172,53 +172,63 @@ fn decode_entry_stream(
 /// full-width `mov reg, rsp` on the call-target trace before any nested call.
 fn last_rsp_capture(
     pe: &PeImage<'_>,
-    call_target: Rva,
+    start: Rva,
     limits: DirectJumpTraceLimits,
 ) -> Result<Option<iced_x86::Register>, DisasmError> {
     use iced_x86::{FlowControl, Mnemonic, OpKind, Register};
-    let trace = trace_direct_jump_fragments(pe, call_target, limits)?;
-    // The VM operand-stack pointer is the stack-pointer snapshot that is still
-    // live when the first handler dispatches. A heavily mutated bootstrap may
-    // take several `mov reg,rsp` / `lea reg,[rsp+disp]` snapshots before
-    // dispatch, with the earlier destinations repurposed afterwards (e.g.
-    // `mov r11,rsp` ... `lea r11,[rbp-200h]`), so the *last* snapshot before
-    // any call is the surviving cursor; the earlier ones are mutation decoys.
-    // A wrong choice makes handler shapes fail closed (the VM stalls) rather
-    // than mis-decode, so taking the final snapshot never trades soundness.
-    let mut cursor = None;
-    for decoded in trace.instructions() {
-        let instruction = &decoded.instruction;
-        if instruction.flow_control() == FlowControl::Call {
-            // `call $+5` is VMProtect's 64-bit push idiom, not a real call; it does
-            // not end the register-snapshot search. A genuine call does.
-            if instruction.is_call_near() && instruction.near_branch64() == instruction.next_ip() {
-                continue;
+    let scan = |trace: &vmpx_disasm::DirectJumpTrace, stop_on_call: bool| -> Option<Register> {
+        let mut cursor = None;
+        for decoded in trace.instructions() {
+            let instruction = &decoded.instruction;
+            if stop_on_call && instruction.flow_control() == FlowControl::Call {
+                if instruction.is_call_near() && instruction.near_branch64() == instruction.next_ip() {
+                    continue;
+                }
+                break;
             }
-            break;
+            if instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op0_register().size() == 8
+                && instruction.op1_register() == Register::RSP
+                && instruction.op0_register() != Register::RSP
+            {
+                cursor = Some(instruction.op0_register());
+            }
+            // Mutated bootstraps capture the stack pointer with `lea reg,[rsp+disp]`
+            // or `lea reg,[rsp+index+disp]` (e.g. `lea rdi,[rsp+r11-...]`).
+            if instruction.mnemonic() == Mnemonic::Lea
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 8
+                && instruction.op0_register() != Register::RSP
+                && instruction.memory_base() == Register::RSP
+            {
+                cursor = Some(instruction.op0_register());
+            }
+            // Once RSP is switched to a non-RSP register (the VM scratch/context area),
+            // any subsequent RSP-relative snapshots are not the native stack cursor.
+            if cursor.is_some()
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::RSP
+                && matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Lea)
+                && (instruction.mnemonic() == Mnemonic::Mov
+                    || instruction.memory_base() != Register::RSP)
+            {
+                break;
+            }
         }
-        if instruction.mnemonic() == Mnemonic::Mov
-            && instruction.op0_kind() == OpKind::Register
-            && instruction.op1_kind() == OpKind::Register
-            && instruction.op0_register().size() == 8
-            && instruction.op1_register() == Register::RSP
-            && instruction.op0_register() != Register::RSP
-        {
-            cursor = Some(instruction.op0_register());
-        }
-        // Mutated bootstraps capture the stack pointer with `lea reg,[rsp+disp]`
-        // instead of `mov reg,rsp` (e.g. `lea rbp,[rsp-28h]`). Base must be RSP
-        // with no index; the frame layout recovers the displacement separately.
-        if instruction.mnemonic() == Mnemonic::Lea
-            && instruction.op0_kind() == OpKind::Register
-            && instruction.op0_register().size() == 8
-            && instruction.op0_register() != Register::RSP
-            && instruction.memory_base() == Register::RSP
-            && instruction.memory_index() == Register::None
-        {
-            cursor = Some(instruction.op0_register());
-        }
+        cursor
+    };
+    let trace = trace_direct_jump_fragments(pe, start, limits)?;
+    if let Some(cursor) = scan(&trace, true) {
+        return Ok(Some(cursor));
     }
-    Ok(cursor)
+    if let Some(semantic) = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, start, 200_000)
+        && let Some(cursor) = scan(&semantic, false)
+    {
+        return Ok(Some(cursor));
+    }
+    Ok(None)
 }
 
 /// The linear VM stream of an entry, decoded without requiring a fully proven
@@ -285,17 +295,12 @@ pub(crate) fn prepare_entry_stream(
     let vsp = match native_frame.cursor_architectural_register {
         Some(register) if native_frame.status == RecoveryStatus::Recovered => register.to_iced(),
         _ => {
-            let captured = entry
-                .call_target
-                .map(|target| last_rsp_capture(pe, target, limits.trace))
-                .transpose()?
-                .flatten();
-            match captured {
+            let start = entry
+                .bootstrap_rva
+                .or(entry.call_target)
+                .unwrap_or(entry.rva);
+            match last_rsp_capture(pe, start, limits.trace)? {
                 Some(register) => register,
-                // No distinct VSP snapshot: a VM that pops/pushes its operand stack
-                // on RSP directly (`lea rsp,[rsp+8]`) uses RSP itself as the cursor.
-                // A wrong cursor fails closed (handlers stall), so this never
-                // mis-decodes; gated with the other multi-stage accommodations.
                 None if crate::symbolic_hook::multi_stage_codec_enabled() => {
                     iced_x86::Register::RSP
                 }

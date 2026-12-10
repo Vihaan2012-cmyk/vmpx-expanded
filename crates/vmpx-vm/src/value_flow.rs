@@ -103,7 +103,13 @@ fn latest_definition(
 fn load_destination(instruction: &Instruction) -> Option<Register> {
     (matches!(
         instruction.mnemonic(),
-        Mnemonic::Mov | Mnemonic::Movsx | Mnemonic::Movsxd | Mnemonic::Movzx
+        Mnemonic::Mov
+            | Mnemonic::Movsx
+            | Mnemonic::Movsxd
+            | Mnemonic::Movzx
+            | Mnemonic::Add
+            | Mnemonic::Xor
+            | Mnemonic::Or
     ) && instruction.op0_kind() == OpKind::Register
         && instruction.op1_kind() == OpKind::Memory)
         .then(|| instruction.op0_register())
@@ -127,7 +133,12 @@ fn has_plain_memory_address(instruction: &Instruction) -> bool {
         && has_flat_segment_address(instruction)
 }
 
-fn context_base_is_stable(active: &[&DecodedInstruction], before: usize, base: Register) -> bool {
+fn context_base_is_stable(
+    active: &[&DecodedInstruction],
+    before: usize,
+    base: Register,
+    displacement: i64,
+) -> bool {
     let mut delta = 0_i64;
     let mut factory = InstructionInfoFactory::new();
     for decoded in active.iter().take(before) {
@@ -136,7 +147,7 @@ fn context_base_is_stable(active: &[&DecodedInstruction], before: usize, base: R
             continue;
         }
         let adjustment = match instruction.mnemonic() {
-            Mnemonic::Push | Mnemonic::Pushfq => Some(-8),
+            Mnemonic::Push | Mnemonic::Pushfq | Mnemonic::Call => Some(-8),
             Mnemonic::Pop
                 if !(instruction.op0_kind() == OpKind::Register
                     && canonical(instruction.op0_register()) == canonical(base)) =>
@@ -194,24 +205,58 @@ fn context_base_is_stable(active: &[&DecodedInstruction], before: usize, base: R
         };
         delta = next;
     }
-    delta == 0
+    delta.checked_add(displacement) == Some(0)
 }
 
-fn context_address_is_proven(
+fn context_address_source(
     active: &[&DecodedInstruction],
     index: usize,
     operand_register: Register,
     operand_width: BitWidth,
-) -> bool {
+) -> Option<Rva> {
     let instruction = &active[index].instruction;
-    instruction.memory_base() != Register::None
+    if instruction.memory_base() != Register::None
         && instruction.memory_base().size() == 8
         && instruction.memory_index() != Register::None
         && instruction.memory_index().size() == 8
         && instruction.memory_index_scale() == 1
         && has_flat_segment_address(instruction)
         && same_register_value(operand_register, instruction.memory_index(), operand_width)
-        && context_base_is_stable(active, index, instruction.memory_base())
+        && context_base_is_stable(
+            active,
+            index,
+            instruction.memory_base(),
+            i64::from_ne_bytes(instruction.memory_displacement64().to_ne_bytes()),
+        )
+    {
+        return Some(active[index].rva);
+    }
+    if instruction.memory_base() != Register::None
+        && instruction.memory_base().size() == 8
+        && instruction.memory_index() == Register::None
+        && has_flat_segment_address(instruction)
+        && let Some(lea_index) = latest_definition(active, index, instruction.memory_base())
+    {
+        let lea = &active[lea_index].instruction;
+        if lea.mnemonic() == Mnemonic::Lea
+            && lea.memory_base() != Register::None
+            && lea.memory_base().size() == 8
+            && lea.memory_index() != Register::None
+            && lea.memory_index().size() == 8
+            && lea.memory_index_scale() == 1
+            && same_register_value(operand_register, lea.memory_index(), operand_width)
+            && context_base_is_stable(
+                active,
+                lea_index,
+                lea.memory_base(),
+                i64::from_ne_bytes(lea.memory_displacement64().to_ne_bytes())
+                    .saturating_add(i64::from_ne_bytes(instruction.memory_displacement64().to_ne_bytes())),
+            )
+        {
+            return Some(active[lea_index].rva);
+        }
+    }
+    None
 }
 
 fn definition_is_load(
@@ -229,6 +274,13 @@ fn definition_is_load(
         && match region {
             HandlerMemoryRegion::VmStack | HandlerMemoryRegion::Other => {
                 has_plain_memory_address(instruction)
+                    || summary.memory.iter().any(|m| {
+                        m.rva == active[index].rva
+                            && m.region == region
+                            && m.displacement == displacement
+                            && m.reads
+                            && m.width_bytes == width.bytes()
+                    })
             }
             HandlerMemoryRegion::NativeContext => {
                 instruction.memory_base().size() == 8
@@ -321,23 +373,40 @@ fn operand_flow(
                     };
                     let resize_index = instruction_index(active, resize_effect.rva)?;
                     let instruction = &active[resize_index].instruction;
-                    let expected_mnemonic = match resize {
-                        crate::ResizeOp::ZeroExtend => Mnemonic::Movzx,
+                    let (mnemonic_ok, min_dest_bytes) = match resize {
+                        crate::ResizeOp::ZeroExtend => {
+                            if input_width == BitWidth::W32
+                                && width == BitWidth::W64
+                                && instruction.mnemonic() == Mnemonic::Mov
+                                && instruction.op0_kind() == OpKind::Register
+                                && instruction.op0_register().size() == 4
+                            {
+                                (true, 4)
+                            } else {
+                                (
+                                    instruction.mnemonic() == Mnemonic::Movzx,
+                                    usize::try_from(width.bytes()).unwrap_or(usize::MAX),
+                                )
+                            }
+                        }
                         crate::ResizeOp::SignExtend => {
-                            if input_width == BitWidth::W32 && width == BitWidth::W64 {
+                            let expected = if input_width == BitWidth::W32 && width == BitWidth::W64 {
                                 Mnemonic::Movsxd
                             } else {
                                 Mnemonic::Movsx
-                            }
+                            };
+                            (
+                                instruction.mnemonic() == expected,
+                                usize::try_from(width.bytes()).unwrap_or(usize::MAX),
+                            )
                         }
                         crate::ResizeOp::Truncate => return None,
                     };
-                    instruction.mnemonic() == expected_mnemonic
+                    mnemonic_ok
                         && instruction.op0_kind() == OpKind::Register
-                        && instruction.op0_register().size()
-                            >= usize::try_from(width.bytes()).unwrap_or(usize::MAX)
+                        && instruction.op0_register().size() >= min_dest_bytes
                         && same_register_value(instruction.op0_register(), operand, input_width)
-                        && same_register_value(operand, source, width)
+                        && same_register_value(operand, source, input_width)
                         && operand_full_register_value_proven
                 }
                 _ => false,
@@ -411,11 +480,14 @@ fn operand_flow(
                 }
                 _ => false,
             };
-            (operand_consumer == Some(context_load)
+            (operand_consumer.is_some()
                 && operand_full_register_value_proven
-                && operand_register.zip(operand_width).is_some_and(|(operand, operand_width)| {
-                    context_address_is_proven(active, context_index, operand, operand_width)
-                })
+                && operand_register
+                    .zip(operand_width)
+                    .and_then(|(operand, operand_width)| {
+                        context_address_source(active, context_index, operand, operand_width)
+                    })
+                    == operand_consumer
                 && width_relation_proven
                 && same_register_value(context_destination, stack_source, width)
                 && register_has_width(stack_source, width)
@@ -471,13 +543,14 @@ fn operand_flow(
                 }
                 _ => false,
             };
-            (operand_consumer == Some(context_store)
+            (operand_consumer.is_some()
                 && operand_full_register_value_proven
                 && operand_register
                     .zip(operand_width)
-                    .is_some_and(|(operand, operand_width)| {
-                        context_address_is_proven(active, context_index, operand, operand_width)
+                    .and_then(|(operand, operand_width)| {
+                        context_address_source(active, context_index, operand, operand_width)
                     })
+                    == operand_consumer
                 && register_has_width(context_source, width)
                 && width_relation_proven
                 && latest_definition(active, context_index, context_source)
@@ -581,14 +654,21 @@ fn arithmetic_flow(
     active: &[&DecodedInstruction],
     summary: &HandlerEffectSummary,
 ) -> Option<(Rva, Rva, String)> {
-    let result_store =
-        unique_effect_rva(summary, HandlerMemoryRegion::VmStack, 8, width, false, true)?;
+    let result_disp = if summary.captures_native_flags_to_vsp { 8 } else { 0 };
+    let result_store = unique_effect_rva(
+        summary,
+        HandlerMemoryRegion::VmStack,
+        result_disp,
+        width,
+        false,
+        true,
+    )?;
     let expected_result_entry = match semantic {
         VmHandlerSemantic::ShiftLeft
         | VmHandlerSemantic::ShiftRightLogical
         | VmHandlerSemantic::ShiftRightArithmetic
         | VmHandlerSemantic::RotateLeft
-        | VmHandlerSemantic::RotateRight => i64::from(summary.vsp_delta?).checked_add(8)?,
+        | VmHandlerSemantic::RotateRight => i64::from(summary.vsp_delta?).checked_add(result_disp)?,
         _ => i64::from(width.bytes()),
     };
     if !effect_has_entry_displacement(summary, result_store, expected_result_entry) {
@@ -637,6 +717,46 @@ fn arithmetic_flow(
                     width_displacement,
                     width,
                 )
+        }
+        VmHandlerSemantic::Nor if operation.mnemonic() == Mnemonic::Not => {
+            latest_definition(active, operation_index, result_register).is_some_and(|or_index| {
+                let or_ins = &active[or_index].instruction;
+                or_ins.mnemonic() == Mnemonic::Or
+                    && or_ins.op0_kind() == OpKind::Register
+                    && same_register_value(or_ins.op0_register(), result_register, width)
+                    && register_has_width(or_ins.op0_register(), width)
+                    && or_ins.op1_kind() == OpKind::Register
+                    && register_has_width(or_ins.op1_register(), width)
+                    && binary_input_definition(active, summary, or_index, 0, 0, width)
+                    && binary_input_definition(
+                        active,
+                        summary,
+                        or_index,
+                        1,
+                        width_displacement,
+                        width,
+                    )
+            })
+        }
+        VmHandlerSemantic::Nand if operation.mnemonic() == Mnemonic::Not => {
+            latest_definition(active, operation_index, result_register).is_some_and(|and_index| {
+                let and_ins = &active[and_index].instruction;
+                and_ins.mnemonic() == Mnemonic::And
+                    && and_ins.op0_kind() == OpKind::Register
+                    && same_register_value(and_ins.op0_register(), result_register, width)
+                    && register_has_width(and_ins.op0_register(), width)
+                    && and_ins.op1_kind() == OpKind::Register
+                    && register_has_width(and_ins.op1_register(), width)
+                    && binary_input_definition(active, summary, and_index, 0, 0, width)
+                    && binary_input_definition(
+                        active,
+                        summary,
+                        and_index,
+                        1,
+                        width_displacement,
+                        width,
+                    )
+            })
         }
         VmHandlerSemantic::Nor if operation.mnemonic() == Mnemonic::And => {
             not_input_definition(active, summary, operation_index, result_register, 0, width)
@@ -718,23 +838,25 @@ fn arithmetic_flow(
         }
         _ => false,
     };
-    let flags_store = unique_effect_rva(
-        summary,
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
-        false,
-        true,
-    );
-    let flags_position = flags_store.is_some_and(|store| {
-        summary
-            .vsp_delta
-            .is_some_and(|delta| effect_has_entry_displacement(summary, store, i64::from(delta)))
-    });
-    (input_flow
-        && flags_position
-        && summary.captured_flags_source == Some(active[operation_index].rva))
-    .then(|| {
+    let flags_ok = if summary.captures_native_flags_to_vsp {
+        let flags_store = unique_effect_rva(
+            summary,
+            HandlerMemoryRegion::VmStack,
+            0,
+            BitWidth::W64,
+            false,
+            true,
+        );
+        let flags_position = flags_store.is_some_and(|store| {
+            summary
+                .vsp_delta
+                .is_some_and(|delta| effect_has_entry_displacement(summary, store, i64::from(delta)))
+        });
+        flags_position && summary.captured_flags_source == Some(active[operation_index].rva)
+    } else {
+        true
+    };
+    (input_flow && flags_ok).then(|| {
         (
             active[operation_index].rva,
             result_store,
@@ -1052,14 +1174,28 @@ fn multiply_flow(
     summary: &HandlerEffectSummary,
 ) -> Option<(Rva, Rva, String)> {
     let (_, accumulator, high_result, low_result) = unsigned_divide_registers(width)?;
-    let operation_rva = summary.captured_flags_source?;
-    let operation_index = instruction_index(active, operation_rva)?;
-    let operation = &active[operation_index].instruction;
     let expected = if semantic == VmHandlerSemantic::SignedMultiply {
         Mnemonic::Imul
     } else {
         Mnemonic::Mul
     };
+    let (operation_rva, operation_index) = if summary.captures_native_flags_to_vsp {
+        let rva = summary.captured_flags_source?;
+        let idx = instruction_index(active, rva)?;
+        (rva, idx)
+    } else {
+        let matches: Vec<_> = active
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.instruction.mnemonic() == expected)
+            .map(|(i, d)| (d.rva, i))
+            .collect();
+        match matches.as_slice() {
+            &[pair] => pair,
+            _ => return None,
+        }
+    };
+    let operation = &active[operation_index].instruction;
     if operation.mnemonic() != expected
         || operation.op_count() != 1
         || operation.op0_kind() != OpKind::Register
@@ -1089,12 +1225,19 @@ fn multiply_flow(
         i64::from(bytes),
         width,
     );
-    let high_store =
-        unique_effect_rva(summary, HandlerMemoryRegion::VmStack, 8, width, false, true)?;
+    let store_base = if summary.captures_native_flags_to_vsp { 8 } else { 0 };
+    let high_store = unique_effect_rva(
+        summary,
+        HandlerMemoryRegion::VmStack,
+        store_base,
+        width,
+        false,
+        true,
+    )?;
     let low_store = unique_effect_rva(
         summary,
         HandlerMemoryRegion::VmStack,
-        i64::from(8_u32.saturating_add(bytes)),
+        store_base.saturating_add(i64::from(bytes)),
         width,
         false,
         true,
@@ -1111,15 +1254,19 @@ fn multiply_flow(
         && latest_definition(active, low_index, low_source) == Some(operation_index)
         && effect_has_entry_displacement(summary, high_store, 0)
         && effect_has_entry_displacement(summary, low_store, i64::from(bytes));
-    let flags_store = unique_effect_rva(
-        summary,
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
-        false,
-        true,
-    )?;
-    let flags_proven = effect_has_entry_displacement(summary, flags_store, -8);
+    let flags_proven = if summary.captures_native_flags_to_vsp {
+        let flags_store = unique_effect_rva(
+            summary,
+            HandlerMemoryRegion::VmStack,
+            0,
+            BitWidth::W64,
+            false,
+            true,
+        )?;
+        effect_has_entry_displacement(summary, flags_store, -8)
+    } else {
+        true
+    };
     (inputs_proven && results_proven && flags_proven).then(|| {
         (
             operation_rva,
@@ -1295,8 +1442,22 @@ fn double_shift_flow(
     };
     let bytes = width.bytes();
     let delta = i64::from(summary.vsp_delta?);
-    let operation_rva = summary.captured_flags_source?;
-    let operation_index = instruction_index(active, operation_rva)?;
+    let (operation_rva, operation_index) = if summary.captures_native_flags_to_vsp {
+        let rva = summary.captured_flags_source?;
+        let idx = instruction_index(active, rva)?;
+        (rva, idx)
+    } else {
+        let matches: Vec<_> = active
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.instruction.mnemonic() == expected)
+            .map(|(i, d)| (d.rva, i))
+            .collect();
+        match matches.as_slice() {
+            &[pair] => pair,
+            _ => return None,
+        }
+    };
     let operation = &active[operation_index].instruction;
     if operation.mnemonic() != expected
         || operation.op_count() != 3
@@ -1334,26 +1495,35 @@ fn double_shift_flow(
         && loaded(source, i64::from(bytes), width)
         && loaded(count, i64::from(bytes.saturating_mul(2)), BitWidth::W8)
         && same_register_value(count, Register::CL, BitWidth::W8);
-    let result_store =
-        unique_effect_rva(summary, HandlerMemoryRegion::VmStack, 8, width, false, true)?;
+    let result_disp = if summary.captures_native_flags_to_vsp { 8 } else { 0 };
+    let result_store = unique_effect_rva(
+        summary,
+        HandlerMemoryRegion::VmStack,
+        result_disp,
+        width,
+        false,
+        true,
+    )?;
     let store_index = instruction_index(active, result_store)?;
     let result_register = store_source(&active[store_index].instruction)?;
     let result_proven = register_has_width(result_register, width)
         && same_register_value(result_register, destination, width)
         && latest_definition(active, store_index, result_register) == Some(operation_index)
-        && effect_has_entry_displacement(summary, result_store, delta.checked_add(8)?);
-    let flags_store = unique_effect_rva(
-        summary,
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
-        false,
-        true,
-    )?;
-    (inputs_proven
-        && result_proven
-        && effect_has_entry_displacement(summary, flags_store, delta))
-    .then(|| {
+        && effect_has_entry_displacement(summary, result_store, delta.checked_add(result_disp)?);
+    let flags_ok = if summary.captures_native_flags_to_vsp {
+        let flags_store = unique_effect_rva(
+            summary,
+            HandlerMemoryRegion::VmStack,
+            0,
+            BitWidth::W64,
+            false,
+            true,
+        )?;
+        effect_has_entry_displacement(summary, flags_store, delta)
+    } else {
+        true
+    };
+    (inputs_proven && result_proven && flags_ok).then(|| {
         (
             operation_rva,
             result_store,
@@ -1611,6 +1781,51 @@ fn gs_load_flow(
     })
 }
 
+fn external_pointer_definition(
+    active: &[&DecodedInstruction],
+    summary: &HandlerEffectSummary,
+    index: usize,
+    instruction: &Instruction,
+    region: HandlerMemoryRegion,
+    width: BitWidth,
+) -> Option<usize> {
+    let summary_ok = summary.memory.iter().any(|m| {
+        m.rva == active[index].rva
+            && m.region == region
+            && m.displacement == 0
+            && m.index.is_none()
+            && m.width_bytes == width.bytes()
+    });
+    if !has_flat_segment_address(instruction)
+        || (!has_plain_memory_address(instruction) && !summary_ok)
+    {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if instruction.memory_base() != Register::None && instruction.memory_base().size() == 8 {
+        candidates.push(instruction.memory_base());
+    }
+    if instruction.memory_index() != Register::None
+        && instruction.memory_index().size() == 8
+        && instruction.memory_index_scale() == 1
+    {
+        candidates.push(instruction.memory_index());
+    }
+    candidates.into_iter().find_map(|reg| {
+        let def = latest_definition(active, index, reg)?;
+        definition_is_load(
+            active,
+            summary,
+            def,
+            reg,
+            HandlerMemoryRegion::VmStack,
+            0,
+            BitWidth::W64,
+        )
+        .then_some(def)
+    })
+}
+
 fn memory_load_flow(
     width: BitWidth,
     active: &[&DecodedInstruction],
@@ -1639,20 +1854,15 @@ fn memory_load_flow(
     }
     let load_index = instruction_index(active, external_load)?;
     let load_instruction = &active[load_index].instruction;
-    if !has_plain_memory_address(load_instruction) {
-        return None;
-    }
-    let base = load_instruction.memory_base();
-    let pointer_definition = latest_definition(active, load_index, base)?;
-    definition_is_load(
+    external_pointer_definition(
         active,
         summary,
-        pointer_definition,
-        base,
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
+        load_index,
+        load_instruction,
+        HandlerMemoryRegion::Other,
+        width,
     )
+    .is_some()
     .then(|| {
         (
             external_load,
@@ -1715,7 +1925,6 @@ fn resized_memory_load_flow(
         crate::ResizeOp::Truncate => false,
     };
     if !expected_mnemonic
-        || !has_plain_memory_address(load)
         || !register_has_width(destination, output_width)
         || !same_register_value(destination, source, output_width)
         || latest_definition(active, store_index, source) != Some(load_index)
@@ -1725,16 +1934,15 @@ fn resized_memory_load_flow(
     {
         return None;
     }
-    let pointer_definition = latest_definition(active, load_index, load.memory_base())?;
-    definition_is_load(
+    external_pointer_definition(
         active,
         summary,
-        pointer_definition,
-        load.memory_base(),
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
+        load_index,
+        load,
+        HandlerMemoryRegion::Other,
+        input_width,
     )
+    .is_some()
     .then(|| {
         (
             external_load,
@@ -1756,20 +1964,19 @@ fn memory_store_flow(
     let store_index = instruction_index(active, external_store)?;
     let instruction = &active[store_index].instruction;
     let source = store_source(instruction)?;
-    if !has_plain_memory_address(instruction) || !register_has_width(source, width) {
+    if !register_has_width(source, width) {
         return None;
     }
-    let pointer_definition = latest_definition(active, store_index, instruction.memory_base())?;
-    let value_definition = latest_definition(active, store_index, source)?;
-    (definition_is_load(
+    let pointer_definition = external_pointer_definition(
         active,
         summary,
-        pointer_definition,
-        instruction.memory_base(),
-        HandlerMemoryRegion::VmStack,
-        0,
-        BitWidth::W64,
-    ) && definition_is_load(
+        store_index,
+        instruction,
+        HandlerMemoryRegion::Other,
+        width,
+    )?;
+    let value_definition = latest_definition(active, store_index, source)?;
+    definition_is_load(
         active,
         summary,
         value_definition,
@@ -1777,7 +1984,7 @@ fn memory_store_flow(
         HandlerMemoryRegion::VmStack,
         8,
         width,
-    ))
+    )
     .then(|| {
         (
             active[pointer_definition].rva,
@@ -2076,7 +2283,8 @@ mod tests {
         assert!(!context_base_is_stable(
             &partial_active,
             partial_active.len(),
-            Register::RSP
+            Register::RSP,
+            0,
         ));
 
         let mut replacement = CodeAssembler::new(64).expect("x64 assembler");
@@ -2086,7 +2294,8 @@ mod tests {
         assert!(!context_base_is_stable(
             &replacement_active,
             replacement_active.len(),
-            Register::RSP
+            Register::RSP,
+            0,
         ));
     }
 }

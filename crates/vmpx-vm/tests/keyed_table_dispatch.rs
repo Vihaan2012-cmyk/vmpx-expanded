@@ -76,6 +76,7 @@ fn keyed_codec(width: BitWidth) -> RelativeDispatchCodec {
                 transforms: TransformChain { transforms: vec![] },
                 update_key_operation: None,
             }),
+            keyed_opcode: None,
         }),
     }
 }
