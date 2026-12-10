@@ -113,6 +113,9 @@ pub fn analyze_vm_exit(
         trace = semantic_trace;
     }
     if trace.stop.kind != DirectJumpTraceStopKind::Return {
+        if std::env::var_os("VMPX_VMEXIT_DEBUG").is_some() {
+            eprintln!("[vmexit-debug] entry={} stop={:?}", entry, trace.stop);
+        }
         return Ok(failure(
             entry,
             vec!["native handler does not terminate in RET".to_owned()],
@@ -124,7 +127,11 @@ pub fn analyze_vm_exit(
     {
         return Ok(syntactic);
     }
-    Ok(analyze_vm_exit_semantic(entry, vsp, &trace).unwrap_or(syntactic))
+    let sem = analyze_vm_exit_semantic(entry, vsp, &trace);
+    if sem.is_none() && std::env::var_os("VMPX_VMEXIT_DEBUG").is_some() {
+        eprintln!("[vmexit-debug] entry={} semantic returned None (vsp={:?}, insns={})", entry, vsp, trace.instructions().count());
+    }
+    Ok(sem.unwrap_or(syntactic))
 }
 
 fn analyze_vm_exit_syntactic(
@@ -420,6 +427,9 @@ fn analyze_vm_exit_semantic(
     let mut flags_val: Option<(ExitVal, Rva)> = None;
     let mut stack_switch: Option<Rva> = None;
     let mut cf = false;
+    let mut zf = false;
+    let mut sf = false;
+    let mut of = false;
 
     let write_stack = |stack_slots: &mut BTreeMap<i64, ExitVal>,
                        stack_bytes: &mut BTreeMap<i64, u8>,
@@ -542,14 +552,21 @@ fn analyze_vm_exit_semantic(
             return Some(ExitVal::Const(ins.ip_rel_memory_address()));
         }
         let base = read_reg(regs, ins.memory_base());
-        let idx = match read_reg(regs, ins.memory_index()) {
-            ExitVal::Const(v) => (v as i64).wrapping_mul(i64::from(ins.memory_index_scale())),
-            _ => return None,
-        };
+        let idx_val = read_reg(regs, ins.memory_index());
+        let scale = i64::from(ins.memory_index_scale());
         let disp = ins.memory_displacement64() as i64;
-        match base {
-            ExitVal::VspOffset(b) => Some(ExitVal::VspOffset(b.wrapping_add(idx).wrapping_add(disp))),
-            ExitVal::Const(b) => Some(ExitVal::Const((b as i64).wrapping_add(idx).wrapping_add(disp) as u64)),
+        match (base, idx_val) {
+            (ExitVal::VspOffset(b), ExitVal::Const(i)) => {
+                Some(ExitVal::VspOffset(b.wrapping_add((i as i64).wrapping_mul(scale)).wrapping_add(disp)))
+            }
+            (ExitVal::Const(b), ExitVal::VspOffset(i)) if scale == 1 => {
+                Some(ExitVal::VspOffset(i.wrapping_add(b as i64).wrapping_add(disp)))
+            }
+            (ExitVal::Const(b), ExitVal::Const(i)) => Some(ExitVal::Const(
+                (b as i64)
+                    .wrapping_add((i as i64).wrapping_mul(scale))
+                    .wrapping_add(disp) as u64,
+            )),
             _ => None,
         }
     };
@@ -584,7 +601,7 @@ fn analyze_vm_exit_semantic(
                 match ins.op0_kind() {
                     OpKind::Register => {
                         let dst = ins.op0_register();
-                        if canonical(dst) == Register::RSP && matches!(val, ExitVal::VspOffset(0)) {
+                        if canonical(dst) == Register::RSP && matches!(val, ExitVal::VspOffset(_)) {
                             stack_switch.get_or_insert(decoded.rva);
                         }
                         write_reg(&mut regs, dst, val);
@@ -826,16 +843,28 @@ fn analyze_vm_exit_semantic(
                             ExitVal::Const(a.wrapping_sub(b).wrapping_sub(c_in) & m)
                         }
                         (Mnemonic::Xor, ExitVal::Const(a), ExitVal::Const(b)) => {
+                            let res = (a ^ b) & m;
                             cf = false;
-                            ExitVal::Const((a ^ b) & m)
+                            of = false;
+                            zf = res == 0;
+                            sf = ((res >> (bits - 1)) & 1) != 0;
+                            ExitVal::Const(res)
                         }
                         (Mnemonic::Or, ExitVal::Const(a), ExitVal::Const(b)) => {
+                            let res = (a | b) & m;
                             cf = false;
-                            ExitVal::Const((a | b) & m)
+                            of = false;
+                            zf = res == 0;
+                            sf = ((res >> (bits - 1)) & 1) != 0;
+                            ExitVal::Const(res)
                         }
                         (Mnemonic::And, ExitVal::Const(a), ExitVal::Const(b)) => {
+                            let res = (a & b) & m;
                             cf = false;
-                            ExitVal::Const((a & b) & m)
+                            of = false;
+                            zf = res == 0;
+                            sf = ((res >> (bits - 1)) & 1) != 0;
+                            ExitVal::Const(res)
                         }
                         _ => ExitVal::Unknown,
                     };
@@ -856,6 +885,23 @@ fn analyze_vm_exit_semantic(
                         _ => ExitVal::Unknown,
                     };
                     write_reg(&mut regs, dst, out);
+                } else if ins.op0_kind() == OpKind::Memory
+                    && let Some(ExitVal::VspOffset(off)) = eval_ea(&regs, ins)
+                {
+                    let sz = ins.memory_size().size();
+                    let m = exit_reg_mask(sz);
+                    let cur = read_stack(&stack_slots, &stack_bytes, off, sz, decoded.rva);
+                    let out = match (ins.mnemonic(), cur) {
+                        (Mnemonic::Not, ExitVal::Const(a)) => ExitVal::Const((!a) & m),
+                        (Mnemonic::Neg, ExitVal::Const(a)) => {
+                            cf = (a & m) != 0;
+                            ExitVal::Const(a.wrapping_neg() & m)
+                        }
+                        (Mnemonic::Inc, ExitVal::Const(a)) => ExitVal::Const(a.wrapping_add(1) & m),
+                        (Mnemonic::Dec, ExitVal::Const(a)) => ExitVal::Const(a.wrapping_sub(1) & m),
+                        _ => ExitVal::Unknown,
+                    };
+                    write_stack(&mut stack_slots, &mut stack_bytes, off, sz, out);
                 }
             }
             Mnemonic::Shl | Mnemonic::Sal | Mnemonic::Shr | Mnemonic::Sar | Mnemonic::Rol | Mnemonic::Ror => {
@@ -918,6 +964,29 @@ fn analyze_vm_exit_semantic(
                         _ => ExitVal::Unknown,
                     };
                     write_reg(&mut regs, dst, out);
+                }
+            }
+            Mnemonic::Cmovae | Mnemonic::Cmovb => {
+                if ins.op0_kind() == OpKind::Register {
+                    let take = if ins.mnemonic() == Mnemonic::Cmovae { !cf } else { cf };
+                    if take {
+                        let val = read_op(&regs, &stack_slots, &stack_bytes, ins, 1, decoded.rva);
+                        write_reg(&mut regs, ins.op0_register(), val);
+                    }
+                }
+            }
+            Mnemonic::Setne | Mnemonic::Sete | Mnemonic::Setl | Mnemonic::Setge | Mnemonic::Setb | Mnemonic::Setae => {
+                if ins.op0_kind() == OpKind::Register {
+                    let cond = match ins.mnemonic() {
+                        Mnemonic::Setne => !zf,
+                        Mnemonic::Sete => zf,
+                        Mnemonic::Setl => sf != of,
+                        Mnemonic::Setge => sf == of,
+                        Mnemonic::Setb => cf,
+                        Mnemonic::Setae => !cf,
+                        _ => false,
+                    };
+                    write_reg(&mut regs, ins.op0_register(), ExitVal::Const(u64::from(cond)));
                 }
             }
             Mnemonic::Ret | Mnemonic::Jmp => {}

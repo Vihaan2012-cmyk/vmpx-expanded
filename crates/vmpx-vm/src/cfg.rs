@@ -3641,6 +3641,9 @@ fn flag_fork_analysis(
         u32::MAX,
     )
     .map_err(|leaves| {
+        if std::env::var_os("VMPX_FLAGFORK_DEBUG").is_some() {
+            eprintln!("[flagfork-debug] target={target:?}");
+        }
         let mut labels: Vec<String> = leaves
             .iter()
             .map(|leaf| classify_frontier_leaf(leaf).to_string())

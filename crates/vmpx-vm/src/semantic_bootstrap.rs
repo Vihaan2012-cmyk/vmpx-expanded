@@ -122,6 +122,8 @@ pub(crate) struct Exec<'a> {
     scratch: HashMap<u64, u8>,
     pub(crate) rsp: u64,
     pub(crate) rip: u64,
+    rip_regs: HashSet<Register>,
+    rip_stack: HashSet<u64>,
     cf: bool,
     zf: bool,
     sf: bool,
@@ -137,6 +139,8 @@ impl<'a> Exec<'a> {
             scratch: HashMap::new(),
             rsp: 0x7000_0000,
             rip: entry_va,
+            rip_regs: HashSet::new(),
+            rip_stack: HashSet::new(),
             cf: false,
             zf: false,
             sf: false,
@@ -166,6 +170,7 @@ impl<'a> Exec<'a> {
         v
     }
     fn write_mem(&mut self, va: u64, size: u32, val: u64) {
+        self.rip_stack.remove(&va);
         for i in 0..u64::from(size) {
             self.scratch
                 .insert(va.wrapping_add(i), u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
@@ -189,6 +194,7 @@ impl<'a> Exec<'a> {
     }
     fn set_reg(&mut self, r: Register, val: u64) {
         let full = r.full_register();
+        self.rip_regs.remove(&full);
         if full == Register::RSP {
             self.rsp = val;
             return;
@@ -267,7 +273,12 @@ impl<'a> Exec<'a> {
         match m {
             Mnemonic::Mov => {
                 let v = self.src(ins, 1);
+                let src_rip = ins.op_kind(1) == OpKind::Register
+                    && self.rip_regs.contains(&ins.op_register(1).full_register());
                 self.store0(ins, v);
+                if src_rip && ins.op_kind(0) == OpKind::Register {
+                    self.rip_regs.insert(ins.op_register(0).full_register());
+                }
             }
             Mnemonic::Movzx => {
                 let v = self.src(ins, 1) & mask(self.op_size(ins, 1));
@@ -280,8 +291,15 @@ impl<'a> Exec<'a> {
                 self.store0(ins, s);
             }
             Mnemonic::Lea => {
+                let base_rip = ins.memory_base() != Register::None
+                    && self.rip_regs.contains(&ins.memory_base().full_register());
+                let idx_ok = ins.memory_index() == Register::None
+                    || !self.rip_regs.contains(&ins.memory_index().full_register());
                 let a = self.ea(ins);
                 self.set_reg(ins.op_register(0), a);
+                if base_rip && idx_ok {
+                    self.rip_regs.insert(ins.op_register(0).full_register());
+                }
             }
             Mnemonic::Push => {
                 let v = self.src(ins, 0);
@@ -291,9 +309,13 @@ impl<'a> Exec<'a> {
             }
             Mnemonic::Pop => {
                 let r = self.rsp;
+                let is_rip = self.rip_stack.remove(&r);
                 let v = self.read_mem(r, 8);
                 self.rsp = self.rsp.wrapping_add(8);
                 self.store0(ins, v);
+                if is_rip && ins.op_kind(0) == OpKind::Register {
+                    self.rip_regs.insert(ins.op_register(0).full_register());
+                }
             }
             Mnemonic::Pushfq => {
                 self.rsp = self.rsp.wrapping_sub(8);
@@ -513,6 +535,7 @@ impl<'a> Exec<'a> {
                 self.rsp = self.rsp.wrapping_sub(8);
                 let r = self.rsp;
                 self.write_mem(r, 8, next);
+                self.rip_stack.insert(r);
             }
             _ => { /* unmodeled: best-effort no-op on data */ }
         }
@@ -1088,6 +1111,20 @@ pub fn semantic_bootstrap_trace(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
         let next = e.rip.wrapping_add(ins.len() as u64);
         match flow {
             FlowControl::IndirectBranch | FlowControl::Return | FlowControl::IndirectCall => {
+                if flow == FlowControl::IndirectBranch
+                    && ins.mnemonic() == Mnemonic::Jmp
+                    && ins.op_kind(0) == OpKind::Register
+                {
+                    let reg = ins.op_register(0);
+                    if e.rip_regs.contains(&reg.full_register()) {
+                        let target = e.reg(reg);
+                        if decode_at(pe, target).is_some() && !visited.contains(&target) {
+                            e.rip = target;
+                            visited.insert(e.rip);
+                            continue;
+                        }
+                    }
+                }
                 // dispatch terminal: close the fragment.
                 let stop_kind = match flow {
                     FlowControl::Return => DirectJumpTraceStopKind::Return,

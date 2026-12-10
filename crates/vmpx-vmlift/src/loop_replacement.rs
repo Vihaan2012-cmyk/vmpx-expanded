@@ -498,6 +498,15 @@ pub fn build_control_flow_function(
     // the flag word and return address are materialised through a carrier (Rax,
     // already spilled above) with `ReadFlags` / an entry-stack-pointer load.
     let mut prologue: Vec<Operation> = Vec::new();
+    for (register, slot) in &result_slots {
+        let source = canonical_register(
+            physical_for(register),
+            &mut canonical,
+            &mut assignments,
+            &mut next_register,
+        );
+        prologue.push(Operation::SpillStore { slot: *slot, source });
+    }
     for (index, (_, cap)) in capture_inputs.iter().enumerate() {
         let slot = SpillSlot(u16::try_from(index).unwrap_or(0));
         match cap {
@@ -607,6 +616,11 @@ pub fn build_control_flow_function(
         .map(|slot| slot.0)
         .max()
         .unwrap_or(0);
+    let max_slot = if retain_index.is_some() {
+        max_slot.max(continuation_slot.0)
+    } else {
+        max_slot
+    };
     let stack_allocation = (u32::from(max_slot) + 1) * 8;
     // Patch the retained byte count: popping slot k (which sits k*8 above the
     // body RSP) needs `stack_allocation - k*8` retained so the `lea` lands RSP on

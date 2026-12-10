@@ -525,6 +525,21 @@ impl<'a> SymMachine<'a> {
                 let res = sym_not(a, w0);
                 self.write_op0(ins, res);
             }
+            Mnemonic::Bswap => {
+                let a = self.read_op(ins, 0, gs);
+                let res = match a {
+                    SymVal::Const(c) => {
+                        let swapped = if w0 == BitWidth::W32 {
+                            u64::from((c as u32).swap_bytes())
+                        } else {
+                            c.swap_bytes()
+                        };
+                        SymVal::Const(swapped)
+                    }
+                    _ => self.fresh_unknown(),
+                };
+                self.write_op0(ins, res);
+            }
             Mnemonic::Neg => {
                 let a = self.read_op(ins, 0, gs);
                 let res = match a {
@@ -1036,18 +1051,20 @@ pub(crate) fn classify_handler_symbolically(
             }
             SymVal::ExtLoad { addr, width, gs }
                 if matches!(addr.as_ref(), SymVal::VspLoad { offset: 0, width: BitWidth::W64 })
-                    && width == out_w =>
+                    && (width == out_w
+                        || (*width == BitWidth::W8 && *out_w == BitWidth::W16 && !*gs)) =>
             {
                 let semantic = if *gs {
                     VmHandlerSemantic::GsRelativeLoad
                 } else {
                     VmHandlerSemantic::MemoryLoad
                 };
+                let resize = (*width != *out_w).then_some(ResizeOp::ZeroExtend);
                 return Some(SymbolicHandlerClassification {
                     semantic,
                     input_width: Some(*width),
                     operation_width: Some(*out_w),
-                    resize: None,
+                    resize,
                     stack_delta,
                     flags_effect: EffectKnowledge::Preserved,
                     evidence: "symbolic handler summary: VSP pointer load reaches VM stack"

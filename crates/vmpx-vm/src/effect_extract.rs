@@ -1721,7 +1721,11 @@ pub fn classify_handler_effects(
         .collect::<Vec<_>>();
     let memory_load_width = unique_width(&memory_load_widths);
     let segment_load = summary.memory.iter().any(|effect| {
-        effect.region == HandlerMemoryRegion::Other && effect.segment_override.is_some()
+        effect.region == HandlerMemoryRegion::Other
+            && effect
+                .segment_override
+                .as_deref()
+                .is_some_and(|seg| matches!(seg, "FS" | "GS"))
     });
     let gs_load = segment_load
         && summary.memory.iter().all(|effect| {
@@ -2518,6 +2522,21 @@ pub fn classify_handler_effects(
     {
         add_candidate(VmHandlerSemantic::MemoryLoad, memory_load_width);
     }
+    let memory_load_w8_as_w16 = stack_read_0
+        && !segment_load
+        && has_memory_width(summary, HandlerMemoryRegion::Other, 0, 1, true, false)
+        && has_memory_width(summary, HandlerMemoryRegion::VmStack, 0, 2, false, true)
+        && summary.vsp_delta == Some(6)
+        && memory_load_width.is_none();
+    if ordinary_operandless
+        && memory_load_w8_as_w16
+        && !other_write
+        && other_read
+        && stack_effect_count == 2
+        && other_effect_count == 1
+    {
+        add_candidate(VmHandlerSemantic::MemoryLoad, Some(BitWidth::W16));
+    }
     if ordinary_operandless
         && !segment_load
         && resized_memory_loads.len() == 1
@@ -2550,6 +2569,7 @@ pub fn classify_handler_effects(
             [resized] if Some(resized.output_width) == operation_width => {
                 (Some(resized.input_width), Some(resized.operation))
             }
+            [] if memory_load_w8_as_w16 => (Some(BitWidth::W8), Some(ResizeOp::ZeroExtend)),
             [] => (operation_width, None),
             _ => (None, None),
         },

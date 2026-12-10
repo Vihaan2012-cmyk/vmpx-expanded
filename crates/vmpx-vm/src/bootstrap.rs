@@ -690,8 +690,12 @@ fn role_trace_start(
         && last.instruction.op0_kind() == OpKind::Register
         && last.instruction.op0_register().full_register() == vip
         && last.instruction.op0_register().size() == 8
-        && matches!(last.instruction.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
-        && ConcreteBootstrapMachine::immediate(&last.instruction, 1).is_some()
+        && (last.instruction.mnemonic() == Mnemonic::Lea
+            || matches!(last.instruction.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+            || (matches!(
+                last.instruction.mnemonic(),
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Adc | Mnemonic::Sbb
+            ) && ConcreteBootstrapMachine::immediate(&last.instruction, 1).is_some()))
     {
         writes
             .iter()
@@ -880,23 +884,26 @@ pub fn recover_bootstrap_dispatch(
     entry: &VmEntryCandidate,
     limits: DirectJumpTraceLimits,
 ) -> Result<(BootstrapDispatchReport, Option<BootstrapDispatchRecovery>), BootstrapRecoveryError> {
-    let (dispatch_trace_start, trace) = if let Some(call_target) = entry.call_target {
+    let (dispatch_trace_start, mut trace, mut tried_semantic) = if let Some(call_target) = entry.call_target {
         let start = entry.bootstrap_rva.unwrap_or(call_target);
         let mut t = bootstrap_trace(pe, start, limits)?;
+        let mut tried_sem = false;
         if terminal_handler_register(&t).is_none()
             && crate::semantic_bootstrap::semantic_bootstrap_enabled()
             && let Some(sem_t) = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, start, 200_000)
         {
             t = sem_t;
+            tried_sem = true;
         }
-        (start, t)
+        (start, t, tried_sem)
     } else if crate::semantic_bootstrap::semantic_bootstrap_enabled() {
         let sem_t = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, entry.rva, 200_000)
             .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
-        (entry.rva, sem_t)
+        (entry.rva, sem_t, true)
     } else {
         return Err(BootstrapRecoveryError::MissingCallTarget);
     };
+    loop {
     let Some(handler) = terminal_handler_register(&trace) else {
         return Ok((
             BootstrapDispatchReport {
@@ -1149,6 +1156,20 @@ pub fn recover_bootstrap_dispatch(
             ));
         }
     }
+    if recovered.is_empty()
+        && !tried_semantic
+        && entry.call_target.is_some()
+        && crate::semantic_bootstrap::semantic_bootstrap_enabled()
+    {
+        tried_semantic = true;
+        if let Some(sem_t) =
+            crate::semantic_bootstrap::semantic_bootstrap_trace(pe, dispatch_trace_start, 200_000)
+            && sem_t.stop.at != trace.stop.at
+        {
+            trace = sem_t;
+            continue;
+        }
+    }
     if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
         eprintln!(
             "[bootstrap-debug] handler={handler:?} recovered={} rejected={rejected}",
@@ -1159,7 +1180,7 @@ pub fn recover_bootstrap_dispatch(
         }
     }
     let selected = (recovered.len() == 1).then(|| recovered.remove(0));
-    Ok((
+    return Ok((
         BootstrapDispatchReport {
             schema_version: 1,
             entry: entry.rva,
@@ -1171,7 +1192,8 @@ pub fn recover_bootstrap_dispatch(
             diagnostics,
         },
         selected,
-    ))
+    ));
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

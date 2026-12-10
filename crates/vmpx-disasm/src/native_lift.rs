@@ -2065,16 +2065,22 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         // bit (bits-n) of the source; SHR/SAR: bit (n-1); ROL: LSB of the result;
         // ROR: MSB of the result. Other flags stay clobbered (OF is defined only at
         // count 1; PF/AF/ZF/SF are value-derived and not needed by the carry-chain).
-        let cf = match mnemonic {
-            Mnemonic::Shl | Mnemonic::Sal => Some(self.flag_bit(&value0, bits - masked, width)?),
-            Mnemonic::Shr | Mnemonic::Sar => Some(self.flag_bit(&value0, masked - 1, width)?),
-            Mnemonic::Rol => Some(self.flag_bit(&result, 0, width)?),
-            Mnemonic::Ror => Some(self.flag_bit(&result, bits - 1, width)?),
-            _ => None,
-        };
-        match cf {
-            Some(cf) => self.set_flag(Flag::Cf, cf),
-            None => self.clobber(&[Flag::Cf]),
+        if masked != 0 {
+            let cf = match mnemonic {
+                Mnemonic::Shl | Mnemonic::Sal if masked <= bits => {
+                    Some(self.flag_bit(&value0, bits - masked, width)?)
+                }
+                Mnemonic::Shr | Mnemonic::Sar if masked <= bits => {
+                    Some(self.flag_bit(&value0, masked - 1, width)?)
+                }
+                Mnemonic::Rol => Some(self.flag_bit(&result, 0, width)?),
+                Mnemonic::Ror => Some(self.flag_bit(&result, bits - 1, width)?),
+                _ => None,
+            };
+            match cf {
+                Some(cf) => self.set_flag(Flag::Cf, cf),
+                None => self.clobber(&[Flag::Cf]),
+            }
         }
         if rotate {
             // rotates leave ZF/SF/PF unchanged; OF is defined only for a masked count

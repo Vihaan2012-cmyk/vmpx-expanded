@@ -910,7 +910,7 @@ impl<'a> SymbolicMachine<'a> {
                 return Ok(None);
             }
         };
-        if !(2..=16).contains(&offsets.len()) {
+        if !(1..=16).contains(&offsets.len()) {
             if debug {
                 eprintln!("[vsp-table] bad offset count: {:?}", offsets);
             }
@@ -928,6 +928,9 @@ impl<'a> SymbolicMachine<'a> {
                 return Ok(None);
             };
             entries.push((off, val));
+        }
+        if entries.len() == 1 {
+            return Ok(Some(entries.into_iter().next().unwrap().1));
         }
         mux_by_offset_bits(&offset_expr, &entries, width).map(Some)
     }
@@ -1750,7 +1753,22 @@ fn split_vsp_initial_offset(expr: &Expr) -> Option<Expr> {
                     && collect_terms(right, !negated, vsp_count, terms)
             }
             _ => {
-                if expr.dependencies().contains("vsp_initial") {
+                fn has_bare_vsp_initial(e: &Expr) -> bool {
+                    match &e.kind {
+                        ExprKind::Register { name } => name == "vsp_initial",
+                        ExprKind::Intrinsic { .. } | ExprKind::Load { .. } | ExprKind::Const { .. } => false,
+                        ExprKind::Unary { value, .. } | ExprKind::Extract { value, .. } | ExprKind::Resize { value, .. } => {
+                            has_bare_vsp_initial(value)
+                        }
+                        ExprKind::Binary { left, right, .. } => {
+                            has_bare_vsp_initial(left) || has_bare_vsp_initial(right)
+                        }
+                        ExprKind::Concat { high, low } => {
+                            has_bare_vsp_initial(high) || has_bare_vsp_initial(low)
+                        }
+                    }
+                }
+                if has_bare_vsp_initial(expr) {
                     return false;
                 }
                 let term = if negated {

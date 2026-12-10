@@ -534,12 +534,22 @@ fn recover_handler_codecs_once(
     let mut vm_exit = None;
     let mut vm_exit_semantic = false;
     if dispatch_analysis.candidates.is_empty()
-        && trace.stop.kind == DirectJumpTraceStopKind::Return
+        && (trace.stop.kind == DirectJumpTraceStopKind::Return
+            || (crate::semantic_bootstrap::semantic_bootstrap_enabled()
+                && matches!(
+                    trace.stop.kind,
+                    DirectJumpTraceStopKind::ConditionalBranch
+                        | DirectJumpTraceStopKind::IndirectBranch
+                )))
         && let Some(effect_roles) = config.effect_roles
     {
         let report = analyze_vm_exit(pe, entry, effect_roles.vsp, config.trace_limits)?;
-        vm_exit_semantic = report.status == RecoveryStatus::Recovered;
-        vm_exit = Some(report);
+        if trace.stop.kind == DirectJumpTraceStopKind::Return
+            || report.status == RecoveryStatus::Recovered
+        {
+            vm_exit_semantic = report.status == RecoveryStatus::Recovered;
+            vm_exit = Some(report);
+        }
     }
 
     let mut native_call = None;
