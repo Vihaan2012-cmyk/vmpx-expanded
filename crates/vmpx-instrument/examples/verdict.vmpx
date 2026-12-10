@@ -1,5 +1,6 @@
 # Minimal verdict-override config: pin one authorization byte.
 # Resolve the manager pointer, follow it, and pin the verdict field to 1.
+description: "Pin the license verdict byte to authorized"
 target:
   module: "protected.dll"
 

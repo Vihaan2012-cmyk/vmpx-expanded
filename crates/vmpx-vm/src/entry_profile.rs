@@ -189,6 +189,11 @@ fn last_rsp_capture(
     for decoded in trace.instructions() {
         let instruction = &decoded.instruction;
         if instruction.flow_control() == FlowControl::Call {
+            // `call $+5` is VMProtect's 64-bit push idiom, not a real call; it does
+            // not end the register-snapshot search. A genuine call does.
+            if instruction.is_call_near() && instruction.near_branch64() == instruction.next_ip() {
+                continue;
+            }
             break;
         }
         if instruction.mnemonic() == Mnemonic::Mov
@@ -279,12 +284,24 @@ pub(crate) fn prepare_entry_stream(
     let native_frame = analyze_x64_native_frame(pe, entry.rva, limits.trace)?;
     let vsp = match native_frame.cursor_architectural_register {
         Some(register) if native_frame.status == RecoveryStatus::Recovered => register.to_iced(),
-        _ => entry
-            .call_target
-            .map(|target| last_rsp_capture(pe, target, limits.trace))
-            .transpose()?
-            .flatten()
-            .ok_or(EntryProfileRecoveryError::MissingCursor)?,
+        _ => {
+            let captured = entry
+                .call_target
+                .map(|target| last_rsp_capture(pe, target, limits.trace))
+                .transpose()?
+                .flatten();
+            match captured {
+                Some(register) => register,
+                // No distinct VSP snapshot: a VM that pops/pushes its operand stack
+                // on RSP directly (`lea rsp,[rsp+8]`) uses RSP itself as the cursor.
+                // A wrong cursor fails closed (handlers stall), so this never
+                // mis-decodes; gated with the other multi-stage accommodations.
+                None if crate::symbolic_hook::multi_stage_codec_enabled() => {
+                    iced_x86::Register::RSP
+                }
+                None => return Err(EntryProfileRecoveryError::MissingCursor),
+            }
+        }
     };
     let first = bootstrap.codec.decode_direction(
         pe,

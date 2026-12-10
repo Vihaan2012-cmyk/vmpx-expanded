@@ -11,6 +11,9 @@ use crate::value::{Scalar, ValueSpec};
 /// Top-level `.vmpx` document.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
+    /// Human-readable description, shown by the loader GUI in place of the path.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub target: Target,
     /// Named constants used in address expressions (`MANAGER_RVA`, offsets, ...).

@@ -68,7 +68,9 @@ pub fn semantic_lowering(semantic: VmHandlerSemantic) -> SemanticLowering {
         | S::RotateLeft
         | S::RotateRight
         | S::MemoryLoad
-        | S::MemoryStore => L::Computed,
+        | S::MemoryStore
+        // A pure VSP move with no data effect (allocate/free VM stack slots).
+        | S::StackAdjust => L::Computed,
         // rdtsc joins cpuid and the gs load: the executor cannot compute it, so it
         // names it with an opaque intrinsic and the replacement re-emits the real
         // instruction. Behaviour-preserving by identity, and a trusted
@@ -102,7 +104,6 @@ pub fn semantic_lowering(semantic: VmHandlerSemantic) -> SemanticLowering {
         | S::Neg
         | S::Compare
         | S::Flags
-        | S::StackAdjust
         | S::Shift
         | S::Rotate
         | S::SignExtend

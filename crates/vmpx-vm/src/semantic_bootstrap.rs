@@ -717,6 +717,21 @@ pub fn semantic_handler_stream(
     max_handlers: usize,
     max_steps: usize,
 ) -> Vec<SemanticHandlerStep> {
+    semantic_handler_stream_seeded(pe, start_rva, max_handlers, max_steps, &[])
+}
+
+/// As [`semantic_handler_stream`], but with explicit live-in register seeds
+/// (applied after any `VMPX_SEMCFG_SEED_REG` env seeds). Used by the VIP-search
+/// sweep to score candidate (VIP/handler-base/key) contexts in-process without
+/// per-candidate env mutation.
+#[must_use]
+pub fn semantic_handler_stream_seeded(
+    pe: &PeImage<'_>,
+    start_rva: Rva,
+    max_handlers: usize,
+    max_steps: usize,
+    extra_seeds: &[(Register, u64)],
+) -> Vec<SemanticHandlerStep> {
     let base = pe.optional.image_base.0;
     let Some(start_va) = base.checked_add(u64::from(start_rva.0)) else {
         return Vec::new();
@@ -736,6 +751,9 @@ pub fn semantic_handler_stream(
                 }
             }
         }
+    }
+    for &(reg, value) in extra_seeds {
+        e.set_reg(reg, value);
     }
     let mut visited: HashSet<u64> = HashSet::new();
     let mut steps: Vec<SemanticHandlerStep> = Vec::new();
@@ -917,6 +935,71 @@ pub fn semantic_dispatch_anchor(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
                 return in_image(target).then_some(Va(target));
             }
             FlowControl::IndirectCall => return None,
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                let target = ins.near_branch64();
+                let decided = if taken { target } else { next };
+                let other = if taken { next } else { target };
+                e.rip = if visited.contains(&decided) && !visited.contains(&other) {
+                    other
+                } else {
+                    decided
+                };
+            }
+            FlowControl::Call => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+        visited.insert(e.rip);
+    }
+}
+
+/// Concretely execute the bootstrap from `start_rva` (the entry stub, so its
+/// `push seed` seeds the stack) up to `stop_rva` (the encoded VIP load), then read
+/// `regs`. The parametric `ConcreteBootstrapMachine` folds only simple arithmetic
+/// off the seed; a VM whose VIP is decoded through indexed stack loads / richer
+/// memory is resolved here instead. Returns `None` if a dispatch is hit before
+/// `stop_rva` or the budget is exhausted.
+pub(crate) fn semantic_register_values(
+    pe: &PeImage<'_>,
+    start_rva: Rva,
+    stop_rva: Rva,
+    regs: &[Register],
+    max_steps: usize,
+) -> Option<Vec<(Register, u64)>> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(start_rva.0))?;
+    let stop_va = base.checked_add(u64::from(stop_rva.0))?;
+    let mut e = Exec::new(pe, start_va);
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut steps = 0usize;
+    loop {
+        if e.rip == stop_va {
+            return Some(regs.iter().map(|&r| (r, e.reg(r))).collect());
+        }
+        steps += 1;
+        if steps > max_steps {
+            return None;
+        }
+        let (ins, _) = decode_at(pe, e.rip)?;
+        let flow = ins.flow_control();
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        match flow {
+            FlowControl::IndirectBranch | FlowControl::Return | FlowControl::IndirectCall => {
+                return None;
+            }
             FlowControl::UnconditionalBranch => {
                 e.exec_data(&ins, next);
                 let target = ins.near_branch64();

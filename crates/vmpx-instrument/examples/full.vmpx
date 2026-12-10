@@ -1,4 +1,5 @@
 # Full multi-method example exercising every section of the schema.
+description: "Full bypass — every method on protected.dll"
 target:
   module: "protected.dll"
   stealth: 1

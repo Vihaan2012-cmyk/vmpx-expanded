@@ -22,6 +22,11 @@ struct Capture {
     // reads of sensitive regions (self-header / KUSER_SHARED_DATA / PEB area)
     sensitive: Rc<RefCell<Vec<(u64, u64, u32, u64)>>>, // (rip?, addr, size, value) - rip unknown here so from=0
     mem_ring: Rc<RefCell<std::collections::VecDeque<(u64, u32, u64)>>>,
+    // VMCTX_SEED="idx:hex,.." seeds VM-context GPRs (rbx=3,r8=8,..) on the first
+    // flow event, so a nested VM continuation can run with the context an outer
+    // VM_ENTER would have established. Observed what-if; never sound.
+    seed: Vec<(usize, u64)>,
+    seeded: Rc<RefCell<bool>>,
 }
 impl Hook for Capture {
     fn interest(&self) -> Interest {
@@ -57,6 +62,14 @@ impl Hook for Capture {
         HookAction::Continue
     }
     fn on_flow(&mut self, ev: &FlowEvent, cpu: &mut Cpu, _m: &mut Memory) -> HookAction {
+        if !*self.seeded.borrow() {
+            for &(idx, val) in &self.seed {
+                if idx < 16 {
+                    cpu.regs[idx] = val;
+                }
+            }
+            *self.seeded.borrow_mut() = true;
+        }
         {
             let mut r = self.ring.borrow_mut();
             r.push_back((ev.from, ev.to));
@@ -144,6 +157,21 @@ fn main() {
         image_base: base,
         sensitive: Rc::clone(&sensitive),
         mem_ring: Rc::clone(&mem_ring),
+        seed: std::env::var("VMCTX_SEED")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|p| {
+                        let (i, v) = p.split_once(':')?;
+                        Some((
+                            i.trim().parse::<usize>().ok()?,
+                            u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()?,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        seeded: Rc::new(RefCell::new(false)),
     };
     let r = detonate_with(&pe, &opts, Some(Box::new(hook))).expect("detonate");
 

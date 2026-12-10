@@ -65,6 +65,31 @@ pub struct TableChecksumMetadata {
 #[serde(tag = "kind", content = "metadata", rename_all = "snake_case")]
 pub enum VmSemanticMetadata {
     TableChecksum(TableChecksumMetadata),
+    /// A whole compound/fused handler expressed as its net effect: a set of
+    /// stack and context writes (each value is a symbolic expression over the
+    /// handler's entry state — `load`s off the VM stack/context, folded by the
+    /// handlerbody composition) plus the net VSP delta. Lets a mutated Oreans
+    /// handler that fuses several primitive VM ops be lifted as one instruction.
+    ComposedTransform(ComposedTransformMetadata),
+}
+
+/// Net effect of one fused handler (see [`VmSemanticMetadata::ComposedTransform`]).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComposedTransformMetadata {
+    /// Writes to the VM operand stack, at `offset` from the entry VSP.
+    pub stack_writes: Vec<ComposedWrite>,
+    /// Writes to the VM context, at `offset` into the context region.
+    pub context_writes: Vec<ComposedWrite>,
+    /// Net VSP movement over the whole handler.
+    pub vsp_delta: i32,
+}
+
+/// One net write of a composed transform.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ComposedWrite {
+    pub offset: i64,
+    pub width: BitWidth,
+    pub value: crate::Expr,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]

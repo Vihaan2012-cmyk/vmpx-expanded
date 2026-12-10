@@ -224,8 +224,10 @@ impl ConcreteBootstrapMachine {
             .read_register(destination)
             .zip(self.operand(instruction, 1))
             .map(|(left, right)| match instruction.mnemonic() {
-                Mnemonic::Add => left.wrapping_add(right),
-                Mnemonic::Sub => left.wrapping_sub(right),
+                // adc/sbb are VMProtect's carry-mutated add/sub; the VM's own
+                // mutation guarantees CF=0, so they compute as add/sub here.
+                Mnemonic::Add | Mnemonic::Adc => left.wrapping_add(right),
+                Mnemonic::Sub | Mnemonic::Sbb => left.wrapping_sub(right),
                 Mnemonic::Xor => left ^ right,
                 Mnemonic::And => left & right,
                 Mnemonic::Or => left | right,
@@ -288,6 +290,147 @@ impl ConcreteBootstrapMachine {
         }
     }
 
+    /// Bit-width of a register/memory operand, in bits.
+    fn operand_bits(instruction: &Instruction, operand: u32) -> Option<u32> {
+        match instruction.op_kind(operand) {
+            OpKind::Register => {
+                u32::try_from(instruction.op_register(operand).size().checked_mul(8)?).ok()
+            }
+            OpKind::Memory => {
+                let size = instruction.memory_size().size();
+                if size == 0 {
+                    None
+                } else {
+                    u32::try_from(size.checked_mul(8)?).ok()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Sign-extend the low `bits` of `value` to a full 64-bit two's-complement.
+    fn sign_extend(value: u64, bits: u32) -> u64 {
+        if bits == 0 || bits >= 64 {
+            return value;
+        }
+        let mask = bit_mask(bits);
+        let truncated = value & mask;
+        if (truncated >> (bits - 1)) & 1 == 1 {
+            truncated | !mask
+        } else {
+            truncated
+        }
+    }
+
+    /// `xchg`: swap two register operands. A memory operand or a non-concrete
+    /// side yields invalidation of the register operand(s) (fail closed).
+    fn execute_xchg(&mut self, instruction: &Instruction) {
+        if instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+        {
+            let a = instruction.op0_register();
+            let b = instruction.op1_register();
+            match (self.read_register(a), self.read_register(b)) {
+                (Some(va), Some(vb)) => {
+                    self.write_register(a, vb);
+                    self.write_register(b, va);
+                }
+                _ => {
+                    self.invalidate_register(a);
+                    self.invalidate_register(b);
+                }
+            }
+            return;
+        }
+        if instruction.op0_kind() == OpKind::Register {
+            self.invalidate_register(instruction.op0_register());
+        }
+        if instruction.op1_kind() == OpKind::Register {
+            self.invalidate_register(instruction.op1_register());
+        }
+    }
+
+    /// `movzx` (`signed == false`) / `movsx` / `movsxd` (`signed == true`).
+    fn execute_extend(&mut self, instruction: &Instruction, signed: bool) {
+        let destination = instruction.op0_register();
+        let Some(source) = self.operand(instruction, 1) else {
+            self.invalidate_register(destination);
+            return;
+        };
+        // `operand` already masks a register/memory read to its own width, so an
+        // unsigned extend is the value as-is; a signed extend fills from the
+        // source's sign bit.
+        let value = if signed {
+            let bits = Self::operand_bits(instruction, 1).unwrap_or(64);
+            Self::sign_extend(source, bits)
+        } else {
+            source
+        };
+        self.write_register(destination, value);
+    }
+
+    /// `shl` / `shr` / `sar` with a register destination.
+    fn execute_shift(&mut self, instruction: &Instruction) {
+        let destination = instruction.op0_register();
+        let bits = u32::try_from(destination.size().saturating_mul(8)).unwrap_or(64);
+        let Some((value, raw_count)) = self
+            .read_register(destination)
+            .zip(self.operand(instruction, 1))
+        else {
+            self.invalidate_register(destination);
+            return;
+        };
+        let count_mask = if bits == 64 { 63 } else { 31 };
+        let count = u32::try_from(raw_count & count_mask).unwrap_or(0);
+        let truncated = value & bit_mask(bits);
+        let result = if count == 0 {
+            truncated
+        } else {
+            match instruction.mnemonic() {
+                Mnemonic::Shl => (truncated << count) & bit_mask(bits),
+                Mnemonic::Shr => truncated >> count,
+                Mnemonic::Sar => {
+                    let extended = Self::sign_extend(truncated, bits);
+                    ((extended as i64) >> count.min(63)) as u64
+                }
+                _ => unreachable!(),
+            }
+        };
+        self.write_register(destination, result & bit_mask(bits));
+    }
+
+    /// `bt` (test only, no write) / `bts` / `btr` / `btc` with a register
+    /// destination. Flags (CF) are not modelled; only the register write is.
+    fn execute_bit(&mut self, instruction: &Instruction) {
+        let mnemonic = instruction.mnemonic();
+        if mnemonic == Mnemonic::Bt || instruction.op0_kind() != OpKind::Register {
+            // `bt` writes no register; a memory-dest bit op writes no register
+            // we track. Either way, leave register state untouched.
+            return;
+        }
+        let destination = instruction.op0_register();
+        let bits = u32::try_from(destination.size().saturating_mul(8)).unwrap_or(64);
+        let Some((value, raw_index)) = self
+            .read_register(destination)
+            .zip(self.operand(instruction, 1))
+        else {
+            self.invalidate_register(destination);
+            return;
+        };
+        // For a register destination the bit index is taken modulo the operand
+        // size.
+        let index = u32::try_from(raw_index % u64::from(bits)).unwrap_or(0);
+        let bit = 1_u64 << index;
+        let truncated = value & bit_mask(bits);
+        let result = match mnemonic {
+            Mnemonic::Bts => truncated | bit,
+            Mnemonic::Btr => truncated & !bit,
+            Mnemonic::Btc => truncated ^ bit,
+            _ => unreachable!(),
+        };
+        self.write_register(destination, result & bit_mask(bits));
+    }
+
     fn execute_supported(&mut self, instruction: &Instruction) -> bool {
         match instruction.mnemonic() {
             Mnemonic::Pushfq => {
@@ -332,7 +475,13 @@ impl ConcreteBootstrapMachine {
                 }
                 true
             }
-            Mnemonic::Add | Mnemonic::Sub | Mnemonic::Xor | Mnemonic::And | Mnemonic::Or
+            Mnemonic::Add
+            | Mnemonic::Adc
+            | Mnemonic::Sub
+            | Mnemonic::Sbb
+            | Mnemonic::Xor
+            | Mnemonic::And
+            | Mnemonic::Or
                 if instruction.op0_kind() == OpKind::Register =>
             {
                 self.execute_binary(instruction);
@@ -367,6 +516,32 @@ impl ConcreteBootstrapMachine {
                 } else {
                     self.invalidate_register(destination);
                 }
+                true
+            }
+            // Pure-data mutation ops: flag-independent, so modelled exactly. They
+            // only turn an otherwise-dropped register into its correct concrete
+            // value; they never fabricate one (flag-carrying ops such as adc/sbb/
+            // cmovcc/rcl/rcr stay unmodelled and fail closed via `execute`).
+            Mnemonic::Xchg => {
+                self.execute_xchg(instruction);
+                true
+            }
+            Mnemonic::Movzx if instruction.op0_kind() == OpKind::Register => {
+                self.execute_extend(instruction, false);
+                true
+            }
+            Mnemonic::Movsx | Mnemonic::Movsxd if instruction.op0_kind() == OpKind::Register => {
+                self.execute_extend(instruction, true);
+                true
+            }
+            Mnemonic::Shl | Mnemonic::Shr | Mnemonic::Sar
+                if instruction.op0_kind() == OpKind::Register =>
+            {
+                self.execute_shift(instruction);
+                true
+            }
+            Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
+                self.execute_bit(instruction);
                 true
             }
             _ => false,
@@ -530,9 +705,28 @@ fn evaluate_initial_state(
             message: format!("encoded dispatch load {encoded_load} is absent from entry trace"),
         });
     }
+    // Fallback for a VIP/key/handler the parametric machine can't fold (e.g. a VIP
+    // decoded through indexed stack loads): concretely execute the bootstrap from
+    // the entry stub to the encoded load and read the role registers. Gated behind
+    // multi-stage codec recovery; labeled unproven by the caller.
+    let semantic_fallback: BTreeMap<Register, u64> = if crate::symbolic_hook::multi_stage_codec_enabled()
+    {
+        crate::semantic_bootstrap::semantic_register_values(
+            pe,
+            entry.rva,
+            encoded_load,
+            &[roles.vip, roles.rolling_key, roles.handler],
+            200_000,
+        )
+        .map(|values| values.into_iter().collect())
+        .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
     let value = |register, description| {
         machine
             .read_register(register)
+            .or_else(|| semantic_fallback.get(&register).copied())
             .ok_or_else(|| BootstrapRecoveryError::InitialState {
                 message: format!("{description} register {register:?} is not concrete"),
             })

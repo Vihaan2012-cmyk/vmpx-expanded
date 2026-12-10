@@ -36,7 +36,8 @@ mod profile_explore;
 mod profile_paths;
 mod semantic_bootstrap;
 pub use semantic_bootstrap::{
-    SemanticHandlerStep, VmSeed, VmStreamStep, semantic_handler_stream, semantic_stream_decode,
+    SemanticHandlerStep, VmSeed, VmStreamStep, semantic_handler_stream,
+    semantic_handler_stream_seeded, semantic_stream_decode,
 };
 mod semantic_exec;
 mod symbolic_domain;
@@ -76,7 +77,8 @@ pub use env_gate::{
 };
 pub use checksum::{
     ChecksumAccumulatorSource, ChecksumCombine, ChecksumShift, ChecksumTableIndex,
-    TableChecksumMetadata, TableChecksumMetadataError, VmSemanticMetadata,
+    ComposedTransformMetadata, ComposedWrite, TableChecksumMetadata, TableChecksumMetadataError,
+    VmSemanticMetadata,
 };
 pub use checksum_handler::{
     RecoveredTableChecksumHandler, TableChecksumHandlerAnalysis, TableChecksumHandlerReport,

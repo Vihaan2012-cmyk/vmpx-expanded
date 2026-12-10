@@ -273,6 +273,87 @@ pub(crate) fn vip_self_offset_delta(instruction: &Instruction, vip: Register) ->
     }
 }
 
+/// A VMProtect VIP bit-perturbation: `bts/btr/btc vip, imm` whose bit value is
+/// canceled by the source load's displacement of ∓(1<<bit). Universally the pair
+/// nets to clearing bit `bit` of the index (`(x|b)-b == x&!b`); under the VM's
+/// invariant that the bit is clear at fetch it is identity. It is pure
+/// obfuscation, not a real VIP write, so the dispatch scan must not refuse on it.
+/// Returns the bit position when the pattern matches. The caller labels the
+/// resulting candidate unproven (the bit-clear invariant is not statically
+/// proven here).
+fn vip_bit_perturbation(instruction: &Instruction, vip: Register, source: &Instruction) -> Option<u32> {
+    let mnemonic = instruction.mnemonic();
+    if !matches!(mnemonic, Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc)
+        || instruction.op0_kind() != OpKind::Register
+        || canonical(instruction.op0_register()) != canonical(vip)
+        || instruction.op1_kind() != OpKind::Immediate8
+    {
+        return None;
+    }
+    let op_bits = u32::try_from(instruction.op0_register().size().checked_mul(8)?).ok()?;
+    if op_bits == 0 {
+        return None;
+    }
+    // A register bit operand is taken modulo the operand size; the VIP is a
+    // low-aligned register (never AH/BH/CH/DH) so the bit position within the
+    // full register equals this modulo.
+    let bit = u32::try_from(u64::from(instruction.immediate8()) % u64::from(op_bits)).ok()?;
+    let value = 1_i64.checked_shl(bit)?;
+    // The source load must be indexed by (or based on) the VIP with a displacement
+    // that cancels this bit.
+    if canonical(source.memory_base()) != canonical(vip)
+        && canonical(source.memory_index()) != canonical(vip)
+    {
+        return None;
+    }
+    let displacement = source.memory_displacement64() as i64;
+    let cancels = match mnemonic {
+        Mnemonic::Bts => displacement == -value,
+        Mnemonic::Btr => displacement == value,
+        Mnemonic::Btc => displacement == value || displacement == -value,
+        _ => false,
+    };
+    cancels.then_some(bit)
+}
+
+/// A register-delta VIP advance: `lea vip,[vip + reg + disp]` or `add vip, reg`
+/// where `reg` is provably constant across the step (resolved from the forward
+/// constant map over the handler slice). The per-step VIP delta is then the
+/// constant `reg (+disp)`. Returns that delta. The caller labels the candidate
+/// unproven: constness is proven only within the recovered (unrolled) slice, not
+/// across every step.
+fn vip_register_delta_advance(
+    instruction: &Instruction,
+    vip: Register,
+    all_insns: &[&DecodedInstruction],
+    upto: usize,
+) -> Option<i64> {
+    if instruction.op0_kind() != OpKind::Register
+        || canonical(instruction.op0_register()) != canonical(vip)
+        || instruction.op0_register().size() != 8
+    {
+        return None;
+    }
+    let consts = const_map_upto(all_insns, 0, upto);
+    match instruction.mnemonic() {
+        Mnemonic::Lea
+            if instruction.op1_kind() == OpKind::Memory
+                && has_flat_segment_address(instruction)
+                && canonical(instruction.memory_base()) == canonical(vip)
+                && instruction.memory_index() != Register::None
+                && instruction.memory_index_scale() == 1 =>
+        {
+            let reg = consts.get(&canonical(instruction.memory_index())).copied()?;
+            Some(reg.wrapping_add(instruction.memory_displacement64()) as i64)
+        }
+        Mnemonic::Add if instruction.op1_kind() == OpKind::Register => consts
+            .get(&canonical(instruction.op1_register()))
+            .copied()
+            .map(|value| value as i64),
+        _ => None,
+    }
+}
+
 pub(crate) fn key_operation(mnemonic: Mnemonic) -> Option<KeyOperation> {
     match mnemonic {
         Mnemonic::Add => Some(KeyOperation::Add),
@@ -719,6 +800,15 @@ fn attempt_candidate(
     let mut input_key_index = None;
     let mut last_transform_index = None;
     let mut factory = InstructionInfoFactory::new();
+    // Labeled-unproven mutation accommodations (gated behind multi-stage codec):
+    // VIP bit-perturbations (bts/btr/btc + canceling disp) and register-delta VIP
+    // advances (lea/add vip,reg with reg provably constant). Recorded for evidence.
+    let mut vip_bit_perturbations: Vec<(Rva, u32)> = Vec::new();
+    let mut vip_reg_delta_advances: Vec<Rva> = Vec::new();
+    // Keyed table-indexed dispatch: the decoded index (recovered into `target`)
+    // indexes a static dword table at a `lea base,[rip+..]` anchor, then the base
+    // is added to form the handler. (base_reg, stride, entry_width, table_base_va).
+    let mut table_dispatch: Option<(Register, u32, BitWidth, Option<Va>)> = None;
 
     let has_prior_source = previous_source_index.is_some();
     let local_prefix_start = previous_source_index.map_or(0, |index| index + 1);
@@ -801,6 +891,16 @@ fn attempt_candidate(
                 vip_rebased_before_source = true;
                 continue;
             }
+            // VMProtect VIP bit-perturbation: `bts/btr/btc vip, b` paired with a
+            // source-load displacement of ∓(1<<b) nets to a bit-clear of the index
+            // -- pure obfuscation, not a VIP write. Accept it (labeled unproven)
+            // rather than refusing the whole role assignment.
+            if multi_stage_codec_recovery_enabled()
+                && let Some(bit) = vip_bit_perturbation(instruction, roles.vip, &source.instruction)
+            {
+                vip_bit_perturbations.push((decoded.rva, bit));
+                continue;
+            }
             if direction == BytecodeDirection::Descending && index >= local_prefix_start {
                 let Some(delta) = vip_self_offset_delta(instruction, roles.vip) else {
                     return Err(format!(
@@ -871,6 +971,41 @@ fn attempt_candidate(
             handler_update_index = Some(index);
             continue;
         }
+        // Keyed table-indexed dispatch (opt-in): the decoded index `target` indexes
+        // a static dword table -- `movsxd handler,[base + target*stride]` loads the
+        // signed entry (its own sign extension), then `add/adc handler, base` forms
+        // `handler = table_base + sext(table[decode(opcode)])`. The opcode decode is
+        // the displacement codec recovered above; here we add the table layer.
+        if multi_stage_codec_recovery_enabled() && table_dispatch.is_none() {
+            if let Some((base_reg, stride, entry_width)) =
+                table_entry_load(instruction, roles.handler, target)
+            {
+                // The base register (table base) is established in the bootstrap
+                // (`lea base,[rip+..]`), outside this slice; resolve its concrete
+                // value from the bootstrap machine downstream. An in-slice lea, if
+                // present, gives it directly.
+                let base_va = all_insns
+                    .iter()
+                    .take(source_index)
+                    .filter(|d| dispositions.get(&d.rva).copied().is_some_and(is_active))
+                    .rev()
+                    .find_map(|d| static_handler_rebase(&d.instruction, base_reg));
+                table_dispatch = Some((base_reg, stride, entry_width, base_va));
+                // The first-handler anchor (base + table[idx0]) is resolved by the
+                // concrete semantic anchor; the mapped-anchor check then validates it.
+                handler_semantic_anchor = true;
+                sign_extended = true; // the entry movsxd is the exact sign extension
+                continue;
+            }
+        }
+        if let Some((base_reg, _, _, _)) = table_dispatch
+            && handler_update.is_none()
+            && handler_adds_table_carry(instruction, roles.handler, base_reg)
+        {
+            handler_update = Some(decoded.rva);
+            handler_update_index = Some(index);
+            continue;
+        }
         if writes_register(&mut factory, instruction, canonical(roles.handler)) {
             // Two-stage handler codec (opt-in, unproven): a constant-base
             // `lea handler,[const*scale+disp]` before the dispatch `add/adc` is the
@@ -931,6 +1066,20 @@ fn attempt_candidate(
                 _ => unreachable!(),
             }
             .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            continue;
+        }
+        // Register-delta VIP advance: `lea vip,[vip + reg + disp]` / `add vip, reg`
+        // where `reg` is provably constant across the step (const map over the
+        // slice). The step delta is the constant `reg (+disp)`. Accept it (labeled
+        // unproven) instead of refusing on the register write.
+        if multi_stage_codec_recovery_enabled()
+            && direction == BytecodeDirection::Ascending
+            && let Some(delta) = vip_register_delta_advance(instruction, roles.vip, all_insns, index)
+        {
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP register-delta advance overflows".to_owned())?;
+            vip_reg_delta_advances.push(decoded.rva);
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
@@ -1080,6 +1229,40 @@ fn attempt_candidate(
             "handler establishes static dispatch anchor {base} before the encoded load"
         ));
     }
+    for (rva, bit) in &vip_bit_perturbations {
+        evidence.push(format!(
+            "VIP bit-{bit} perturbation at {rva} canceled by the source displacement (assumes the bit is clear at fetch; UNPROVEN)"
+        ));
+    }
+    for rva in &vip_reg_delta_advances {
+        evidence.push(format!(
+            "VIP advanced by a provably-constant register delta at {rva} (constant within the recovered slice; UNPROVEN across steps)"
+        ));
+    }
+    let table_base_register = table_dispatch.map(|(base_reg, _, _, _)| base_reg);
+    let dispatch_table = table_dispatch.map(|(_, stride, entry_width, base_va)| {
+        evidence.push(format!(
+            "keyed table-indexed dispatch: decoded index into a {entry_width:?} table (stride {stride}, base {base_va:?}); handler = base + sext(table[decode(opcode)])"
+        ));
+        crate::TableIndexedDispatch {
+            opcode_width: width,
+            entry_width,
+            stride,
+            table_base: base_va,
+            keyed: None,
+        }
+    });
+    // A role assignment that relied on a labeled-unproven mutation accommodation
+    // is not proven; lower its confidence so downstream tiering never treats it as
+    // PROVEN.
+    let confidence = if vip_bit_perturbations.is_empty()
+        && vip_reg_delta_advances.is_empty()
+        && dispatch_table.is_none()
+    {
+        100
+    } else {
+        80
+    };
     Ok(DispatchExtractionCandidate {
         encoded_load: source.rva,
         decoded_register: format!("{destination:?}"),
@@ -1087,7 +1270,7 @@ fn attempt_candidate(
         handler_rebase,
         handler_rebase_rva,
         handler_semantic_anchor,
-        table_register: None,
+        table_register: table_base_register,
         vip_delta,
         handler_update,
         terminal_dispatch,
@@ -1099,9 +1282,9 @@ fn attempt_candidate(
                 transforms: TransformChain { transforms },
                 update_key_operation: Some(update_key_operation),
             },
-            table: None,
+            table: dispatch_table,
         },
-        confidence: 100,
+        confidence,
         evidence,
         postlude: None,
     })
@@ -1148,6 +1331,20 @@ fn handler_adds_table(instruction: &Instruction, handler: Register, table: Regis
         && instruction.op1_register().size() == 8
         && canonical(instruction.op0_register()) == canonical(handler)
         && canonical(instruction.op1_register()) == canonical(table)
+}
+
+/// `handler_adds_table` but also accepting `adc` (VMProtect's carry-mutated form,
+/// correct when CF=0 which the VM's own mutation guarantees). Gated/labeled by the
+/// caller as unproven.
+fn handler_adds_table_carry(instruction: &Instruction, handler: Register, table: Register) -> bool {
+    handler_adds_table(instruction, handler, table)
+        || (instruction.mnemonic() == Mnemonic::Adc
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_register().size() == 8
+            && instruction.op1_register().size() == 8
+            && canonical(instruction.op0_register()) == canonical(handler)
+            && canonical(instruction.op1_register()) == canonical(table))
 }
 
 /// Recovers a table-indexed keyless dispatch (VMProtect 3.x "Compact").

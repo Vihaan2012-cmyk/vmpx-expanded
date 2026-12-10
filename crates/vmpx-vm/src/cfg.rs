@@ -822,6 +822,7 @@ pub fn recover_entry_frame(
         provenance: initial_provenance(),
         original_flags: flags_clean,
         factory: InstructionInfoFactory::new(),
+        popped: BTreeMap::new(),
     };
     let mut remaining = target.instructions();
     let mut capture = None;
@@ -855,6 +856,10 @@ struct StubState {
     provenance: BTreeMap<Register, Provenance>,
     original_flags: bool,
     factory: InstructionInfoFactory,
+    /// Registers currently holding a value popped off the modeled stack (e.g.
+    /// `pushfq; pop r10` leaves RFLAGS in r10), so a following `mov [rsp+d],r10`
+    /// stores that source. Cleared when the register is otherwise written.
+    popped: BTreeMap<Register, NativeFrameSource>,
 }
 
 impl StubState {
@@ -867,9 +872,46 @@ impl StubState {
         keep_relocated: bool,
     ) -> Result<(), String> {
         let instruction = &decoded.instruction;
+        // `call $+5` (call to the immediately-following instruction) is VMProtect's
+        // 64-bit push idiom: it pushes the return address, then a following
+        // `mov [rsp], imm64` overwrites that cell. Model the 8-byte push (the later
+        // store replaces it) and continue linearly -- the trace already follows the
+        // call to its fall-through target.
+        if instruction.is_call_near() && instruction.near_branch64() == instruction.next_ip() {
+            if instruction.stack_pointer_increment() != -8 {
+                return Err(format!("non-qword call-push at {}", decoded.rva));
+            }
+            let continuation = decoded
+                .next_rva()
+                .ok_or_else(|| format!("call-push continuation overflows at {}", decoded.rva))?;
+            self.stack.push(NativeFrameSource::ReturnAddress {
+                call_site: decoded.rva,
+                continuation,
+            });
+            return Ok(());
+        }
         match instruction.flow_control() {
             FlowControl::Next | FlowControl::UnconditionalBranch => {}
+            // Opaque conditional branches in the mutated stub have no stack effect;
+            // the trace already linearized the taken arm, so accept and continue.
+            FlowControl::ConditionalBranch if crate::symbolic_hook::multi_stage_codec_enabled() => {}
             _ => return Err(format!("unsupported control flow at {}", decoded.rva)),
+        }
+        // `pop reg` moves the top modeled stack cell into a register (e.g.
+        // `pushfq; pop r10` carries RFLAGS), so a following `mov [rsp+d],r10`
+        // stores it. Record the source and drop the register's provenance.
+        if instruction.mnemonic() == Mnemonic::Pop && instruction.op0_kind() == OpKind::Register {
+            if instruction.stack_pointer_increment() != 8 {
+                return Err(format!("non-qword pop at {}", decoded.rva));
+            }
+            let source = self
+                .stack
+                .pop()
+                .ok_or_else(|| format!("pop underflows the frame at {}", decoded.rva))?;
+            self.popped
+                .insert(canonical(instruction.op0_register()), source);
+            update_provenance(&mut self.factory, instruction, &mut self.provenance);
+            return Ok(());
         }
         let relocated = |operand: u32| {
             (keep_relocated
@@ -924,25 +966,71 @@ impl StubState {
                 })
                 .map(|memory| (memory.base(), memory.index(), memory.displacement()))
                 .collect();
+            // A stored register may hold a value popped off the modeled stack.
+            let popped_store_source = (instruction.op1_kind() == OpKind::Register)
+                .then(|| self.popped.get(&canonical(instruction.op1_register())).cloned())
+                .flatten();
             if let Some(&(base, index, displacement)) = writes.first() {
-                let stored = (writes.len() == 1
-                    && base == Register::RSP
+                // Is this write a cell of the modeled native-save frame? Only an
+                // RSP-relative, non-indexed, in-range qword slot is.
+                let from_top = usize::try_from(displacement / 8).ok();
+                let in_frame = base == Register::RSP
                     && index == Register::None
-                    && instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Memory
-                    && displacement % 8 == 0)
-                    .then(|| relocated(1).or_else(|| stored_value(instruction, &plain)))
-                    .flatten()
-                    .ok_or_else(|| format!("unproven memory write at {}", decoded.rva))?;
-                let from_top = usize::try_from(displacement / 8)
-                    .map_err(|_| format!("stack write offset at {}", decoded.rva))?;
-                let position = self
-                    .stack
-                    .len()
-                    .checked_sub(1)
-                    .and_then(|top| top.checked_sub(from_top))
-                    .ok_or_else(|| format!("stack write outside the frame at {}", decoded.rva))?;
-                self.stack[position] = stored;
+                    && displacement % 8 == 0
+                    && from_top.is_some_and(|ft| ft < self.stack.len());
+                if in_frame {
+                    let clean_store = (writes.len() == 1
+                        && instruction.mnemonic() == Mnemonic::Mov
+                        && instruction.op0_kind() == OpKind::Memory)
+                        .then(|| {
+                            relocated(1)
+                                .or_else(|| popped_store_source.clone())
+                                .or_else(|| stored_value(instruction, &plain))
+                        })
+                        .flatten();
+                    // VMProtect scrambles frame bytes in place before the real saves
+                    // (`shl [rsp+1],imm`, `dec word [rsp+5]`). A non-mov in-frame write
+                    // cannot be a clean cell value; degrade the cell to Unknown (fails
+                    // closed if later needed as a native value) instead of refusing.
+                    let stored = match clean_store {
+                        Some(source) => source,
+                        None if crate::symbolic_hook::multi_stage_codec_enabled() => {
+                            NativeFrameSource::Unknown {
+                                description: format!("frame cell mutated in place at {}", decoded.rva),
+                            }
+                        }
+                        None => return Err(format!("unproven memory write at {}", decoded.rva)),
+                    };
+                    let position = self.stack.len() - 1 - from_top.unwrap();
+                    self.stack[position] = stored;
+                } else if !crate::symbolic_hook::multi_stage_codec_enabled() {
+                    // A write outside the frame (indexed / far / non-RSP) is VM data
+                    // setup, not a frame cell. The sound default still refuses it;
+                    // multi-stage ignores it and keeps recovering the frame.
+                    return Err(format!("unproven memory write at {}", decoded.rva));
+                }
+            }
+        }
+        // A register written here no longer holds a popped-stack source.
+        if !self.popped.is_empty() {
+            let overwritten: Vec<Register> = self
+                .factory
+                .info(instruction)
+                .used_registers()
+                .iter()
+                .filter(|used| {
+                    matches!(
+                        used.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                })
+                .map(|used| canonical(used.register()))
+                .collect();
+            for register in overwritten {
+                self.popped.remove(&register);
             }
         }
         update_provenance(&mut self.factory, instruction, &mut self.provenance);

@@ -1,6 +1,7 @@
 # Observability-only config: no patching, just the file and net sinks.
 # Attaching cross-process (process:/pid:/window:) makes the engine inject its
 # agent so the hooks run inside the target; the sink `log` files are the channel.
+description: "Observe only — log file opens and connects"
 target:
   process: "protected.exe"
 

@@ -219,7 +219,10 @@ pub fn load(pe: &PeImage, opts: &LoadOptions) -> Result<LoadedImage, LoadError> 
 
     // TEB/PEB stubs with a clean no-debugger, bare-metal anti-debug state.
     // The return-address sentinel page is mapped later (read-only) in the stack setup.
-    let teb = map_teb_peb(&mut mem, image_base)?;
+    // IMAGE_FILE_DLL (0x2000): a DLL detonated standalone has no host EXE, so its
+    // PEB.ImageBaseAddress must present a synthetic main-module base, not the DLL's.
+    let is_dll = report.coff.characteristics & 0x2000 != 0;
+    let teb = map_teb_peb(&mut mem, image_base, is_dll)?;
 
     // Stack region; RSP near top, 16-aligned, with slack below for red zone.
     let stack_base = STACK_REGION;
@@ -245,7 +248,12 @@ pub fn load(pe: &PeImage, opts: &LoadOptions) -> Result<LoadedImage, LoadError> 
 
 /// Map the TEB/PEB page (and the process-heap header page after it) with a clean
 /// no-debugger, bare-metal anti-debug state; returns the TEB (the `gs:` base).
-fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
+/// Synthetic main-module (host EXE) base for a standalone DLL detonation: the
+/// standard x64 EXE default load address. Distinct from any DLL base so a
+/// protector's "am I the main module?" check sees the DLL as a dependency.
+const SYNTHETIC_HOST_EXE_BASE: u64 = 0x1_4000_0000;
+
+fn map_teb_peb(mem: &mut Memory, image_base: u64, is_dll: bool) -> Result<u64, LoadError> {
     let teb = TEB_REGION;
     let peb = TEB_REGION + 0x400;
     let ldr = TEB_REGION + 0x800;
@@ -270,12 +278,14 @@ fn map_teb_peb(mem: &mut Memory, image_base: u64) -> Result<u64, LoadError> {
     mem.poke(peb + PEB_PROCESS_HEAP, &PROCESS_HEAP.to_le_bytes())?;
     // PEB.ImageBaseAddress is the MAIN EXE's base. For a DLL detonated on its own
     // (no host EXE) it must NOT equal the DLL's base, or a protector keying on
-    // "am I the main module?" misidentifies the DLL as the EXE. `VMPX_PEB_IMAGEBASE`
-    // overrides it with a synthetic host-EXE base for this case.
+    // "am I the main module?" (VMProtect's mandatory-ASLR gate) misidentifies the
+    // DLL as the EXE and aborts. Default a DLL to a synthetic host-EXE base; an EXE
+    // is its own main module. `VMPX_PEB_IMAGEBASE` overrides either (set it equal to
+    // the DLL base to restore the pre-fix behaviour).
     let peb_image_base = std::env::var("VMPX_PEB_IMAGEBASE")
         .ok()
         .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-        .unwrap_or(image_base);
+        .unwrap_or(if is_dll { SYNTHETIC_HOST_EXE_BASE } else { image_base });
     mem.poke(peb + PEB_IMAGE_BASE, &peb_image_base.to_le_bytes())?;
     // When PEB.ImageBaseAddress names a synthetic host EXE (DLL detonated with no
     // real EXE), map a minimal valid PE64 image there so a protector that reads the
@@ -439,7 +449,7 @@ mod tests {
     #[test]
     fn peb_reports_no_debugger() {
         let mut mem = Memory::new();
-        let teb = map_teb_peb(&mut mem, 0x1_4000_0000).unwrap();
+        let teb = map_teb_peb(&mut mem, 0x1_4000_0000, false).unwrap();
         assert_eq!(teb, TEB_REGION);
         let peb = peb_of(&mem);
         assert_eq!(mem.read_uint(peb + PEB_BEING_DEBUGGED, 1).unwrap(), 0, "BeingDebugged");
@@ -453,7 +463,7 @@ mod tests {
     #[test]
     fn process_heap_has_normal_flags() {
         let mut mem = Memory::new();
-        map_teb_peb(&mut mem, 0x1_4000_0000).unwrap();
+        map_teb_peb(&mut mem, 0x1_4000_0000, false).unwrap();
         let heap = mem.read_uint(peb_of(&mem) + PEB_PROCESS_HEAP, 8).unwrap();
         assert_eq!(heap, PROCESS_HEAP, "PEB.ProcessHeap == GetProcessHeap()");
         assert_eq!(mem.read_uint(heap + HEAP_FLAGS, 4).unwrap(), 0x2, "Flags = HEAP_GROWABLE");

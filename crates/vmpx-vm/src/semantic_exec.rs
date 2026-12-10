@@ -2697,11 +2697,112 @@ fn execute_table_checksum(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Split `base_reg + const` (either operand order) into `(reg, signed disp)`.
+fn split_base_disp(e: &Expr) -> Option<(&str, i64)> {
+    use crate::ExprKind as K;
+    match &e.kind {
+        K::Register { name } => Some((name, 0)),
+        K::Binary { op, left, right } if format!("{op:?}") == "Add" => match (&left.kind, &right.kind) {
+            (K::Register { name }, K::Const { value }) => Some((name, *value as i64)),
+            (K::Const { value }, K::Register { name }) => Some((name, *value as i64)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate a composed-handler value expression against the machine's entry
+/// state: a `load` off the VM stack (`rsp_in + k`) maps to `load_stack(k)`, off
+/// the context (`rbp_in + k`) to `context.load(k)`; `rsp_in` is the current VSP;
+/// everything else is rebuilt structurally.
+fn eval_composed_value(machine: &mut SymbolicMachine<'_>, e: &Expr) -> Result<Expr, String> {
+    use crate::ExprKind as K;
+    match &e.kind {
+        K::Const { .. } => Ok(e.clone()),
+        K::Register { name } => {
+            if name == "rsp_in" || name == "vsp_initial" {
+                Ok(machine.vsp.clone())
+            } else {
+                Ok(e.clone())
+            }
+        }
+        K::Load { address } => {
+            let a = eval_composed_value(machine, address)?.simplify();
+            if let Some((base, disp)) = split_base_disp(&a) {
+                if base == "rsp_in" || base == "vsp_initial" {
+                    return machine.load_stack(disp, e.width);
+                }
+                if base == "rbp_in" {
+                    return machine.context.load(disp, e.width);
+                }
+            }
+            Ok(Expr::load(e.width, a))
+        }
+        K::Unary { op, value } => Ok(Expr::unary(*op, eval_composed_value(machine, value)?)),
+        K::Binary { op, left, right } => Expr::binary(
+            *op,
+            eval_composed_value(machine, left)?,
+            eval_composed_value(machine, right)?,
+        )
+        .map_err(|err| err.to_string()),
+        K::Extract { value, lsb } => {
+            Expr::extract(e.width, *lsb, eval_composed_value(machine, value)?).map_err(|err| err.to_string())
+        }
+        K::Concat { high, low } => Expr::concat(
+            eval_composed_value(machine, high)?,
+            eval_composed_value(machine, low)?,
+        )
+        .map_err(|err| err.to_string()),
+        K::Resize { op, value } => {
+            Expr::resize(*op, e.width, eval_composed_value(machine, value)?).map_err(|err| err.to_string())
+        }
+        K::Intrinsic { name, arguments } => {
+            let args = arguments
+                .iter()
+                .map(|a| eval_composed_value(machine, a))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Expr::intrinsic(e.width, name.clone(), args))
+        }
+    }
+}
+
+/// Apply a fused handler's net effect: its stack/context writes (evaluated
+/// against entry state), then its net VSP delta.
+fn apply_composed_transform(
+    machine: &mut SymbolicMachine<'_>,
+    transform: &crate::ComposedTransformMetadata,
+) -> Result<(), String> {
+    let mut stack_vals = Vec::with_capacity(transform.stack_writes.len());
+    for w in &transform.stack_writes {
+        stack_vals.push((w.offset, eval_composed_value(machine, &w.value)?));
+    }
+    let mut ctx_vals = Vec::with_capacity(transform.context_writes.len());
+    for w in &transform.context_writes {
+        ctx_vals.push((w.offset, eval_composed_value(machine, &w.value)?));
+    }
+    for (off, v) in stack_vals {
+        machine.store_stack(off, &v)?;
+    }
+    for (off, v) in ctx_vals {
+        machine.context.store(off, &v)?;
+    }
+    machine.adjust_vsp(transform.vsp_delta)?;
+    Ok(())
+}
+
 fn execute_instruction(
     machine: &mut SymbolicMachine<'_>,
     instruction_index: usize,
     instruction: &DecodedVmInstruction,
 ) -> Result<(), String> {
+    // A fused handler carried as its net effect takes precedence over the
+    // (carrier) semantic: apply its stack/context writes, then its VSP delta.
+    if let Some(crate::VmSemanticMetadata::ComposedTransform(transform)) =
+        &instruction.semantic_metadata
+    {
+        apply_composed_transform(machine, transform)?;
+        return Ok(());
+    }
     if instruction.semantic == VmHandlerSemantic::Dispatch {
         expected_delta(instruction, 0)?;
         return Ok(());
@@ -3084,7 +3185,9 @@ fn execute_instruction(
                 .semantic_metadata
                 .as_ref()
                 .ok_or_else(|| "table checksum has no recovered semantic metadata".to_owned())?;
-            let VmSemanticMetadata::TableChecksum(metadata) = metadata;
+            let VmSemanticMetadata::TableChecksum(metadata) = metadata else {
+                return Err("table checksum metadata has the wrong kind".to_owned());
+            };
             execute_table_checksum(machine, instruction, width, metadata)?;
         }
         VmHandlerSemantic::Push => {
@@ -3105,6 +3208,13 @@ fn execute_instruction(
             let restored = machine.load_stack(0, BitWidth::W64)?;
             machine.vsp_offset = pointer_offset(&restored);
             machine.vsp = restored;
+        }
+        VmHandlerSemantic::StackAdjust => {
+            // A pure VSP move (allocate/free VM stack slots) with no data effect.
+            let delta = instruction
+                .vsp_delta
+                .ok_or_else(|| "stack adjust has no recovered VSP delta".to_owned())?;
+            machine.adjust_vsp(delta)?;
         }
         unsupported => {
             return Err(format!(
