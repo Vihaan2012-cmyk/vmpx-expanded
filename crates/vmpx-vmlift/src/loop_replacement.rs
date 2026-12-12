@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use vmpx_vm::{BitWidth, Expr, ExprKind, X64NativeRegister};
+use vmpx_vm::{BinaryOp, BitWidth, Expr, ExprKind, ResizeOp, UnaryOp, X64NativeRegister};
 
 use vmpx_recompile::{
     Address, BinarySource, CodeAddress, Condition, Operation, PhysicalRegister, RegisterAssignment,
@@ -51,6 +51,7 @@ struct Ctx<'a> {
     inputs: Vec<ExpressionInput>,
     /// Phi name -> its persistent spill slot, in declaration order.
     phi_slots: Vec<(String, SpillSlot)>,
+    all_phi_slots: BTreeMap<String, SpillSlot>,
     /// Output register -> its result slot, written by whichever exit runs.
     result_slots: BTreeMap<X64NativeRegister, SpillSlot>,
     /// Base of the small "park" region: transient slots that hold a value across
@@ -74,6 +75,7 @@ struct Ctx<'a> {
     /// the computed continuation target; the region epilogue transfers through it.
     region_epilogue: Option<vmpx_recompile::Label>,
     continuation_slot: SpillSlot,
+    emitted_subtrees: BTreeMap<(u32, String), vmpx_recompile::Label>,
 }
 
 impl Ctx<'_> {
@@ -116,6 +118,19 @@ impl Ctx<'_> {
     }
 
     fn emit(&mut self, node: &RNode) -> Result<(), String> {
+        if matches!(
+            node,
+            RNode::Stores { .. } | RNode::Fork { .. } | RNode::Exit(_) | RNode::BackEdge { .. }
+        ) {
+            let key = (self.header.0, format!("{node:?}"));
+            if let Some(&existing) = self.emitted_subtrees.get(&key) {
+                self.operations.push(Operation::Jump(existing));
+                return Ok(());
+            }
+            let label = self.fresh_label();
+            self.emitted_subtrees.insert(key, label);
+            self.operations.push(Operation::Label(label));
+        }
         match node {
             RNode::Stores { stores, next } => {
                 for store in stores {
@@ -126,7 +141,27 @@ impl Ctx<'_> {
             RNode::Fork { selector, arms, .. } => self.emit_fork(selector, arms),
             RNode::Exit(exit) => self.emit_exit(exit),
             RNode::BackEdge { next } => self.emit_back_edge(next),
-            RNode::Loop { .. } => Err("nested loop not yet supported".to_owned()),
+            RNode::Loop { phis, body, .. } => {
+                let mut loop_phi_slots = Vec::with_capacity(phis.len());
+                for phi in phis {
+                    let slot = *self
+                        .all_phi_slots
+                        .get(&phi.name)
+                        .ok_or_else(|| format!("missing slot for loop phi {}", phi.name))?;
+                    let value = self.lower(&phi.init)?;
+                    self.operations.push(Operation::SpillStore { slot, source: value });
+                    loop_phi_slots.push((phi.name.clone(), slot));
+                }
+                let loop_header = self.fresh_label();
+                self.operations.push(Operation::Label(loop_header));
+                let prev_header = self.header;
+                self.header = loop_header;
+                let prev_phis = std::mem::replace(&mut self.phi_slots, loop_phi_slots);
+                let res = self.emit(body);
+                self.header = prev_header;
+                self.phi_slots = prev_phis;
+                res
+            }
             RNode::Dead(_) => {
                 // An arm the roller proved cannot reach a function exit (it spins
                 // on a repeated block). It must never run on a live path; emit a
@@ -175,6 +210,69 @@ impl Ctx<'_> {
         }
         if arms.is_empty() {
             return Err("fork with no arms".to_owned());
+        }
+        // Fast path for 2-way VMProtect MBA selectors: `c0 ^ (c1 & -cond_bit)`
+        // where `cond_bit` is proven 0/1 and `{c0, c0 ^ c1} == {k0, k1}`.
+        if arms.len() == 2
+            && let Some((cond_expr, arm_zero)) = extract_mba_bit_fork(&folded, arms[0].0, arms[1].0)
+        {
+            let labels = [self.fresh_label(), self.fresh_label()];
+            if let Some((tested, true_when_zero)) = extract_mba_zero_test(&cond_expr) {
+                // `cond_expr == 1` iff `(tested == 0) == true_when_zero`.
+                // `arm_zero` runs when `cond_expr == 0`, `1 - arm_zero` when `cond_expr == 1`.
+                let tested_w64 = if tested.width == BitWidth::W64 {
+                    tested
+                } else {
+                    Expr::resize(ResizeOp::ZeroExtend, BitWidth::W64, tested)
+                        .map_err(|e| e.to_string())?
+                };
+                let tested_reg = self.lower(&tested_w64)?;
+                let zero_reg = self.scratch(PhysicalRegister::R8);
+                self.operations.push(Operation::MoveImmediate {
+                    destination: zero_reg,
+                    value: 0,
+                });
+                self.operations.push(Operation::Compare {
+                    left: tested_reg,
+                    right: BinarySource::Register(zero_reg),
+                });
+                let target_when_eq_zero = if true_when_zero {
+                    labels[1 - arm_zero]
+                } else {
+                    labels[arm_zero]
+                };
+                let target_when_ne_zero = if true_when_zero {
+                    labels[arm_zero]
+                } else {
+                    labels[1 - arm_zero]
+                };
+                self.operations.push(Operation::BranchIf {
+                    condition: Condition::Equal,
+                    target: target_when_eq_zero,
+                });
+                self.operations.push(Operation::Jump(target_when_ne_zero));
+            } else {
+                let cond_reg = self.lower(&cond_expr)?;
+                let zero_reg = self.scratch(PhysicalRegister::R8);
+                self.operations.push(Operation::MoveImmediate {
+                    destination: zero_reg,
+                    value: 0,
+                });
+                self.operations.push(Operation::Compare {
+                    left: cond_reg,
+                    right: BinarySource::Register(zero_reg),
+                });
+                self.operations.push(Operation::BranchIf {
+                    condition: Condition::Equal,
+                    target: labels[arm_zero],
+                });
+                self.operations.push(Operation::Jump(labels[1 - arm_zero]));
+            }
+            for (index, (_, arm)) in arms.iter().enumerate() {
+                self.operations.push(Operation::Label(labels[index]));
+                self.emit(arm)?;
+            }
+            return Ok(());
         }
         // Symbolic selector: compare against each arm key and branch. Park the
         // selector in a slot so each arm's lowering cannot clobber it.
@@ -280,25 +378,29 @@ impl Ctx<'_> {
             ));
         }
         // Parallel assignment: every next value is a function of the CURRENT phis,
-        // so compute them all into temporaries first, then copy into the phi slots.
-        let mut temps = Vec::with_capacity(next.len());
-        for expr in next {
+        // so compute changed phis into temporaries first, then copy into slots.
+        let mut updates: Vec<(SpillSlot, SpillSlot)> = Vec::new();
+        for (index, expr) in next.iter().enumerate() {
+            let (phi_name, phi_slot) = self.phi_slots[index].clone();
+            if matches!(&expr.kind, ExprKind::Register { name } if name == &phi_name) {
+                continue;
+            }
             let value = self.lower(expr)?;
-            let temp = SpillSlot(self.park_base + 2 + u16::try_from(temps.len()).unwrap_or(0));
+            let temp = SpillSlot(self.park_base + 2 + u16::try_from(updates.len()).unwrap_or(0));
             self.operations.push(Operation::SpillStore {
                 slot: temp,
                 source: value,
             });
-            temps.push(temp);
+            updates.push((phi_slot, temp));
         }
-        for (index, (_, phi_slot)) in self.phi_slots.clone().iter().enumerate() {
+        for (phi_slot, temp) in updates {
             let carrier = self.scratch(PhysicalRegister::R10);
             self.operations.push(Operation::SpillLoad {
                 destination: carrier,
-                slot: temps[index],
+                slot: temp,
             });
             self.operations.push(Operation::SpillStore {
-                slot: *phi_slot,
+                slot: phi_slot,
                 source: carrier,
             });
         }
@@ -307,11 +409,353 @@ impl Ctx<'_> {
     }
 }
 
+fn unwrap_ext(mut expr: &Expr) -> &Expr {
+    loop {
+        match &expr.kind {
+            ExprKind::Resize {
+                op: ResizeOp::ZeroExtend | ResizeOp::SignExtend,
+                value,
+            } => expr = value,
+            ExprKind::Concat { high, low }
+                if matches!(high.kind, ExprKind::Const { value: 0 }) =>
+            {
+                expr = low;
+            }
+            _ => break,
+        }
+    }
+    expr
+}
+
+fn is_one_bit_expr(expr: &Expr) -> bool {
+    let inner = unwrap_ext(expr);
+    matches!(
+        &inner.kind,
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } if matches!(left.kind, ExprKind::Const { value: 1 })
+            || matches!(right.kind, ExprKind::Const { value: 1 })
+    )
+}
+
+/// Recognizes VMProtect's 2-way MBA branch selector `c0 ^ (c1 & -cond_bit)`
+/// (with optional zero/sign-extensions) where `cond_bit` is proven 0/1 and
+/// `{c0, c0 ^ c1} == {k0, k1}`. Returns `(cond_bit, arm_index_for_zero)`.
+fn extract_mba_bit_fork(expr: &Expr, k0: u64, k1: u64) -> Option<(Expr, usize)> {
+    let ExprKind::Binary {
+        op: BinaryOp::Xor,
+        left,
+        right,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    let (c0, rhs) = match (&left.kind, &right.kind) {
+        (ExprKind::Const { value }, _) => (*value, right.as_ref()),
+        (_, ExprKind::Const { value }) => (*value, left.as_ref()),
+        _ => return None,
+    };
+    let arm_zero = if c0 == k0 {
+        0
+    } else if c0 == k1 {
+        1
+    } else {
+        return None;
+    };
+    let other_key = if arm_zero == 0 { k1 } else { k0 };
+    let ExprKind::Binary {
+        op: BinaryOp::And,
+        left: a_left,
+        right: a_right,
+    } = &unwrap_ext(rhs).kind
+    else {
+        return None;
+    };
+    let (c1, neg_side) = match (&a_left.kind, &a_right.kind) {
+        (ExprKind::Const { value }, _) => (*value, a_right.as_ref()),
+        (_, ExprKind::Const { value }) => (*value, a_left.as_ref()),
+        _ => return None,
+    };
+    if (c0 ^ c1) != other_key {
+        return None;
+    }
+    let ExprKind::Unary {
+        op: UnaryOp::Neg,
+        value: cond,
+    } = &unwrap_ext(neg_side).kind
+    else {
+        return None;
+    };
+    if !is_one_bit_expr(cond) {
+        return None;
+    }
+    // Widen `cond` back to W64 if needed so `lower()` and `Compare` match.
+    let cond_w64 = if cond.width == BitWidth::W64 {
+        cond.as_ref().clone()
+    } else {
+        Expr::resize(ResizeOp::ZeroExtend, BitWidth::W64, cond.as_ref().clone()).ok()?
+    };
+    Some((cond_w64, arm_zero))
+}
+
+/// Recognizes VMProtect's zero-test MBA bit expression inside a 1-bit fork
+/// condition: `(((bit3_expr - 32) >> 3) & 1)` where `bit3_expr` extracts bit 3
+/// of `~(half | ~(~x & ~(x + half))) >> (bits - 4)`.
+/// Returns `(x, true_when_zero)` where `cond == 1` iff `(x == 0) == true_when_zero`.
+fn extract_mba_zero_test(cond: &Expr) -> Option<(Expr, bool)> {
+    // 1. Unwrap `And(Shr(Add(m, -32), 3), 1)` -> `m` (proven 0 or 8).
+    let inner = unwrap_ext(cond);
+    let ExprKind::Binary {
+        op: BinaryOp::And,
+        left,
+        right,
+    } = &inner.kind
+    else {
+        return None;
+    };
+    let shifted = match (&left.kind, &right.kind) {
+        (ExprKind::Const { value: 1 }, _) => right.as_ref(),
+        (_, ExprKind::Const { value: 1 }) => left.as_ref(),
+        _ => return None,
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Shr,
+        left: add_expr,
+        right: shr_cnt,
+    } = &unwrap_ext(shifted).kind
+    else {
+        return None;
+    };
+    if !matches!(shr_cnt.kind, ExprKind::Const { value: 3 }) {
+        return None;
+    }
+    let ExprKind::Binary {
+        op: BinaryOp::Add,
+        left: al,
+        right: ar,
+    } = &unwrap_ext(add_expr).kind
+    else {
+        return None;
+    };
+    let is_neg32 = |e: &Expr| {
+        matches!(
+            e.kind,
+            ExprKind::Const { value } if (value as i64) == -32 || value == 0xffe0 || value == 0xffff_ffe0 || value == 0xffff_ffff_ffff_ffe0
+        )
+    };
+    let mask8_expr = if is_neg32(al) {
+        ar.as_ref()
+    } else if is_neg32(ar) {
+        al.as_ref()
+    } else {
+        return None;
+    };
+
+    // 2. Unwrap bit-3 extraction:
+    //    `And(8, y)` -> (y, false)
+    //    `And(8, Not(y))` -> (y, true)
+    //    `Not(Or(~8, Not(y)))` -> (y, false)
+    //    `Not(Or(~8, y))` -> (y, true)
+    let is_not8 = |e: &Expr| {
+        matches!(
+            e.kind,
+            ExprKind::Const { value } if value == 0xf7 || value == 0xfff7 || value == 0xffff_fff7 || value == 0xffff_ffff_ffff_fff7
+        )
+    };
+    let (bit3_src, inverted) = match &unwrap_ext(mask8_expr).kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left: l,
+            right: r,
+        } => {
+            let y = if matches!(l.kind, ExprKind::Const { value: 8 }) {
+                r.as_ref()
+            } else if matches!(r.kind, ExprKind::Const { value: 8 }) {
+                l.as_ref()
+            } else {
+                return None;
+            };
+            if let ExprKind::Unary {
+                op: UnaryOp::Not,
+                value,
+            } = &unwrap_ext(y).kind
+            {
+                (value.as_ref(), true)
+            } else {
+                (y, false)
+            }
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            value,
+        } => {
+            let ExprKind::Binary {
+                op: BinaryOp::Or,
+                left: l,
+                right: r,
+            } = &unwrap_ext(value).kind
+            else {
+                return None;
+            };
+            let y = if is_not8(l) {
+                r.as_ref()
+            } else if is_not8(r) {
+                l.as_ref()
+            } else {
+                return None;
+            };
+            if let ExprKind::Unary {
+                op: UnaryOp::Not,
+                value,
+            } = &unwrap_ext(y).kind
+            {
+                (value.as_ref(), false)
+            } else {
+                (y, true)
+            }
+        }
+        _ => return None,
+    };
+
+    // 3. Unwrap shifts moving MSB of W32 (shift 28) or W64 (shift 60) to bit 3.
+    let mut cur = unwrap_ext(bit3_src);
+    let mut total_shr = 0_u64;
+    while let ExprKind::Binary {
+        op: BinaryOp::Shr,
+        left,
+        right,
+    } = &cur.kind
+    {
+        if let ExprKind::Const { value } = right.kind {
+            total_shr = total_shr.saturating_add(value);
+            cur = unwrap_ext(left);
+        } else {
+            break;
+        }
+    }
+    let expected_half = match (cur.width, total_shr) {
+        (BitWidth::W32, 28) => 0x7fff_ffff_u64,
+        (BitWidth::W64, 60) => 0x7fff_ffff_ffff_ffff_u64,
+        _ => return None,
+    };
+
+    // 4. Match `Not(Or(half, Not(And(Not(x), Not(Add(x, half))))))`
+    //    (or `Not(Or(half, Or(x, Add(x, half))))`).
+    let ExprKind::Unary {
+        op: UnaryOp::Not,
+        value: or_half,
+    } = &cur.kind
+    else {
+        return None;
+    };
+    let ExprKind::Binary {
+        op: BinaryOp::Or,
+        left: ol,
+        right: or_r,
+    } = &or_half.kind
+    else {
+        return None;
+    };
+    let inner_or = if matches!(ol.kind, ExprKind::Const { value } if value == expected_half) {
+        or_r.as_ref()
+    } else if matches!(or_r.kind, ExprKind::Const { value } if value == expected_half) {
+        ol.as_ref()
+    } else {
+        return None;
+    };
+    let (p1, p2) = match &inner_or.kind {
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => (left.as_ref(), right.as_ref()),
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            value,
+        } => {
+            let ExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } = &value.kind
+            else {
+                return None;
+            };
+            let (
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    value: v1,
+                },
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    value: v2,
+                },
+            ) = (&left.kind, &right.kind)
+            else {
+                return None;
+            };
+            (v1.as_ref(), v2.as_ref())
+        }
+        _ => return None,
+    };
+    fn split_add_const(e: &Expr) -> (&Expr, u64) {
+        if let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = &e.kind
+        {
+            if let ExprKind::Const { value } = left.kind {
+                return (right.as_ref(), value);
+            }
+            if let ExprKind::Const { value } = right.kind {
+                return (left.as_ref(), value);
+            }
+        }
+        (e, 0)
+    }
+    let mask = if cur.width == BitWidth::W32 {
+        0xffff_ffff_u64
+    } else {
+        u64::MAX
+    };
+    let (base1, c1) = split_add_const(p1);
+    let (base2, c2) = split_add_const(p2);
+    let tested = if base1 == base2 && (c2.wrapping_sub(c1) & mask) == expected_half {
+        p1.clone()
+    } else if base1 == base2 && (c1.wrapping_sub(c2) & mask) == expected_half {
+        p2.clone()
+    } else {
+        return None;
+    };
+    Some((tested, !inverted))
+}
+
 /// True when `expr` is exactly the entry value of `register` (its symbolic name).
 fn is_entry_value(expr: &Expr, register: &X64NativeRegister) -> bool {
     match &expr.kind {
         ExprKind::Register { name } => name == &register.symbolic_name(),
         _ => false,
+    }
+}
+
+fn collect_loop_phis(node: &RNode, out: &mut Vec<(String, BitWidth)>) {
+    match node {
+        RNode::Stores { next, .. } => collect_loop_phis(next, out),
+        RNode::Fork { arms, .. } => {
+            for (_, arm) in arms {
+                collect_loop_phis(arm, out);
+            }
+        }
+        RNode::Loop { phis, body, .. } => {
+            for phi in phis {
+                out.push((phi.name.clone(), phi.width));
+            }
+            collect_loop_phis(body, out);
+        }
+        RNode::Exit(_) | RNode::BackEdge { .. } | RNode::Dead(_) => {}
     }
 }
 
@@ -464,12 +908,30 @@ pub fn build_control_flow_function(
         ));
     }
     let mut phi_slots: Vec<(String, SpillSlot)> = Vec::new();
-    for (index, phi) in phis.iter().enumerate() {
-        let slot = SpillSlot(input_count + u16::try_from(index).unwrap_or(0));
-        inputs.push(ExpressionInput::slot(phi.name.clone(), phi.width, slot));
-        phi_slots.push((phi.name.clone(), slot));
+    let mut all_phi_slots: BTreeMap<String, SpillSlot> = BTreeMap::new();
+    let mut all_phis: Vec<(String, vmpx_vm::BitWidth)> = Vec::new();
+    if matches!(cursor, RNode::Loop { .. }) {
+        // Top-level loop phis are placed first; any nested loops follow.
+        for phi in phis {
+            all_phis.push((phi.name.clone(), phi.width));
+        }
+        if let RNode::Loop { body: top_body, .. } = cursor {
+            collect_loop_phis(top_body, &mut all_phis);
+        }
+    } else {
+        collect_loop_phis(cursor, &mut all_phis);
     }
-    let phi_count = u16::try_from(phis.len()).map_err(|_| "too many phis".to_owned())?;
+    for (index, (name, width)) in all_phis.iter().enumerate() {
+        let slot = SpillSlot(input_count + u16::try_from(index).unwrap_or(0));
+        inputs.push(ExpressionInput::slot(name.clone(), *width, slot));
+        all_phi_slots.insert(name.clone(), slot);
+    }
+    for phi in phis {
+        if let Some(&slot) = all_phi_slots.get(&phi.name) {
+            phi_slots.push((phi.name.clone(), slot));
+        }
+    }
+    let phi_count = u16::try_from(all_phis.len()).map_err(|_| "too many phis".to_owned())?;
 
     let mut result_registers = BTreeMap::new();
     collect_exit_registers(cursor, &mut result_registers);
@@ -498,6 +960,15 @@ pub fn build_control_flow_function(
     // the flag word and return address are materialised through a carrier (Rax,
     // already spilled above) with `ReadFlags` / an entry-stack-pointer load.
     let mut prologue: Vec<Operation> = Vec::new();
+    for (register, slot) in &result_slots {
+        let source = canonical_register(
+            physical_for(register),
+            &mut canonical,
+            &mut assignments,
+            &mut next_register,
+        );
+        prologue.push(Operation::SpillStore { slot: *slot, source });
+    }
     for (index, (_, cap)) in capture_inputs.iter().enumerate() {
         let slot = SpillSlot(u16::try_from(index).unwrap_or(0));
         match cap {
@@ -541,6 +1012,7 @@ pub fn build_control_flow_function(
         config,
         inputs,
         phi_slots,
+        all_phi_slots,
         result_slots,
         park_base,
         shared_end,
@@ -554,6 +1026,7 @@ pub fn build_control_flow_function(
         header,
         region_epilogue,
         continuation_slot,
+        emitted_subtrees: BTreeMap::new(),
     };
 
     // Pre-loop stores run once, before the header.
@@ -607,6 +1080,11 @@ pub fn build_control_flow_function(
         .map(|slot| slot.0)
         .max()
         .unwrap_or(0);
+    let max_slot = if retain_index.is_some() {
+        max_slot.max(continuation_slot.0)
+    } else {
+        max_slot
+    };
     let stack_allocation = (u32::from(max_slot) + 1) * 8;
     // Patch the retained byte count: popping slot k (which sits k*8 above the
     // body RSP) needs `stack_allocation - k*8` retained so the `lea` lands RSP on

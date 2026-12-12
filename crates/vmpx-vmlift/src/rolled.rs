@@ -213,7 +213,13 @@ pub(crate) fn loop_headers(input: &DecodedCfgInput<'_>) -> BTreeSet<Va> {
     let cfg = input.cfg;
     let mut preds: BTreeMap<Va, Vec<Va>> = cfg.blocks.keys().map(|k| (*k, vec![])).collect();
     for e in &cfg.edges {
-        if matches!(e.kind, CfgEdgeKind::Branch | CfgEdgeKind::GuardedBranch) {
+        if matches!(
+            e.kind,
+            CfgEdgeKind::Branch
+                | CfgEdgeKind::GuardedBranch
+                | CfgEdgeKind::LoopBack
+                | CfgEdgeKind::ProfileTransition
+        ) {
             preds.entry(e.to).or_default().push(e.from);
         }
     }
@@ -243,8 +249,13 @@ pub(crate) fn loop_headers(input: &DecodedCfgInput<'_>) -> BTreeSet<Va> {
     }
     let mut headers = BTreeSet::new();
     for e in &cfg.edges {
-        if matches!(e.kind, CfgEdgeKind::Branch | CfgEdgeKind::GuardedBranch)
-            && dom.get(&e.from).is_some_and(|d| d.contains(&e.to))
+        if matches!(
+            e.kind,
+            CfgEdgeKind::Branch
+                | CfgEdgeKind::GuardedBranch
+                | CfgEdgeKind::LoopBack
+                | CfgEdgeKind::ProfileTransition
+        ) && dom.get(&e.from).is_some_and(|d| d.contains(&e.to))
         {
             headers.insert(e.to);
         }
@@ -362,7 +373,10 @@ impl Walker<'_, '_> {
             if edge.from != key
             || !matches!(
                 edge.kind,
-                CfgEdgeKind::Branch | CfgEdgeKind::GuardedBranch | CfgEdgeKind::ProfileTransition
+                CfgEdgeKind::Branch
+                    | CfgEdgeKind::GuardedBranch
+                    | CfgEdgeKind::LoopBack
+                    | CfgEdgeKind::ProfileTransition
             )
         {
                 continue;
@@ -560,36 +574,50 @@ impl Walker<'_, '_> {
         Ok((report, exit, escaping))
     }
 
-    /// One exact iteration from `header` over `state`; the state on re-entry.
+    /// One iteration from `header` over `state` (exploring branches up to a
+    /// bound) to find a re-entry state; `summarize` then closes over any cells
+    /// modified on other loop arms via `ctx.pending`.
     fn trial(&mut self, header: Va, state: &SymbolicVmInitialState) -> Result<Option<SymbolicVmInitialState>, String> {
-        let mut key = header;
-        let mut state = state.clone();
-        for _ in 0..64 {
-            let (report, exit, _) = self.exec(key, &state)?;
+        let mut queue: Vec<(Va, SymbolicVmInitialState, usize)> = vec![(header, state.clone(), 0)];
+        let mut seen: BTreeSet<Va> = BTreeSet::new();
+        let mut steps = 0_usize;
+        while let Some((key, st, depth)) = queue.pop() {
+            if depth >= 64 || steps >= 128 {
+                continue;
+            }
+            steps += 1;
+            let (report, exit, _) = self.exec(key, &st)?;
             if exit == BlockExit::VmExit {
-                return Ok(None);
+                continue;
             }
             let target = report
                 .branch_target
                 .as_ref()
                 .ok_or_else(|| format!("block {key} branch has no symbolic target"))?
                 .simplify();
-            state = report.continuation_state();
-            let ExprKind::Const { value } = target.kind else {
-                return Err("input-dependent control flow inside a counted-loop trial iteration".to_owned());
-            };
-            let next = self
-                .successors(key)
-                .into_iter()
-                .find(|(a, _)| *a == value)
-                .map(|(_, k)| k)
-                .ok_or_else(|| format!("block {key} branch target {value:#x} is not a recovered successor"))?;
-            if next == header {
-                return Ok(Some(state));
+            let next_state = report.continuation_state();
+            let successors = self.successors(key);
+            if let ExprKind::Const { value } = target.kind {
+                if let Some((_, next)) = successors.iter().find(|(a, _)| *a == value) {
+                    if *next == header {
+                        return Ok(Some(next_state));
+                    }
+                    if seen.insert(*next) {
+                        queue.push((*next, next_state, depth + 1));
+                    }
+                }
+            } else {
+                for (_, next) in successors {
+                    if next == header {
+                        return Ok(Some(next_state));
+                    }
+                    if seen.insert(next) {
+                        queue.push((next, next_state.clone(), depth + 1));
+                    }
+                }
             }
-            key = next;
         }
-        Err("trial iteration did not return to the header".to_owned())
+        Ok(None)
     }
 
     fn live_phis(
@@ -771,6 +799,7 @@ impl Walker<'_, '_> {
                                         e.kind,
                                         CfgEdgeKind::Branch
                                             | CfgEdgeKind::GuardedBranch
+                                            | CfgEdgeKind::LoopBack
                                             | CfgEdgeKind::ProfileTransition
                                     )
                             })

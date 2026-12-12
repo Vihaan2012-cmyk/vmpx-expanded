@@ -21,7 +21,7 @@ use crate::{
     VmHandlerDecodeSpec, VmHandlerSemantic, VmSemanticMetadata,
     analyze_keyless_native_call_handler, analyze_native_call_handler,
     analyze_table_checksum_handler, analyze_vm_exit, backward_slice_handler_trace,
-    classify_handler_effects, extract_handler_effects_keyed, extract_operand_codecs_mode,
+    classify_handler_effects, extract_operand_codecs_mode,
     extract_relative_dispatch_codecs_with_stack_check, prove_handler_value_flow,
 };
 
@@ -439,7 +439,17 @@ fn recover_handler_codecs_once(
     entry: Rva,
     config: &HandlerCodecRecoveryConfig,
 ) -> Result<HandlerCodecRecoveryReport, DisasmError> {
-    let trace = trace_direct_jump_fragments(pe, entry, config.trace_limits)?;
+    let mut trace = trace_direct_jump_fragments(pe, entry, config.trace_limits)?;
+    if matches!(
+        trace.stop.kind,
+        DirectJumpTraceStopKind::ConditionalBranch | DirectJumpTraceStopKind::IndirectBranch
+    ) && crate::symbolic_hook::multi_stage_codec_enabled()
+        && let Some(semantic_trace) =
+            crate::semantic_bootstrap::semantic_handler_trace(pe, entry, 200_000)
+        && semantic_trace.decoded_instructions > trace.decoded_instructions
+    {
+        trace = semantic_trace;
+    }
     let conditional_arms = trace.conditional_continuations.clone();
     let slice = backward_slice_handler_trace(
         &trace,
@@ -466,17 +476,26 @@ fn recover_handler_codecs_once(
         .map(|candidate| candidate.encoded_load)
         .collect();
     let keyless = !dispatch_analysis.candidates.is_empty()
-        && dispatch_analysis
-            .candidates
-            .iter()
-            .all(|candidate| candidate.codec.table.is_some());
-    let mut operand_analysis = extract_operand_codecs_mode(
+        && dispatch_analysis.candidates.iter().all(|candidate| {
+            candidate
+                .codec
+                .table
+                .as_ref()
+                .is_some_and(|t| t.keyed.is_none() && t.keyed_opcode.is_none())
+        });
+    let facts = if crate::symbolic_hook::multi_stage_codec_enabled() {
+        crate::semantic_bootstrap::analyze_trace_facts(pe, &trace)
+    } else {
+        crate::semantic_bootstrap::TraceSemanticFacts::default()
+    };
+    let mut operand_analysis = crate::operand_extract::extract_operand_codecs_with_facts(
         &trace,
         &slice,
         config.roles,
         &dispatch_sources,
         config.bytecode_direction,
         keyless,
+        &facts,
     );
 
     let mut table_checksum = None;
@@ -515,12 +534,22 @@ fn recover_handler_codecs_once(
     let mut vm_exit = None;
     let mut vm_exit_semantic = false;
     if dispatch_analysis.candidates.is_empty()
-        && trace.stop.kind == DirectJumpTraceStopKind::Return
+        && (trace.stop.kind == DirectJumpTraceStopKind::Return
+            || (crate::semantic_bootstrap::semantic_bootstrap_enabled()
+                && matches!(
+                    trace.stop.kind,
+                    DirectJumpTraceStopKind::ConditionalBranch
+                        | DirectJumpTraceStopKind::IndirectBranch
+                )))
         && let Some(effect_roles) = config.effect_roles
     {
         let report = analyze_vm_exit(pe, entry, effect_roles.vsp, config.trace_limits)?;
-        vm_exit_semantic = report.status == RecoveryStatus::Recovered;
-        vm_exit = Some(report);
+        if trace.stop.kind == DirectJumpTraceStopKind::Return
+            || report.status == RecoveryStatus::Recovered
+        {
+            vm_exit_semantic = report.status == RecoveryStatus::Recovered;
+            vm_exit = Some(report);
+        }
     }
 
     let mut native_call = None;
@@ -901,13 +930,22 @@ fn recover_handler_codecs_once(
     } else {
         match (config.effect_roles, dispatch_analysis.candidates.as_slice()) {
             (Some(roles), [dispatch_candidate]) => {
-                let mut effects = extract_handler_effects_keyed(
+                let operand_decode_span = operand_analysis.candidates.as_slice().first().map(|op| {
+                    (op.encoded_load, op.key_update, op.decoded_register_id)
+                });
+                let mut effects = crate::effect_extract::extract_handler_effects_with_facts(
                     &trace,
                     &slice,
                     roles,
                     config.roles,
                     dispatch_candidate.semantic_end(),
-                    dispatch_candidate.codec.table.is_none(),
+                    dispatch_candidate
+                        .codec
+                        .table
+                        .as_ref()
+                        .is_none_or(|t| t.keyed.is_some() || t.keyed_opcode.is_some()),
+                    &facts,
+                    operand_decode_span,
                 );
                 apply_keyless_reentry_facts(&mut effects, &trace, dispatch_candidate);
                 let operand_width = operand.as_ref().map(|codec| codec.width);
@@ -949,7 +987,7 @@ fn recover_handler_codecs_once(
                         ),
                         _ => (None, None, false),
                     };
-                let proof = if dispatch_only {
+                let mut proof = if dispatch_only {
                     HandlerValueFlowProof {
                         schema_version: 1,
                         semantic: VmHandlerSemantic::Dispatch,
@@ -977,6 +1015,31 @@ fn recover_handler_codecs_once(
                     analysis.semantic = VmHandlerSemantic::Unknown;
                     analysis.operation_width = None;
                     analysis.confidence = 0;
+                }
+                if analysis.semantic == VmHandlerSemantic::Unknown
+                    && crate::symbolic_hook::multi_stage_codec_enabled()
+                    && let Some(sym) = crate::symbolic_handler::classify_handler_symbolically(
+                        &trace,
+                        roles,
+                        config.roles,
+                        dispatch_candidate.semantic_end(),
+                        operand_analysis.candidates.first().map(|op| {
+                            (op.key_update, op.decoded_register_id, op.codec.width)
+                        }),
+                        &facts,
+                    )
+                {
+                    analysis.semantic = sym.semantic;
+                    analysis.input_width = sym.input_width;
+                    analysis.operation_width = sym.operation_width;
+                    analysis.resize = sym.resize;
+                    analysis.stack_delta = sym.stack_delta;
+                    analysis.flags_effect = sym.flags_effect;
+                    analysis.confidence = 95;
+                    analysis.evidence.push(sym.evidence.clone());
+                    proof.proven = true;
+                    proof.semantic = sym.semantic;
+                    proof.evidence.push(sym.evidence);
                 }
                 (Some(effects), Some(analysis), Some(proof))
             }
@@ -1049,13 +1112,19 @@ fn recover_handler_codecs_once(
             // that is a different problem from a classification that ran and
             // matched nothing.
             match handler_analysis.as_ref() {
-                Some(analysis) => diagnostics.extend(
-                    analysis
+                Some(analysis) => {
+                    let unmatched: Vec<_> = analysis
                         .evidence
                         .iter()
                         .filter(|line| line.starts_with("no semantic candidate matched"))
-                        .cloned(),
-                ),
+                        .cloned()
+                        .collect();
+                    if unmatched.is_empty() {
+                        diagnostics.extend(analysis.evidence.iter().cloned());
+                    } else {
+                        diagnostics.extend(unmatched);
+                    }
+                }
                 None => diagnostics
                     .push("no handler analysis was produced for this handler".to_owned()),
             }
@@ -1179,11 +1248,26 @@ pub fn resolve_vm_profile_roles(
     }
     let (status, selected, diagnostics) = match viable.as_slice() {
         [vsp] => (RecoveryStatus::Recovered, Some(*vsp), Vec::new()),
-        [] => (
-            RecoveryStatus::Failed,
-            None,
-            vec!["no VSP candidate produced proven first-handler semantics".to_owned()],
-        ),
+        [] => {
+            if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                for cand in &reports {
+                    eprintln!(
+                        "[role-res-debug] {first_handler} vsp={} disp={} op={} sem={:?} flow={:?} diags={:?}",
+                        cand.vsp_register,
+                        cand.recovery.dispatch_analysis.candidates.len(),
+                        cand.recovery.operand_analysis.candidates.len(),
+                        cand.recovery.handler_analysis.as_ref().map(|a| a.semantic),
+                        cand.recovery.value_flow.as_ref().map(|f| f.proven),
+                        cand.recovery.diagnostics
+                    );
+                }
+            }
+            (
+                RecoveryStatus::Failed,
+                None,
+                vec!["no VSP candidate produced proven first-handler semantics".to_owned()],
+            )
+        }
         _ => (
             RecoveryStatus::Ambiguous,
             None,

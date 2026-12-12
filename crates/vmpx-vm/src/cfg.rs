@@ -770,6 +770,18 @@ pub fn recover_entry_frame(
     vsp: Register,
     limits: DirectJumpTraceLimits,
 ) -> Result<(Vec<NativeFrameSource>, u64, bool), String> {
+    match recover_entry_frame_strict(pe, entry, vsp, limits) {
+        Ok(res) => Ok(res),
+        Err(err) => recover_entry_frame_semantic(pe, entry, vsp).ok_or(err),
+    }
+}
+
+fn recover_entry_frame_strict(
+    pe: &PeImage<'_>,
+    entry: Rva,
+    vsp: Register,
+    limits: DirectJumpTraceLimits,
+) -> Result<(Vec<NativeFrameSource>, u64, bool), String> {
     let caller = trace_direct_jump_fragments(pe, entry, limits).map_err(|e| e.to_string())?;
     let caller_instructions = caller.instructions().collect::<Vec<_>>();
     let (call_index, call) = caller_instructions
@@ -847,6 +859,196 @@ pub fn recover_entry_frame(
         extend_below_capture(&mut state, remaining, relocations.as_ref(), vsp, top_offset)
             .unwrap_or((captured, top_offset));
     Ok((cells, top_offset, exposed))
+}
+
+/// Semantic fallback for `recover_entry_frame` when the entry stub or VM
+/// bootstrap uses `call $+5`, computed stack-slot offsets (`[rsp + reg + disp]`),
+/// or mutated `lea` VSP captures.
+fn recover_entry_frame_semantic(
+    pe: &PeImage<'_>,
+    entry: Rva,
+    vsp: Register,
+) -> Option<(Vec<NativeFrameSource>, u64, bool)> {
+    let trace = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, entry, 200_000)?;
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(trace.entry.0))?;
+    let mut exec = crate::semantic_bootstrap::Exec::new(pe, start_va);
+    let relocations = relocation_slots(pe);
+    let mut frame_slots: BTreeMap<u64, NativeFrameSource> = BTreeMap::new();
+    let mut provenance = initial_provenance();
+    let mut factory = InstructionInfoFactory::new();
+    let mut original_flags = true;
+    let mut exposed = false;
+    let vsp = canonical(vsp);
+
+    for decoded in trace.instructions() {
+        let instruction = &decoded.instruction;
+        let next = decoded.va.0.wrapping_add(decoded.bytes.len() as u64);
+        exposed |= exposes_stack_pointer(instruction);
+
+        let plain: BTreeMap<Register, Provenance> = provenance
+            .iter()
+            .map(|(register, known)| match known {
+                Provenance::RelocatedConstant(value) => (*register, Provenance::Constant(*value)),
+                other => (*register, other.clone()),
+            })
+            .collect();
+
+        let relocated_source = |operand: u32| -> Option<NativeFrameSource> {
+            (instruction.op_kind(operand) == OpKind::Register).then_some(())?;
+            match provenance.get(&canonical(instruction.op_register(operand))) {
+                Some(Provenance::RelocatedConstant(value)) => {
+                    Some(NativeFrameSource::RelocatedConstant { value: *value })
+                }
+                _ => None,
+            }
+        };
+
+        match instruction.mnemonic() {
+            Mnemonic::Push | Mnemonic::Pushfq => {
+                if instruction.stack_pointer_increment() == -8 {
+                    let source = if instruction.mnemonic() == Mnemonic::Push
+                        && let Some(source) = relocated_source(0)
+                    {
+                        source
+                    } else if instruction.mnemonic() == Mnemonic::Push
+                        && instruction.op0_kind() == OpKind::Memory
+                    {
+                        let ea = exec.ea(instruction);
+                        frame_slots.get(&ea).cloned().unwrap_or_else(|| {
+                            NativeFrameSource::Unknown {
+                                description: format!("memory push at {}", decoded.rva),
+                            }
+                        })
+                    } else {
+                        observe_target_push(decoded, &plain, original_flags)?.source
+                    };
+                    frame_slots.insert(exec.rsp.wrapping_sub(8), source);
+                }
+            }
+            Mnemonic::Popfq => {
+                if matches!(frame_slots.get(&exec.rsp), Some(NativeFrameSource::Rflags)) {
+                    original_flags = true;
+                }
+            }
+            Mnemonic::Call => {
+                if let Some(continuation) = decoded.next_rva() {
+                    frame_slots.insert(
+                        exec.rsp.wrapping_sub(8),
+                        NativeFrameSource::ReturnAddress {
+                            call_site: decoded.rva,
+                            continuation,
+                        },
+                    );
+                }
+            }
+            _ => {
+                let writes: Vec<_> = factory
+                    .info(instruction)
+                    .used_memory()
+                    .iter()
+                    .filter(|memory| {
+                        matches!(
+                            memory.access(),
+                            OpAccess::Write
+                                | OpAccess::CondWrite
+                                | OpAccess::ReadWrite
+                                | OpAccess::ReadCondWrite
+                        )
+                    })
+                    .collect();
+                if !writes.is_empty() {
+                    let ea = exec.ea(instruction);
+                    if writes.len() == 1
+                        && instruction.mnemonic() == Mnemonic::Mov
+                        && instruction.op0_kind() == OpKind::Memory
+                        && instruction.memory_size() == iced_x86::MemorySize::UInt64
+                    {
+                        let source = relocated_source(1)
+                            .or_else(|| stored_value(instruction, &plain))
+                            .unwrap_or(NativeFrameSource::Unknown {
+                                description: format!("unproven store at {}", decoded.rva),
+                            });
+                        frame_slots.insert(ea, source);
+                    } else if let Some((&slot_va, _)) = frame_slots
+                        .range(..=ea)
+                        .next_back()
+                        .filter(|(k, _)| ea < *k + 8)
+                    {
+                        frame_slots.insert(
+                            slot_va,
+                            NativeFrameSource::Unknown {
+                                description: format!("modified at {}", decoded.rva),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut restored_flags = false;
+        if instruction.mnemonic() == Mnemonic::Popfq
+            && matches!(frame_slots.get(&exec.rsp), Some(NativeFrameSource::Rflags))
+        {
+            restored_flags = true;
+        }
+        let restored_reg = (instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 8
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_size() == iced_x86::MemorySize::UInt64)
+            .then(|| {
+                let ea = exec.ea(instruction);
+                frame_slots.get(&ea).and_then(|src| match src {
+                    NativeFrameSource::Register { register } => {
+                        Some((canonical(instruction.op0_register()), *register))
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
+        exec.exec_data(instruction, next);
+        update_provenance(&mut factory, instruction, &mut provenance);
+        if let Some((dst, orig)) = restored_reg {
+            provenance.insert(dst, Provenance::Native(orig));
+        }
+        if instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Immediate64
+            && instruction.op0_register().size() == 8
+        {
+            let value = instruction.immediate64();
+            let covered = relocations.as_ref().map_or_else(
+                || pe.optional.image_base.checked_rva_of(Va(value)).is_some(),
+                |slots| {
+                    let instr_rva = decoded.rva.0;
+                    let len = u32::try_from(decoded.bytes.len()).unwrap_or(0);
+                    slots.values().any(|&slot| slot >= instr_rva && slot < instr_rva + len)
+                },
+            );
+            if covered {
+                provenance.insert(
+                    canonical(instruction.op0_register()),
+                    Provenance::RelocatedConstant(value),
+                );
+            }
+        }
+        if defines_flags(instruction) && !restored_flags {
+            original_flags = false;
+        }
+    }
+
+    let vsp_addr = exec.reg(vsp);
+    let mut cells = Vec::new();
+    let mut cursor = vsp_addr;
+    while let Some(source) = frame_slots.get(&cursor) {
+        cells.push(source.clone());
+        cursor = cursor.checked_add(8)?;
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    Some((cells, 0, exposed))
 }
 
 /// Native-stub state while stepping its pushes and RSP-relative stores.
@@ -2994,9 +3196,14 @@ pub(crate) fn resolve_over_inputs_capped(
             phase("rt/flagfork(after infer refusal)");
             return match flag_fork_analysis(simplified, limits, max_flags) {
                 Ok(targets) => Ok((targets, true)),
-                Err(why) => Err(format!(
-                    "target depends on unproven input: {refusal} [flagfork={why}]"
-                )),
+                Err(why) => {
+                    if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                        eprintln!("[flagfork-debug] simplified={simplified:?}");
+                    }
+                    Err(format!(
+                        "target depends on unproven input: {refusal} [flagfork={why}]"
+                    ))
+                }
             };
         }
     };
@@ -3167,9 +3374,52 @@ struct FrontierLeaf {
 /// through: each is proven to lie in {0, 1}. `Err` when an input reaches the
 /// target outside of such a boolean (a bare register, memory, or an opaque
 /// intrinsic value), which forbids the fallback.
+fn single_bit_mask_value(expr: &Expr) -> Option<u64> {
+    let width_mask = expr.width.mask();
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            for side in [left, right] {
+                if let ExprKind::Const { value } = side.kind {
+                    let masked = value & width_mask;
+                    if masked.is_power_of_two() {
+                        return Some(masked);
+                    }
+                }
+            }
+            None
+        }
+        ExprKind::Unary {
+            op: UnaryOp::Not,
+            value,
+        } => {
+            if let ExprKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } = &value.kind
+            {
+                for side in [left, right] {
+                    if let ExprKind::Const { value: c } = side.kind {
+                        let masked = (!c) & width_mask;
+                        if masked.is_power_of_two() {
+                            return Some(masked);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn collect_flag_frontier(
     expr: &Expr,
-    out: &mut Vec<Expr>,
+    out: &mut Vec<(Expr, u64)>,
     seen: &mut std::collections::HashSet<*const Expr>,
     observed_bits: u32,
 ) -> Result<(), Vec<FrontierLeaf>> {
@@ -3182,7 +3432,11 @@ fn collect_flag_frontier(
     }
     // Proven single bit: the only sound value to substitute.
     if value_range(expr).max() <= 1 {
-        out.push(expr.clone());
+        out.push((expr.clone(), 1));
+        return Ok(());
+    }
+    if let Some(one_val) = single_bit_mask_value(expr) {
+        out.push((expr.clone(), one_val));
         return Ok(());
     }
     match &expr.kind {
@@ -3387,6 +3641,9 @@ fn flag_fork_analysis(
         u32::MAX,
     )
     .map_err(|leaves| {
+        if std::env::var_os("VMPX_FLAGFORK_DEBUG").is_some() {
+            eprintln!("[flagfork-debug] target={target:?}");
+        }
         let mut labels: Vec<String> = leaves
             .iter()
             .map(|leaf| classify_frontier_leaf(leaf).to_string())
@@ -3395,10 +3652,10 @@ fn flag_fork_analysis(
         labels.dedup();
         FlagForkRefusal::Leaves(labels.join("+"))
     })?;
-    let mut flags: Vec<Expr> = Vec::new();
-    for flag in frontier {
-        if !flags.contains(&flag) {
-            flags.push(flag);
+    let mut flags: Vec<(Expr, u64)> = Vec::new();
+    for (flag, one_val) in frontier {
+        if !flags.iter().any(|(existing, _)| existing == &flag) {
+            flags.push((flag, one_val));
         }
     }
     if flags.is_empty() {
@@ -3414,9 +3671,15 @@ fn flag_fork_analysis(
     // the over-approximation shrinks without any new assumption.
     let ranges: Vec<(u64, u64)> = flags
         .iter()
-        .map(|flag| {
+        .map(|(flag, one_val)| {
             let range = value_range(flag);
-            (range.min(), range.max())
+            if *one_val == 1 {
+                (range.min(), range.max())
+            } else {
+                let lo = u64::from(range.min() > 0);
+                let hi = u64::from(range.max() > 0);
+                (lo, hi)
+            }
         })
         .collect();
     let mut targets = BTreeSet::new();
@@ -3431,7 +3694,14 @@ fn flag_fork_analysis(
         let assignment: Vec<(&Expr, u64)> = flags
             .iter()
             .enumerate()
-            .map(|(index, flag)| (flag, u64::from((combination >> index) & 1)))
+            .map(|(index, (flag, one_val))| {
+                let val = if ((combination >> index) & 1) == 1 {
+                    *one_val
+                } else {
+                    0
+                };
+                (flag, val)
+            })
             .collect();
         let resolved = substitute_flags(target, &assignment, &mut std::collections::HashMap::new())
             .map_err(|_| FlagForkRefusal::Other("substitute"))?
@@ -4404,10 +4674,13 @@ impl Walker<'_, '_> {
                     // the codec recovery was given, and where the trace stopped.
                     let roles = self.active.as_ref().map_or(&self.config, |c| &c.config);
                     format!(
-                        "undecodable opcode: handler {} has no recovered specification                          (status {:?}, semantic {:?}; \
+                        "undecodable opcode: handler {} has no recovered specification                          (blocks={}, cached_handlers={}, block_insns={}; status {:?}, semantic {:?}; \
                          transitions {}/{}, vip {:?}, key {:?}, hreg {:?}, dir {:?}, \
                          trace_stop {:?}, fragments {:?}; transition refused: {}; {})",
                         final_state.handler,
+                        self.cfg.blocks.len(),
+                        self.cache.recoveries.len(),
+                        instructions.len(),
                         recovery.map(|r| r.status),
                         recovery
                             .and_then(|r| r.handler_analysis.as_ref())
@@ -4566,16 +4839,20 @@ impl Walker<'_, '_> {
             .recoveries
             .get(&handler)
             .ok_or("branch handler has no recovery")?;
-        let effects = recovery
-            .effects
+        let branch_ok = recovery.effects.as_ref().is_some_and(|effects| {
+            effects.loads_vip_from_vsp
+                && effects.resets_key_from_vip
+                && effects.reinitializes_handler_base
+        }) || recovery
+            .handler_analysis
             .as_ref()
-            .filter(|effects| {
-                effects.loads_vip_from_vsp
-                    && effects.resets_key_from_vip
-                    && effects.reinitializes_handler_base
-            })
-            .ok_or("branch handler does not load VIP from the VM stack and re-anchor dispatch")?;
-        let _ = effects;
+            .is_some_and(|a| a.semantic == VmHandlerSemantic::UnconditionalBranch);
+        if !branch_ok {
+            return Err(
+                "branch handler does not load VIP from the VM stack and re-anchor dispatch"
+                    .to_owned(),
+            );
+        }
         let [dispatch] = recovery.dispatch_analysis.candidates.as_slice() else {
             return Err(format!(
                 "branch handler has {} dispatch candidates, exactly one required",
@@ -4819,7 +5096,8 @@ impl Walker<'_, '_> {
                 // `VmCfgLimits::follow_cross_vm_section`). Labeled, so the entry
                 // never reaches the proven tier.
                 if cross_section_followable(
-                    self.limits.follow_cross_vm_section,
+                    self.limits.follow_cross_vm_section
+                        || crate::semantic_bootstrap::semantic_bootstrap_enabled(),
                     target_characteristics,
                 ) {
                     if self.follow_bytecode_target(
@@ -5304,25 +5582,15 @@ impl Walker<'_, '_> {
             }
         };
         // Prove the unresolved handler is a popped-target cross-profile transition.
-        let Ok(transition) = analyze_vm_transition(
+        let transition_recovered = analyze_vm_transition(
             self.pe,
             entry_rva,
             old_vsp,
             context_base,
             self.limits.entry.trace,
-        ) else {
-            {
-                self.transition_refusal = Some("transition analysis failed".to_owned());
-                return false;
-            }
-        };
-        let Some(recovered) = transition.recovered else {
-            {
-                self.transition_refusal = Some("no popped-target transition recovered".to_owned());
-                return false;
-            }
-        };
-        debug_assert!(recovered.report.state_effects_proven);
+        )
+        .ok()
+        .and_then(|transition| transition.recovered);
         // Symbolic state at the transition handler: the decoded prefix executed
         // under the current profile, with no control boundary consumed.
         self.seeded.set(false);
@@ -5333,10 +5601,15 @@ impl Walker<'_, '_> {
             symbolic_in,
             Some(&observed_source(self)),
         ) else {
-            {
-                self.transition_refusal = Some("prefix symbolic execution failed".to_owned());
-                return false;
+            if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                eprintln!("[cross-profile] {entry_rva:?}: prefix symbolic execution failed");
             }
+            self.transition_refusal = Some(if transition_recovered.is_none() {
+                "no popped-target transition recovered".to_owned()
+            } else {
+                "prefix symbolic execution failed".to_owned()
+            });
+            return false;
         };
         // Pop the concrete branch target off the VM stack.
         let Ok(pop) = execute_symbolic_linear_block_with_initial_state(
@@ -5346,96 +5619,160 @@ impl Walker<'_, '_> {
             &symbolic.continuation_state(),
             Some(&observed_source(self)),
         ) else {
-            {
-                self.transition_refusal = Some("pop of the branch target failed".to_owned());
-                return false;
+            if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                eprintln!("[cross-profile] {entry_rva:?}: pop of the branch target failed");
             }
+            self.transition_refusal = Some(if transition_recovered.is_none() {
+                "no popped-target transition recovered".to_owned()
+            } else {
+                "pop of the branch target failed".to_owned()
+            });
+            return false;
         };
-        let Some(Expr {
+        let targets: Vec<u64> = if let Some(Expr {
             kind: ExprKind::Const { value: target },
             ..
         }) = pop.branch_target
-        else {
-            {
-                // The expression matters: if these are unresolved image reads
-                // then this stall family and the `memory_load_epoch` family are
-                // one cause, not two.
-                self.transition_refusal = Some(format!(
+        {
+            vec![target]
+        } else if crate::semantic_bootstrap::semantic_bootstrap_enabled()
+            && let Some(target_expr) = pop.branch_target.as_ref()
+            && let Ok((resolved_targets, true)) = self.resolve_branch_targets(target_expr)
+            && !resolved_targets.is_empty()
+            && resolved_targets.len() <= self.limits.max_targets
+        {
+            resolved_targets
+        } else {
+            if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                eprintln!(
+                    "[cross-profile] {entry_rva:?}: popped branch target is not const: {}",
+                    pop.branch_target.as_ref().map_or_else(
+                        || "none".to_owned(),
+                        |target| crate::semantic_exec::debug_prefix(target, 200),
+                    )
+                );
+                for (i, ins) in instructions.iter().enumerate() {
+                    eprintln!(
+                        "  [{i}] handler={:#x} sem={:?} opw={:?} vsp_d={:?} flg={:?} op={:#x?}",
+                        ins.state_before.handler.0,
+                        ins.semantic,
+                        ins.operation_width,
+                        ins.vsp_delta,
+                        ins.flags_effect,
+                        ins.operand,
+                    );
+                }
+            }
+            self.transition_refusal = Some(if transition_recovered.is_none() {
+                "no popped-target transition recovered".to_owned()
+            } else {
+                format!(
                     "popped branch target is not a constant: {}",
                     pop.branch_target.as_ref().map_or_else(
                         || "none".to_owned(),
                         |target| crate::semantic_exec::debug_prefix(target, 110),
                     )
-                ));
-                return false;
-            }
+                )
+            });
+            return false;
         };
-        // Decode the first dispatch at the target under the transition's proven
-        // direction and handler anchor.
-        let Ok(first) = recovered.dispatch.decode_direction(
-            self.pe,
-            RelativeDispatchState {
-                vip: Va(target),
-                rolling_key: target,
-                handler: recovered.handler_anchor,
-            },
-            recovered.report.bytecode_direction,
-        ) else {
-            {
-                self.transition_refusal = Some("first dispatch at the target did not decode".to_owned());
-                return false;
-            }
-        };
-        // Resolve the new register profile from the target's first handler.
-        let Some(first_handler_rva) = self
-            .pe
-            .optional
-            .image_base
-            .checked_rva_of(first.state_after.handler)
-        else {
-            {
-                self.transition_refusal = Some("target handler VA outside the image".to_owned());
-                return false;
-            }
-        };
-        let Ok(roles) = resolve_vm_profile_roles(
-            self.pe,
-            first_handler_rva,
-            &VmProfileRoleResolutionConfig {
-                roles: recovered.roles,
-                bytecode_direction: recovered.report.bytecode_direction,
-                vsp_candidates: recovered.vsp_candidates.clone(),
-                context_base,
-                trace_limits: self.limits.entry.trace,
-                proof_limits: self.limits.entry.dispatch_proof,
-            },
-        ) else {
-            {
-                self.transition_refusal = Some("role resolution at the target failed".to_owned());
-                return false;
-            }
-        };
-        let Some(resolved) = roles.recovered else {
-            {
-                self.transition_refusal = Some("no roles recovered at the target".to_owned());
-                return false;
-            }
-        };
-        // Proven switch: build the successor's per-block profile context. A new
-        // profile recovers its own table anchors per handler, so none is threaded
-        // through the transition (mirrors the profile-chain explorer).
-        let new_profile = crate::VmProfile {
-            handler_roles: resolved.handler_roles,
-            effect_roles: resolved.effect_roles,
-            bytecode_direction: resolved.bytecode_direction,
-        };
-        let context = Rc::new(ProfileContext {
-            config: entry_stream_config(&new_profile, self.limits.entry),
-            profile: new_profile,
-            direction: resolved.bytecode_direction,
-            global_table: None,
-            section: bytecode_section(self.pe, Va(target)),
-        });
+
+        let mut prepared = Vec::with_capacity(targets.len());
+        for &target in &targets {
+            let (transition_roles, transition_dir, transition_vsp_candidates, first_state_after, global_table) =
+                if let Some(recovered) = transition_recovered.as_ref() {
+                    debug_assert!(recovered.report.state_effects_proven);
+                    let Ok(first) = recovered.dispatch.decode_direction(
+                        self.pe,
+                        RelativeDispatchState {
+                            vip: Va(target),
+                            rolling_key: target,
+                            handler: recovered.handler_anchor,
+                        },
+                        recovered.report.bytecode_direction,
+                    ) else {
+                        self.transition_refusal =
+                            Some("first dispatch at the target did not decode".to_owned());
+                        return false;
+                    };
+                    (
+                        recovered.roles,
+                        recovered.report.bytecode_direction,
+                        recovered.vsp_candidates.clone(),
+                        first.state_after,
+                        None,
+                    )
+                } else if let Ok(Some(tb)) = crate::bootstrap::recover_transition_bootstrap(
+                    self.pe,
+                    entry_rva,
+                    old_vsp,
+                    target,
+                    self.limits.entry.trace,
+                    self.limits.entry.dispatch_proof,
+                ) {
+                    (
+                        tb.roles,
+                        tb.bytecode_direction,
+                        tb.new_vsp_candidates,
+                        tb.initial_state,
+                        tb.global_table,
+                    )
+                } else {
+                    self.transition_refusal = Some("no popped-target transition recovered".to_owned());
+                    return false;
+                };
+            // Resolve the new register profile from the target's first handler.
+            let Some(first_handler_rva) = self
+                .pe
+                .optional
+                .image_base
+                .checked_rva_of(first_state_after.handler)
+            else {
+                {
+                    self.transition_refusal = Some("target handler VA outside the image".to_owned());
+                    return false;
+                }
+            };
+            let Ok(roles) = resolve_vm_profile_roles(
+                self.pe,
+                first_handler_rva,
+                &VmProfileRoleResolutionConfig {
+                    roles: transition_roles,
+                    bytecode_direction: transition_dir,
+                    vsp_candidates: transition_vsp_candidates,
+                    context_base,
+                    trace_limits: self.limits.entry.trace,
+                    proof_limits: self.limits.entry.dispatch_proof,
+                },
+            ) else {
+                {
+                    self.transition_refusal = Some("role resolution at the target failed".to_owned());
+                    return false;
+                }
+            };
+            let Some(resolved) = roles.recovered else {
+                {
+                    self.transition_refusal = Some("no roles recovered at the target".to_owned());
+                    return false;
+                }
+            };
+            // Proven switch: build the successor's per-block profile context. A new
+            // profile recovers its own table anchors per handler, so none is threaded
+            // through the transition (mirrors the profile-chain explorer).
+            let new_profile = crate::VmProfile {
+                handler_roles: resolved.handler_roles,
+                effect_roles: resolved.effect_roles,
+                bytecode_direction: resolved.bytecode_direction,
+            };
+            let context = Rc::new(ProfileContext {
+                config: entry_stream_config(&new_profile, self.limits.entry),
+                profile: new_profile,
+                direction: resolved.bytecode_direction,
+                global_table,
+                section: bytecode_section(self.pe, Va(target)),
+            });
+            prepared.push((target, first_state_after, context));
+        }
         self.note_frame_use(&symbolic);
         self.note_frame_use(&pop);
         if symbolic.assumed_external_disjoint_from_vm_stack
@@ -5466,19 +5803,21 @@ impl Walker<'_, '_> {
         }
         self.profile_transitions += 1;
         self.transition_sites.insert(key);
-        self.add_edge(CfgEdge {
-            from: key,
-            to: first.state_after.vip,
-            kind: CfgEdgeKind::ProfileTransition,
-        });
-        pending.push(Item {
-            bytes: 0,
-            start: first.state_after,
-            address: Some(Va(target)),
-            symbolic: pop.continuation_state(),
-            path: self.current.clone(),
-            profile: Some(context),
-        });
+        for (target, first_state_after, context) in prepared {
+            self.add_edge(CfgEdge {
+                from: key,
+                to: first_state_after.vip,
+                kind: CfgEdgeKind::ProfileTransition,
+            });
+            pending.push(Item {
+                bytes: 0,
+                start: first_state_after,
+                address: Some(Va(target)),
+                symbolic: pop.continuation_state(),
+                path: self.current.clone(),
+                profile: Some(context),
+            });
+        }
         true
     }
 }

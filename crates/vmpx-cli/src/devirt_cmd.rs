@@ -332,12 +332,16 @@ pub(crate) fn build_one_function(
             };
             vmpx_vmlift::roll_decoded_cfg_with_nested(input, Some(&resolver), 200_000)
         })??;
-    if _phase {
-        eprintln!("[phase {rva:#x}] roll={}ms", _t0.elapsed().as_millis());
-    }
     let mut has_loop = false;
     let mut paths = Vec::new();
     collect_legit_paths(&rolled.root, &mut Vec::new(), &mut has_loop, &mut paths);
+    if _phase {
+        eprintln!(
+            "[phase {rva:#x}] roll={}ms has_loop={has_loop} paths={}",
+            _t0.elapsed().as_millis(),
+            paths.len()
+        );
+    }
     if !has_loop && paths.is_empty() {
         return Err("no exit path (all nested, dead, or loop)".to_owned());
     }
@@ -381,6 +385,9 @@ pub(crate) fn build_one_function(
         // once its accumulator is bound to its constant init -- preferred, because
         // it reuses the proven flat emitter and leaves no runtime table read.
         if let Some((registers, effects)) = try_fold_loop_to_constant(&rolled.root, &loop_fold) {
+            if _phase {
+                eprintln!("[phase {rva:#x}] try_fold_loop_to_constant hit!");
+            }
             let config = ReplacementConfig {
                 inputs: replacement_inputs(),
                 max_expression_nodes: 400_000,
@@ -516,6 +523,13 @@ pub(crate) fn build_one_function(
         .iter()
         .filter(|path| path.region == region_only)
         .collect();
+    if _phase {
+        eprintln!(
+            "[phase {rva:#x}] folded_paths={} region_only={region_only} chosen={}",
+            folded_paths.len(),
+            chosen.len()
+        );
+    }
     let first = chosen[0];
     if chosen.iter().any(|path| {
         path.registers != first.registers
@@ -629,6 +643,8 @@ pub(crate) fn retarget_sites(
     }
 
     let mut sites: Vec<(u32, u32)> = Vec::new();
+    let mut seen_sites: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut interior_bytes: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for (begin, end) in ranges {
         if !mapped(begin) {
             continue;
@@ -648,6 +664,10 @@ pub(crate) fn retarget_sites(
             if instruction.is_invalid() {
                 break;
             }
+            let site = begin + u32::try_from(at).unwrap_or(0);
+            for k in 1..instruction.len() {
+                interior_bytes.insert(site + u32::try_from(k).unwrap_or(0));
+            }
             if matches!(
                 instruction.flow_control(),
                 FlowControl::Call | FlowControl::UnconditionalBranch
@@ -657,8 +677,43 @@ pub(crate) fn retarget_sites(
                     .checked_sub(base)
                     .and_then(|v| u32::try_from(v).ok())
                 && let Some(new) = mapping.get(&target)
+                && seen_sites.insert(site)
             {
-                sites.push((begin + u32::try_from(at).unwrap_or(0), *new));
+                sites.push((site, *new));
+            }
+        }
+    }
+
+    // Fallback scan across .text for E8/E9 transfers missed where linear .pdata
+    // decoding lost sync on inline obfuscated bytes.
+    for text in pe.sections.iter().filter(|s| s.characteristics & EXEC != 0) {
+        let t_rva = text.virtual_address.0;
+        let t_size = text.virtual_size as usize;
+        if let Ok(t_off) = pe.rva_to_file_offset(Rva(t_rva)) {
+            let from = t_off.0 as usize;
+            let to = from.saturating_add(t_size).min(image.len());
+            if let Some(tdata) = image.get(from..to) {
+                for i in 0..tdata.len().saturating_sub(4) {
+                    if !matches!(tdata[i], 0xE8 | 0xE9) {
+                        continue;
+                    }
+                    let site = t_rva + u32::try_from(i).unwrap_or(0);
+                    if seen_sites.contains(&site) || interior_bytes.contains(&site) {
+                        continue;
+                    }
+                    let rel = i32::from_le_bytes([
+                        tdata[i + 1],
+                        tdata[i + 2],
+                        tdata[i + 3],
+                        tdata[i + 4],
+                    ]);
+                    let target = site.wrapping_add(5).wrapping_add(rel as u32);
+                    if let Some(&new) = mapping.get(&target)
+                        && seen_sites.insert(site)
+                    {
+                        sites.push((site, new));
+                    }
+                }
             }
         }
     }

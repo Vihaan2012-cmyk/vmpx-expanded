@@ -173,13 +173,21 @@ impl ConcreteBootstrapMachine {
     }
 
     fn stack_address(&self, instruction: &Instruction) -> Option<i64> {
-        if instruction.memory_base().full_register() != Register::RSP
-            || instruction.memory_index() != Register::None
-        {
+        if instruction.memory_base().full_register() != Register::RSP {
             return None;
         }
+        let index_offset = if instruction.memory_index() == Register::None {
+            0_i64
+        } else {
+            let idx = i64::from_ne_bytes(
+                self.read_register(instruction.memory_index())?.to_ne_bytes(),
+            );
+            idx.checked_mul(i64::from(instruction.memory_index_scale()))?
+        };
         let displacement = i64::from_ne_bytes(instruction.memory_displacement64().to_ne_bytes());
-        self.rsp_offset.checked_add(displacement)
+        self.rsp_offset
+            .checked_add(index_offset)?
+            .checked_add(displacement)
     }
 
     fn operand(&self, instruction: &Instruction, operand: u32) -> Option<u64> {
@@ -438,6 +446,15 @@ impl ConcreteBootstrapMachine {
                 self.stack.remove(&self.rsp_offset);
                 true
             }
+            Mnemonic::Popfq => {
+                self.rsp_offset = self.rsp_offset.saturating_add(8);
+                true
+            }
+            Mnemonic::Call => {
+                self.rsp_offset = self.rsp_offset.saturating_sub(8);
+                self.stack.insert(self.rsp_offset, instruction.next_ip());
+                true
+            }
             Mnemonic::Push => {
                 self.rsp_offset = self.rsp_offset.saturating_sub(8);
                 if let Some(value) = self.operand(instruction, 0) {
@@ -455,6 +472,18 @@ impl ConcreteBootstrapMachine {
                     self.invalidate_register(destination);
                 }
                 self.rsp_offset = self.rsp_offset.saturating_add(8);
+                true
+            }
+            Mnemonic::Mov if instruction.op0_kind() == OpKind::Memory => {
+                if let Some(addr) = self.stack_address(instruction) {
+                    if instruction.memory_size() == iced_x86::MemorySize::UInt64
+                        && let Some(value) = self.operand(instruction, 1)
+                    {
+                        self.stack.insert(addr, value);
+                    } else {
+                        self.stack.remove(&addr);
+                    }
+                }
                 true
             }
             Mnemonic::Mov if instruction.op0_kind() == OpKind::Register => {
@@ -661,8 +690,12 @@ fn role_trace_start(
         && last.instruction.op0_kind() == OpKind::Register
         && last.instruction.op0_register().full_register() == vip
         && last.instruction.op0_register().size() == 8
-        && matches!(last.instruction.mnemonic(), Mnemonic::Add | Mnemonic::Sub)
-        && ConcreteBootstrapMachine::immediate(&last.instruction, 1).is_some()
+        && (last.instruction.mnemonic() == Mnemonic::Lea
+            || matches!(last.instruction.mnemonic(), Mnemonic::Inc | Mnemonic::Dec)
+            || (matches!(
+                last.instruction.mnemonic(),
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Adc | Mnemonic::Sbb
+            ) && ConcreteBootstrapMachine::immediate(&last.instruction, 1).is_some()))
     {
         writes
             .iter()
@@ -686,11 +719,15 @@ fn evaluate_initial_state(
     handler_override: Option<Va>,
     keyless: bool,
 ) -> Result<RelativeDispatchState, BootstrapRecoveryError> {
-    let seed = entry.seed.ok_or(BootstrapRecoveryError::MissingSeed)?;
-    let call_target = entry
-        .call_target
-        .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
-    let trace = bootstrap_trace(pe, call_target, limits)?;
+    let (trace, seed) = match (entry.seed, entry.call_target) {
+        (Some(seed), Some(call_target)) => (bootstrap_trace(pe, call_target, limits)?, seed),
+        _ if crate::semantic_bootstrap::semantic_bootstrap_enabled() => (
+            crate::semantic_bootstrap::semantic_bootstrap_trace(pe, entry.rva, 200_000)
+                .ok_or(BootstrapRecoveryError::MissingCallTarget)?,
+            0,
+        ),
+        _ => (bootstrap_trace(pe, entry.rva, limits)?, 0),
+    };
     let mut machine = ConcreteBootstrapMachine::new(seed);
     let mut reached_load = false;
     for decoded in trace.instructions() {
@@ -705,11 +742,37 @@ fn evaluate_initial_state(
             message: format!("encoded dispatch load {encoded_load} is absent from entry trace"),
         });
     }
-    // Fallback for a VIP/key/handler the parametric machine can't fold (e.g. a VIP
-    // decoded through indexed stack loads): concretely execute the bootstrap from
-    // the entry stub to the encoded load and read the role registers. Gated behind
-    // multi-stage codec recovery; labeled unproven by the caller.
-    let semantic_fallback: BTreeMap<Register, u64> = if crate::symbolic_hook::multi_stage_codec_enabled()
+    let semantic_fallback = || -> Option<RelativeDispatchState> {
+        let entry_trace = if entry.seed.is_some() {
+            bootstrap_trace(pe, entry.rva, limits).ok()?
+        } else {
+            trace.clone()
+        };
+        let vals = crate::semantic_bootstrap::evaluate_trace_registers(
+            pe,
+            &entry_trace,
+            encoded_load,
+            &[roles.vip, roles.rolling_key, roles.handler],
+        )?;
+        let handler = match handler_override {
+            Some(base) => base,
+            None => Va(vals[2]),
+        };
+        Some(RelativeDispatchState {
+            vip: Va(vals[0]),
+            rolling_key: vals[1],
+            handler,
+        })
+    };
+    if entry.seed.is_none()
+        && let Some(state) = semantic_fallback()
+    {
+        if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+            eprintln!("[init-state] semantic_fallback -> {state:?}");
+        }
+        return Ok(state);
+    }
+    let semantic_fallback_map: BTreeMap<Register, u64> = if crate::symbolic_hook::multi_stage_codec_enabled()
     {
         crate::semantic_bootstrap::semantic_register_values(
             pe,
@@ -726,7 +789,7 @@ fn evaluate_initial_state(
     let value = |register, description| {
         machine
             .read_register(register)
-            .or_else(|| semantic_fallback.get(&register).copied())
+            .or_else(|| semantic_fallback_map.get(&register).copied())
             .ok_or_else(|| BootstrapRecoveryError::InitialState {
                 message: format!("{description} register {register:?} is not concrete"),
             })
@@ -737,14 +800,39 @@ fn evaluate_initial_state(
     let rolling_key = if keyless {
         machine.read_register(roles.rolling_key).unwrap_or(0)
     } else {
-        value(roles.rolling_key, "rolling key")?
+        match value(roles.rolling_key, "rolling key") {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(state) = semantic_fallback() {
+                    return Ok(state);
+                }
+                return Err(err);
+            }
+        }
     };
     let handler = match handler_override {
         Some(base) => base,
-        None => Va(value(roles.handler, "handler anchor")?),
+        None => match value(roles.handler, "handler anchor") {
+            Ok(v) => Va(v),
+            Err(err) => {
+                if let Some(state) = semantic_fallback() {
+                    return Ok(state);
+                }
+                return Err(err);
+            }
+        },
+    };
+    let vip = match value(roles.vip, "VIP") {
+        Ok(v) => Va(v),
+        Err(err) => {
+            if let Some(state) = semantic_fallback() {
+                return Ok(state);
+            }
+            return Err(err);
+        }
     };
     Ok(RelativeDispatchState {
-        vip: Va(value(roles.vip, "VIP")?),
+        vip,
         rolling_key,
         handler,
     })
@@ -796,17 +884,32 @@ pub fn recover_bootstrap_dispatch(
     entry: &VmEntryCandidate,
     limits: DirectJumpTraceLimits,
 ) -> Result<(BootstrapDispatchReport, Option<BootstrapDispatchRecovery>), BootstrapRecoveryError> {
-    let call_target = entry
-        .call_target
-        .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
-    let dispatch_trace_start = entry.bootstrap_rva.unwrap_or(call_target);
-    let trace = bootstrap_trace(pe, dispatch_trace_start, limits)?;
+    let (dispatch_trace_start, mut trace, mut tried_semantic) = if let Some(call_target) = entry.call_target {
+        let start = entry.bootstrap_rva.unwrap_or(call_target);
+        let mut t = bootstrap_trace(pe, start, limits)?;
+        let mut tried_sem = false;
+        if terminal_handler_register(&t).is_none()
+            && crate::semantic_bootstrap::semantic_bootstrap_enabled()
+            && let Some(sem_t) = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, start, 200_000)
+        {
+            t = sem_t;
+            tried_sem = true;
+        }
+        (start, t, tried_sem)
+    } else if crate::semantic_bootstrap::semantic_bootstrap_enabled() {
+        let sem_t = crate::semantic_bootstrap::semantic_bootstrap_trace(pe, entry.rva, 200_000)
+            .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
+        (entry.rva, sem_t, true)
+    } else {
+        return Err(BootstrapRecoveryError::MissingCallTarget);
+    };
+    loop {
     let Some(handler) = terminal_handler_register(&trace) else {
         return Ok((
             BootstrapDispatchReport {
                 schema_version: 1,
                 entry: entry.rva,
-                call_target: Some(call_target),
+                call_target: entry.call_target,
                 dispatch_trace_start,
                 candidates: Vec::new(),
                 rejected_role_assignments: 0,
@@ -881,6 +984,8 @@ pub fn recover_bootstrap_dispatch(
                             None
                         }
                     });
+                    let keyless_table = table
+                        .is_some_and(|t| t.keyed.is_none() && t.keyed_opcode.is_none());
                     let mut initial_state = match evaluate_initial_state(
                         pe,
                         entry,
@@ -888,12 +993,12 @@ pub fn recover_bootstrap_dispatch(
                         candidate.encoded_load,
                         limits,
                         handler_override,
-                        table.is_some(),
+                        keyless_table,
                     ) {
                         Ok(state) => state,
                         Err(error) => {
                             rejected = rejected.saturating_add(1);
-                            if rejection_samples.len() < 64 {
+                            if rejection_samples.len() < 512 {
                                 rejection_samples.push(format!(
                                     "VIP {vip:?}, key {rolling_key:?}, handler {handler:?}, direction {bytecode_direction:?}: {error}"
                                 ));
@@ -902,9 +1007,16 @@ pub fn recover_bootstrap_dispatch(
                         }
                     };
                     if bytecode_direction == BytecodeDirection::Descending {
+                        let fetch_bytes = candidate
+                            .codec
+                            .table
+                            .as_ref()
+                            .map_or(candidate.codec.displacement.width.bytes(), |t| {
+                                t.opcode_width.bytes()
+                            });
                         initial_state.vip = initial_state
                             .vip
-                            .checked_add(u64::from(candidate.codec.displacement.width.bytes()))
+                            .checked_add(u64::from(fetch_bytes))
                             .ok_or_else(|| BootstrapRecoveryError::InitialState {
                                 message: "descending pre-fetch VIP adjustment overflows".to_owned(),
                             })?;
@@ -916,15 +1028,23 @@ pub fn recover_bootstrap_dispatch(
                     if !recovered
                         .iter()
                         .any(|existing: &BootstrapDispatchRecovery| {
+                            let keyless_table = table
+                                .is_some_and(|t| t.keyed.is_none() && t.keyed_opcode.is_none());
                             existing.roles.vip == roles.vip
                                 && existing.roles.handler == roles.handler
-                                && (table.is_some()
+                                && (keyless_table
                                     || existing.roles.rolling_key == roles.rolling_key)
                                 && existing.bytecode_direction == bytecode_direction
                                 && existing.encoded_load == candidate.encoded_load
                                 && existing.codec == candidate.codec
                         })
                     {
+                        if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
+                            eprintln!(
+                                "[boot-rec] vip={:?} key={:?} h={:?} dir={bytecode_direction:?} init={initial_state:?} codec={:?}",
+                                roles.vip, roles.rolling_key, roles.handler, candidate.codec
+                            );
+                        }
                         recovered.push(BootstrapDispatchRecovery {
                             roles,
                             bytecode_direction,
@@ -939,7 +1059,7 @@ pub fn recover_bootstrap_dispatch(
                 }
                 rejected = rejected.saturating_add(extraction.rejected_sources.len());
                 for rejection in extraction.rejected_sources {
-                    if rejection_samples.len() < 64 {
+                    if rejection_samples.len() < 512 {
                         rejection_samples.push(format!(
                             "VIP {vip:?}, key {rolling_key:?}, handler {handler:?}, direction {bytecode_direction:?}, load {}: {}",
                             rejection.encoded_load, rejection.reason
@@ -968,7 +1088,7 @@ pub fn recover_bootstrap_dispatch(
             for index in (0..recovered.len()).rev() {
                 if !keep.contains(&index) {
                     let candidate = &recovered[index];
-                    if rejection_samples.len() < 64 {
+                    if rejection_samples.len() < 512 {
                         rejection_samples.push(format!(
                             "VIP {:?}, key {:?}, handler {:?}, direction {:?}: dispatch anchor {} is not a mapped image address",
                             candidate.roles.vip,
@@ -1036,21 +1156,35 @@ pub fn recover_bootstrap_dispatch(
             ));
         }
     }
+    if recovered.is_empty()
+        && !tried_semantic
+        && entry.call_target.is_some()
+        && crate::semantic_bootstrap::semantic_bootstrap_enabled()
+    {
+        tried_semantic = true;
+        if let Some(sem_t) =
+            crate::semantic_bootstrap::semantic_bootstrap_trace(pe, dispatch_trace_start, 200_000)
+            && sem_t.stop.at != trace.stop.at
+        {
+            trace = sem_t;
+            continue;
+        }
+    }
     if std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some() {
         eprintln!(
             "[bootstrap-debug] handler={handler:?} recovered={} rejected={rejected}",
             recovered.len()
         );
-        for s in rejection_samples.iter().take(12) {
+        for s in rejection_samples.iter() {
             eprintln!("[bootstrap-debug] reject: {s}");
         }
     }
     let selected = (recovered.len() == 1).then(|| recovered.remove(0));
-    Ok((
+    return Ok((
         BootstrapDispatchReport {
             schema_version: 1,
             entry: entry.rva,
-            call_target: Some(call_target),
+            call_target: entry.call_target,
             dispatch_trace_start,
             candidates: report_candidates,
             rejected_role_assignments: rejected,
@@ -1058,7 +1192,184 @@ pub fn recover_bootstrap_dispatch(
             diagnostics,
         },
         selected,
-    ))
+    ));
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransitionBootstrapRecovery {
+    pub roles: HandlerRegisterRoles,
+    pub bytecode_direction: BytecodeDirection,
+    pub codec: RelativeDispatchCodec,
+    pub initial_state: RelativeDispatchState,
+    pub new_vsp_candidates: Vec<Register>,
+    pub global_table: Option<crate::GlobalTableBase>,
+}
+
+pub fn recover_transition_bootstrap(
+    pe: &PeImage<'_>,
+    entry: Rva,
+    old_vsp: Register,
+    popped_target: u64,
+    limits: DirectJumpTraceLimits,
+    proof_limits: RegisterDispatchProofLimits,
+) -> Result<Option<TransitionBootstrapRecovery>, BootstrapRecoveryError> {
+    let mut trace = bootstrap_trace(pe, entry, limits)?;
+    if crate::semantic_bootstrap::semantic_bootstrap_enabled()
+        && let Some(sem_trace) =
+            crate::semantic_bootstrap::semantic_handler_trace(pe, entry, limits.max_instructions)
+        && (terminal_handler_register(&trace).is_none() || sem_trace.stop.at != trace.stop.at)
+    {
+        trace = sem_trace;
+    }
+    let Some(handler) = terminal_handler_register(&trace) else {
+        return Ok(None);
+    };
+    let eval = crate::semantic_bootstrap::evaluate_transition_trace(
+        pe,
+        entry,
+        &trace,
+        old_vsp,
+        popped_target,
+    );
+    let debug = std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some();
+    if eval.new_vsp_candidates.is_empty() {
+        if debug {
+            eprintln!("[tr-boot] {entry:?}: no new_vsp_candidates (old_vsp={old_vsp:?})");
+        }
+        return Ok(None);
+    }
+    let Some(&expected_handler) = eval.regs.get(&handler) else {
+        if debug {
+            eprintln!("[tr-boot] {entry:?}: handler {handler:?} not in eval.regs (new_vsp={:?})", eval.new_vsp_candidates);
+        }
+        return Ok(None);
+    };
+    if !anchor_is_mapped(pe, Va(expected_handler)) {
+        if debug {
+            eprintln!("[tr-boot] {entry:?}: expected_handler={expected_handler:#x} not mapped (handler={handler:?})");
+        }
+        return Ok(None);
+    }
+    let mut recovered = Vec::new();
+    for vip in X64_GPRS {
+        if vip == handler {
+            continue;
+        }
+        for rolling_key in X64_GPRS {
+            if rolling_key == handler || rolling_key == vip {
+                continue;
+            }
+            let roles = HandlerRegisterRoles {
+                vip,
+                rolling_key,
+                handler,
+            };
+            let slice = backward_slice_handler_trace(
+                &trace,
+                &HandlerSliceConfig {
+                    live_out_registers: vec![vip, rolling_key, handler],
+                    live_out_rflags: 0,
+                },
+            );
+            for direction in [BytecodeDirection::Ascending, BytecodeDirection::Descending] {
+                let extraction = match extract_relative_dispatch_codecs_with_postlude_direction(
+                    pe,
+                    &trace,
+                    &slice,
+                    roles,
+                    direction,
+                    proof_limits,
+                ) {
+                    Ok(ext) => ext,
+                    Err(err) => {
+                        if debug
+                            && ((vip == Register::R10 && rolling_key == Register::RDI)
+                                || (vip == Register::R11 && rolling_key == Register::RDI))
+                        {
+                            eprintln!("[tr-boot-err] {entry:?} dir={direction:?}: {err}");
+                        }
+                        continue;
+                    }
+                };
+                if debug
+                    && ((vip == Register::R10 && rolling_key == Register::RDI)
+                        || (vip == Register::R9 && rolling_key == Register::R11)
+                        || (vip == Register::RBP && rolling_key == Register::RSI)
+                        || (vip == Register::R11 && rolling_key == Register::RBX)
+                        || (vip == Register::R11 && rolling_key == Register::RDI))
+                {
+                    eprintln!(
+                        "[tr-boot-cand] {entry:?} vip={vip:?} key={rolling_key:?} dir={direction:?} cands={} rejected={:?}",
+                        extraction.candidates.len(),
+                        extraction.rejected_sources
+                    );
+                }
+                for candidate in extraction.candidates {
+                    let codec = candidate.codec;
+                    let mut matched = None;
+                    for seed_key in [popped_target, popped_target.wrapping_sub(1)] {
+                        let seed_state = RelativeDispatchState {
+                            vip: Va(popped_target),
+                            rolling_key: seed_key,
+                            handler: Va(0),
+                        };
+                        match codec.decode_direction(pe, seed_state, direction) {
+                            Ok(decoded) => {
+                                if debug {
+                                    eprintln!(
+                                        "[tr-boot-cmp] {entry:?} seed={seed_key:#x} dec_h={:#x} exp_h={expected_handler:#x} dec_vip={:#x} exp_vip={:#?}",
+                                        decoded.state_after.handler.0,
+                                        decoded.state_after.vip.0,
+                                        eval.regs.get(&vip).map(|v| format!("{v:#x}"))
+                                    );
+                                }
+                                if decoded.state_after.handler == Va(expected_handler)
+                                    && eval.regs.get(&vip).copied() == Some(decoded.state_after.vip.0)
+                                {
+                                    matched = Some(decoded.state_after);
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                if debug {
+                                    eprintln!("[tr-boot-dec-err] {entry:?} seed={seed_key:#x} err={err}");
+                                }
+                            }
+                        }
+                    }
+                    if let Some(initial_state) = matched {
+                        let global_table = codec
+                            .table
+                            .as_ref()
+                            .and_then(|table| table.table_base)
+                            .and_then(|base| {
+                                eval.regs
+                                    .iter()
+                                    .find(|&(&reg, &val)| reg != Register::RSP && val == base.0)
+                                    .map(|(&register, _)| crate::GlobalTableBase { register, base })
+                            });
+                        recovered.push(TransitionBootstrapRecovery {
+                            roles,
+                            bytecode_direction: direction,
+                            codec,
+                            initial_state,
+                            new_vsp_candidates: eval.new_vsp_candidates.clone(),
+                            global_table,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if debug {
+        eprintln!("[tr-boot] {entry:?}: recovered={} handler={handler:?} expected_handler={expected_handler:#x}", recovered.len());
+    }
+    if recovered.len() == 1 {
+        Ok(recovered.pop())
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

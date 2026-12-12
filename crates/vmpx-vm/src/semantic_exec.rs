@@ -862,6 +862,9 @@ impl<'a> SymbolicMachine<'a> {
             }
         }
         if all_unknown {
+            if let Some(resolved) = self.try_load_vsp_table(&address, width)? {
+                return Ok(resolved);
+            }
             Ok(Expr::intrinsic(
                 width,
                 format!("memory_load_epoch_{}", self.memory_epoch),
@@ -870,6 +873,66 @@ impl<'a> SymbolicMachine<'a> {
         } else {
             combine_little_endian(&bytes).map_err(|error| error.to_string())
         }
+    }
+
+    fn try_read_exact_memory(&self, address: &Expr, width: BitWidth) -> Option<Expr> {
+        let address = canonicalize_pointer(address.clone());
+        let mut bytes = Vec::with_capacity(width.bytes() as usize);
+        for byte in 0..width.bytes() {
+            let byte_address = add_pointer_offset(address.clone(), i64::from(byte)).ok()?;
+            bytes.push(self.memory.get(&byte_address)?.clone());
+        }
+        combine_little_endian(&bytes).ok()
+    }
+
+    fn try_load_vsp_table(&self, address: &Expr, width: BitWidth) -> Result<Option<Expr>, String> {
+        let debug = std::env::var_os("VMPX_BOOTSTRAP_DEBUG").is_some();
+        let Some(offset_expr) = split_vsp_initial_offset(address) else {
+            if debug && address.dependencies().contains("vsp_initial") {
+                eprintln!("[vsp-table] split failed for {address:?}");
+            }
+            return Ok(None);
+        };
+        let offset_expr = offset_expr.simplify();
+        if matches!(offset_expr.kind, ExprKind::Const { .. }) {
+            return Ok(None);
+        }
+        let offsets = match crate::cfg::resolve_over_inputs_capped(
+            &offset_expr,
+            crate::cfg::VmCfgLimits::default(),
+            4,
+        ) {
+            Ok((offsets, _)) => offsets,
+            Err(err) => {
+                if debug {
+                    eprintln!("[vsp-table] resolve failed: {err}; offset={offset_expr:?}");
+                }
+                return Ok(None);
+            }
+        };
+        if !(1..=16).contains(&offsets.len()) {
+            if debug {
+                eprintln!("[vsp-table] bad offset count: {:?}", offsets);
+            }
+            return Ok(None);
+        }
+        let vsp_root = Expr::register(BitWidth::W64, "vsp_initial");
+        let mut entries = Vec::with_capacity(offsets.len());
+        for off in offsets {
+            let slot_addr = add_pointer_offset(vsp_root.clone(), off.cast_signed())
+                .map_err(|error| error.to_string())?;
+            let Some(val) = self.try_read_exact_memory(&slot_addr, width) else {
+                if debug {
+                    eprintln!("[vsp-table] missing slot for off={:#x} ({})", off, off.cast_signed());
+                }
+                return Ok(None);
+            };
+            entries.push((off, val));
+        }
+        if entries.len() == 1 {
+            return Ok(Some(entries.into_iter().next().unwrap().1));
+        }
+        mux_by_offset_bits(&offset_expr, &entries, width).map(Some)
     }
 
     fn advance_memory_epoch(&mut self) -> Result<(), String> {
@@ -1661,6 +1724,134 @@ fn canonicalize_pointer(expression: Expr) -> Expr {
 #[must_use]
 pub fn canonicalize_symbolic_pointer(expression: &Expr) -> Expr {
     canonicalize_pointer(expression.clone())
+}
+
+fn split_vsp_initial_offset(expr: &Expr) -> Option<Expr> {
+    fn collect_terms(expr: &Expr, negated: bool, vsp_count: &mut usize, terms: &mut Vec<Expr>) -> bool {
+        match &expr.kind {
+            ExprKind::Register { name } if name == "vsp_initial" => {
+                if negated {
+                    return false;
+                }
+                *vsp_count += 1;
+                true
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                left,
+                right,
+            } => {
+                collect_terms(left, negated, vsp_count, terms)
+                    && collect_terms(right, negated, vsp_count, terms)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::Sub,
+                left,
+                right,
+            } => {
+                collect_terms(left, negated, vsp_count, terms)
+                    && collect_terms(right, !negated, vsp_count, terms)
+            }
+            _ => {
+                fn has_bare_vsp_initial(e: &Expr) -> bool {
+                    match &e.kind {
+                        ExprKind::Register { name } => name == "vsp_initial",
+                        ExprKind::Intrinsic { .. } | ExprKind::Load { .. } | ExprKind::Const { .. } => false,
+                        ExprKind::Unary { value, .. } | ExprKind::Extract { value, .. } | ExprKind::Resize { value, .. } => {
+                            has_bare_vsp_initial(value)
+                        }
+                        ExprKind::Binary { left, right, .. } => {
+                            has_bare_vsp_initial(left) || has_bare_vsp_initial(right)
+                        }
+                        ExprKind::Concat { high, low } => {
+                            has_bare_vsp_initial(high) || has_bare_vsp_initial(low)
+                        }
+                    }
+                }
+                if has_bare_vsp_initial(expr) {
+                    return false;
+                }
+                let term = if negated {
+                    Expr::unary(UnaryOp::Neg, expr.clone())
+                } else {
+                    expr.clone()
+                };
+                terms.push(term);
+                true
+            }
+        }
+    }
+
+    let mut vsp_count = 0;
+    let mut terms = Vec::new();
+    if !collect_terms(expr, false, &mut vsp_count, &mut terms) || vsp_count != 1 {
+        return None;
+    }
+    let mut iter = terms.into_iter();
+    let Some(mut acc) = iter.next() else {
+        return Some(Expr::constant(BitWidth::W64, 0));
+    };
+    for term in iter {
+        acc = Expr::binary(BinaryOp::Add, acc, term).ok()?;
+    }
+    Some(acc)
+}
+
+fn mux_by_offset_bits(offset_expr: &Expr, entries: &[(u64, Expr)], width: BitWidth) -> Result<Expr, String> {
+    if entries.is_empty() {
+        return Err("mux_by_offset_bits requires non-empty entries".to_owned());
+    }
+    let first = &entries[0].1;
+    if entries.iter().all(|(_, value)| value == first) {
+        return Ok(first.clone());
+    }
+    for bit in 0_u32..64 {
+        let mut zeros = Vec::new();
+        let mut ones = Vec::new();
+        for (off, val) in entries {
+            if (off >> bit) & 1 == 0 {
+                zeros.push((*off, val.clone()));
+            } else {
+                ones.push((*off, val.clone()));
+            }
+        }
+        if !zeros.is_empty() && !ones.is_empty() {
+            let v_zero = mux_by_offset_bits(offset_expr, &zeros, width)?;
+            let v_one = mux_by_offset_bits(offset_expr, &ones, width)?;
+            if v_zero == v_one {
+                return Ok(v_zero);
+            }
+            let shifted = if bit == 0 {
+                offset_expr.clone()
+            } else {
+                Expr::binary(
+                    BinaryOp::Shr,
+                    offset_expr.clone(),
+                    Expr::constant(BitWidth::W64, u64::from(bit)),
+                )
+                .map_err(|error| error.to_string())?
+            };
+            let bit_val = Expr::binary(
+                BinaryOp::And,
+                shifted,
+                Expr::constant(BitWidth::W64, 1),
+            )
+            .map_err(|error| error.to_string())?;
+            let bit_resized = if width == BitWidth::W64 {
+                bit_val
+            } else {
+                Expr::extract(width, 0, bit_val).map_err(|error| error.to_string())?
+            };
+            let mask = Expr::unary(UnaryOp::Neg, bit_resized);
+            let diff = Expr::binary(BinaryOp::Xor, v_zero.clone(), v_one)
+                .map_err(|error| error.to_string())?;
+            let masked = Expr::binary(BinaryOp::And, diff, mask)
+                .map_err(|error| error.to_string())?;
+            return Expr::binary(BinaryOp::Xor, v_zero, masked)
+                .map_err(|error| error.to_string());
+        }
+    }
+    Err("duplicate offsets with distinct values in VSP table".to_owned())
 }
 
 fn depends_on_vsp_root(expression: &Expr) -> bool {
@@ -2464,8 +2655,11 @@ fn expected_delta(instruction: &DecodedVmInstruction, expected: i32) -> Result<(
         Ok(())
     } else {
         Err(format!(
-            "recovered VSP delta {:?} does not match semantic delta {expected}",
-            instruction.vsp_delta
+            "recovered VSP delta {:?} does not match semantic delta {expected} (handler {}, opw={:?}, flg={:?})",
+            instruction.vsp_delta,
+            instruction.state_before.handler,
+            instruction.operation_width,
+            instruction.flags_effect,
         ))
     }
 }
@@ -2957,17 +3151,23 @@ fn execute_instruction(
                 &arguments,
                 ("low", "high"),
             )?;
-            expected_delta(instruction, -8)?;
-            machine.adjust_vsp(-8)?;
-            machine.store_stack(8, &high)?;
-            machine.store_stack(i64::from(8_u32.saturating_add(bytes)), &low)?;
-            machine.flags = Expr::intrinsic(
-                BitWidth::W64,
-                format!("vm_flags_{kind}_multiply_{width:?}_{instruction_index}").to_lowercase(),
-                arguments,
-            );
-            let flags = machine.flags.clone();
-            machine.store_stack(0, &flags)?;
+            let has_flags = instruction.flags_effect != crate::EffectKnowledge::Preserved
+                || instruction.vsp_delta == Some(-8);
+            let expected = if has_flags { -8 } else { 0 };
+            let result_base = if has_flags { 8 } else { 0 };
+            expected_delta(instruction, expected)?;
+            machine.adjust_vsp(expected)?;
+            machine.store_stack(result_base, &high)?;
+            machine.store_stack(result_base.saturating_add(i64::from(bytes)), &low)?;
+            if has_flags {
+                machine.flags = Expr::intrinsic(
+                    BitWidth::W64,
+                    format!("vm_flags_{kind}_multiply_{width:?}_{instruction_index}").to_lowercase(),
+                    arguments,
+                );
+                let flags = machine.flags.clone();
+                machine.store_stack(0, &flags)?;
+            }
         }
         VmHandlerSemantic::Add
         | VmHandlerSemantic::Sub
@@ -2990,27 +3190,47 @@ fn execute_instruction(
                     );
                 }
             };
-            let delta = i32::try_from(width.bytes())
+            let has_flags = instruction.flags_effect != crate::EffectKnowledge::Preserved
+                || instruction.vsp_delta == Some(-8);
+            let base_bytes = i32::try_from(width.bytes())
                 .ok()
-                .and_then(|bytes| bytes.checked_sub(8))
                 .ok_or_else(|| "arithmetic width exceeds VSP range".to_owned())?;
+            let delta = if has_flags {
+                base_bytes
+                    .checked_sub(8)
+                    .ok_or_else(|| "arithmetic width exceeds VSP range".to_owned())?
+            } else if width == BitWidth::W8 && instruction.vsp_delta == Some(2) {
+                2
+            } else {
+                base_bytes
+            };
             expected_delta(instruction, delta)?;
             machine.adjust_vsp(delta)?;
-            machine.store_stack(8, &result)?;
-            machine.flags = Expr::intrinsic(
-                BitWidth::W64,
-                format!("vm_flags_{:?}_{:?}", instruction.semantic, input_width).to_lowercase(),
-                vec![left, right],
-            );
-            let flags = machine.flags.clone();
-            machine.store_stack(0, &flags)?;
+            let result_offset = if has_flags { 8 } else { 0 };
+            machine.store_stack(result_offset, &result)?;
+            if has_flags {
+                machine.flags = Expr::intrinsic(
+                    BitWidth::W64,
+                    format!("vm_flags_{:?}_{:?}", instruction.semantic, input_width).to_lowercase(),
+                    vec![left, right],
+                );
+                let flags = machine.flags.clone();
+                machine.store_stack(0, &flags)?;
+            }
         }
         VmHandlerSemantic::ShiftLeftDouble | VmHandlerSemantic::ShiftRightDouble => {
+            let has_flags = instruction.flags_effect != crate::EffectKnowledge::Preserved
+                || instruction.vsp_delta == Some(-8);
             let bytes = width.bytes();
-            let delta = i32::try_from(bytes)
-                .ok()
-                .and_then(|bytes| bytes.checked_sub(6))
-                .ok_or_else(|| "double-shift width exceeds VSP range".to_owned())?;
+            let delta = if has_flags {
+                i32::try_from(bytes)
+                    .ok()
+                    .and_then(|bytes| bytes.checked_sub(6))
+                    .ok_or_else(|| "double-shift width exceeds VSP range".to_owned())?
+            } else {
+                i32::try_from(bytes.saturating_add(2))
+                    .map_err(|_| "double-shift width exceeds VSP range".to_owned())?
+            };
             expected_delta(instruction, delta)?;
             let destination = machine.load_stack(0, width)?;
             let source = machine.load_stack(i64::from(bytes), width)?;
@@ -3028,15 +3248,18 @@ fn execute_instruction(
                 arguments.clone(),
             );
             machine.adjust_vsp(delta)?;
-            machine.store_stack(8, &result)?;
-            machine.flags = Expr::intrinsic(
-                BitWidth::W64,
-                format!("vm_flags_double_shift_{direction}_{width:?}_{instruction_index}")
-                    .to_lowercase(),
-                arguments,
-            );
-            let flags = machine.flags.clone();
-            machine.store_stack(0, &flags)?;
+            let result_offset = if has_flags { 8 } else { 0 };
+            machine.store_stack(result_offset, &result)?;
+            if has_flags {
+                machine.flags = Expr::intrinsic(
+                    BitWidth::W64,
+                    format!("vm_flags_double_shift_{direction}_{width:?}_{instruction_index}")
+                        .to_lowercase(),
+                    arguments,
+                );
+                let flags = machine.flags.clone();
+                machine.store_stack(0, &flags)?;
+            }
         }
         VmHandlerSemantic::Cpuid => {
             // Two layouts share one executor: the two-operand form (-8) reads a
@@ -3096,11 +3319,13 @@ fn execute_instruction(
         | VmHandlerSemantic::ShiftRightArithmetic
         | VmHandlerSemantic::RotateLeft
         | VmHandlerSemantic::RotateRight => {
+            let has_flags = instruction.flags_effect != crate::EffectKnowledge::Preserved
+                || instruction.vsp_delta.is_some_and(|d| d < 0);
             let delta = instruction
                 .vsp_delta
                 .ok_or_else(|| "shift VSP delta is unknown".to_owned())?;
-            let count_bytes = delta
-                .checked_add(8)
+            let raw_count_bytes = if has_flags { delta.checked_add(8) } else { Some(delta) };
+            let count_bytes = raw_count_bytes
                 .and_then(|bytes| u32::try_from(bytes).ok())
                 .and_then(BitWidth::from_bytes)
                 .ok_or_else(|| "shift count slot has unsupported width".to_owned())?;
@@ -3136,14 +3361,17 @@ fn execute_instruction(
                     .map_err(|error| error.to_string())?
             };
             machine.adjust_vsp(delta)?;
-            machine.store_stack(8, &result)?;
-            machine.flags = Expr::intrinsic(
-                BitWidth::W64,
-                format!("vm_flags_{:?}_{:?}", instruction.semantic, input_width).to_lowercase(),
-                vec![value, count],
-            );
-            let flags = machine.flags.clone();
-            machine.store_stack(0, &flags)?;
+            let result_offset = if has_flags { 8 } else { 0 };
+            machine.store_stack(result_offset, &result)?;
+            if has_flags {
+                machine.flags = Expr::intrinsic(
+                    BitWidth::W64,
+                    format!("vm_flags_{:?}_{:?}", instruction.semantic, input_width).to_lowercase(),
+                    vec![value, count],
+                );
+                let flags = machine.flags.clone();
+                machine.store_stack(0, &flags)?;
+            }
         }
         VmHandlerSemantic::MemoryLoad => {
             let pointer = machine.load_stack(0, BitWidth::W64)?;

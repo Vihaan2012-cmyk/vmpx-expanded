@@ -120,7 +120,13 @@ fn signed_displacement(displacement: u64) -> i64 {
     i64::from_ne_bytes(displacement.to_ne_bytes())
 }
 
-fn vsp_adjustment(instruction: &Instruction, vsp: Register) -> Result<Option<i32>, String> {
+fn vsp_adjustment(
+    instruction: &Instruction,
+    vsp: Register,
+    zero_registers: &BTreeSet<Register>,
+    known_cf: Option<bool>,
+    known_before: Option<&BTreeMap<Register, u64>>,
+) -> Result<Option<i32>, String> {
     let target = canonical(vsp);
     if instruction.op0_kind() == OpKind::Register && canonical(instruction.op0_register()) == target
     {
@@ -141,15 +147,57 @@ fn vsp_adjustment(instruction: &Instruction, vsp: Register) -> Result<Option<i32
                     immediate
                 }
             }
+            Mnemonic::Adc | Mnemonic::Sbb if known_cf.is_some() => {
+                let cf = i64::from(known_cf.unwrap_or(false));
+                let immediate = signed_immediate(instruction, 1)
+                    .ok_or_else(|| "VSP arithmetic does not use an immediate".to_owned())?
+                    .checked_add(cf)
+                    .ok_or_else(|| "VSP adjustment exceeds i64".to_owned())?;
+                let immediate = i32::try_from(immediate)
+                    .map_err(|_| "VSP adjustment exceeds i32".to_owned())?;
+                if instruction.mnemonic() == Mnemonic::Sbb {
+                    immediate
+                        .checked_neg()
+                        .ok_or_else(|| "VSP subtraction overflows".to_owned())?
+                } else {
+                    immediate
+                }
+            }
             Mnemonic::Inc => 1,
             Mnemonic::Dec => -1,
             Mnemonic::Lea
                 if instruction.op1_kind() == OpKind::Memory
-                    && canonical(instruction.memory_base()) == target
-                    && instruction.memory_base().size() == 8
-                    && instruction.memory_index() == Register::None =>
+                    && ((canonical(instruction.memory_base()) == target
+                        && instruction.memory_base().size() == 8
+                        && (instruction.memory_index() == Register::None
+                            || zero_registers.contains(&canonical(instruction.memory_index()))
+                            || known_before
+                                .and_then(|regs| {
+                                    regs.get(&canonical(instruction.memory_index()))
+                                })
+                                .is_some()))
+                        || (canonical(instruction.memory_index()) == target
+                            && instruction.memory_index().size() == 8
+                            && instruction.memory_index_scale() == 1
+                            && (instruction.memory_base() == Register::None
+                                || zero_registers
+                                    .contains(&canonical(instruction.memory_base()))))) =>
             {
-                i32::try_from(signed_displacement(instruction.memory_displacement64()))
+                let disp = signed_displacement(instruction.memory_displacement64());
+                let total = if canonical(instruction.memory_base()) == target
+                    && instruction.memory_index() != Register::None
+                    && !zero_registers.contains(&canonical(instruction.memory_index()))
+                {
+                    let idx_val = known_before
+                        .and_then(|regs| regs.get(&canonical(instruction.memory_index())).copied())
+                        .unwrap_or(0);
+                    disp.wrapping_add(
+                        (idx_val as i64).wrapping_mul(i64::from(instruction.memory_index_scale())),
+                    )
+                } else {
+                    disp
+                };
+                i32::try_from(total)
                     .map_err(|_| "VSP LEA displacement exceeds i32".to_owned())?
             }
             _ => return Err("unmodelled write to the VSP register".to_owned()),
@@ -425,6 +473,29 @@ pub fn extract_handler_effects_keyed(
     semantic_end: Rva,
     keyed: bool,
 ) -> HandlerEffectSummary {
+    extract_handler_effects_with_facts(
+        trace,
+        slice,
+        roles,
+        dispatch_roles,
+        semantic_end,
+        keyed,
+        &crate::semantic_bootstrap::TraceSemanticFacts::default(),
+        None,
+    )
+}
+
+pub(crate) fn extract_handler_effects_with_facts(
+    trace: &DirectJumpTrace,
+    slice: &NativeBackwardSlice,
+    roles: HandlerEffectRoles,
+    dispatch_roles: crate::HandlerRegisterRoles,
+    semantic_end: Rva,
+    keyed: bool,
+    facts: &crate::semantic_bootstrap::TraceSemanticFacts,
+    operand_decode_span: Option<(Rva, Rva, Register)>,
+) -> HandlerEffectSummary {
+    let known_cf = &facts.known_cf;
     let dispositions: BTreeMap<_, _> = slice
         .instructions
         .iter()
@@ -444,6 +515,8 @@ pub fn extract_handler_effects_keyed(
     let mut pre_adjustment_vsp_aliases = BTreeSet::from([canonical(roles.vsp)]);
     let mut vsp_top_value_aliases = BTreeSet::new();
     let mut zero_registers = BTreeSet::new();
+    let mut context_pointer_aliases: BTreeMap<Register, (Register, i64)> = BTreeMap::new();
+    let mut rsp_delta: Option<i64> = Some(0);
     let mut final_handler_base_is_static = false;
     let mut arithmetic_operations = Vec::new();
     let mut arithmetic_dispositions = Vec::new();
@@ -455,11 +528,17 @@ pub fn extract_handler_effects_keyed(
     let mut cpuid_reads = Vec::new();
     let mut native_flag_restores = Vec::new();
     let mut reached_end = false;
+    let mut in_operand_decode = false;
 
     for decoded in trace.instructions() {
         if decoded.rva == semantic_end {
             reached_end = true;
             break;
+        }
+        if let Some((op_start, _, _)) = operand_decode_span
+            && decoded.rva == op_start
+        {
+            in_operand_decode = true;
         }
         let disposition = dispositions
             .get(&decoded.rva)
@@ -579,13 +658,30 @@ pub fn extract_handler_effects_keyed(
         {
             zero_registers.insert(destination);
         }
+        let known_before = facts.known_regs_before.get(&decoded.rva);
+        let mut effective_zero = zero_registers.clone();
+        if let Some(regs) = known_before {
+            for (&reg, &val) in regs {
+                if val == 0 {
+                    effective_zero.insert(reg);
+                }
+            }
+        }
         if writes_register(&mut factory, instruction, canonical(dispatch_roles.handler)) {
             final_handler_base_is_static =
                 writes_static_handler_base(instruction, dispatch_roles.handler);
         }
 
         match (!instruction_loads_vsp_from_top(instruction, roles.vsp) && narrow_vsp_load.is_none())
-            .then(|| vsp_adjustment(instruction, roles.vsp))
+            .then(|| {
+                vsp_adjustment(
+                    instruction,
+                    roles.vsp,
+                    &effective_zero,
+                    known_cf.get(&decoded.rva).copied(),
+                    known_before,
+                )
+            })
             .transpose()
         {
             Ok(None) => {}
@@ -615,7 +711,15 @@ pub fn extract_handler_effects_keyed(
             }
         }
 
+        let is_operand_decode_op = in_operand_decode
+            && operand_decode_span.is_some_and(|(_, _, op_reg)| {
+                instruction.op0_kind() == OpKind::Register
+                    && (canonical(instruction.op0_register()) == canonical(op_reg)
+                        || canonical(instruction.op0_register()) == canonical(dispatch_roles.rolling_key))
+            });
         if is_semantic_arithmetic(instruction, roles.vsp)
+            && !facts.const_ops.contains(&decoded.rva)
+            && !is_operand_decode_op
             && !(instruction.op0_kind() == OpKind::Register
                 && [
                     Some(dispatch_roles.vip),
@@ -655,6 +759,19 @@ pub fn extract_handler_effects_keyed(
                 input_width,
                 output_width,
             });
+        } else if instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_size().size() == 4
+            && instruction.op0_register().size() == 4
+        {
+            // x86-64 32-bit `mov r32, [mem]` implicitly zero-extends into the 64-bit register.
+            resize_operations.push(HandlerResizeEffect {
+                rva: decoded.rva,
+                operation: ResizeOp::ZeroExtend,
+                input_width: BitWidth::W32,
+                output_width: BitWidth::W64,
+            });
         }
 
         let info = factory.info(instruction);
@@ -663,17 +780,56 @@ pub fn extract_handler_effects_keyed(
             let index = canonical(used.index());
             let flat_address = crate::dispatch_extract::has_flat_segment_address(instruction);
             let full_base = used.base().size() == 8;
-            let region = if base == canonical(roles.vsp)
+            let vsp_known_index_disp = if flat_address
+                && base == canonical(roles.vsp)
                 && full_base
-                && flat_address
-                && index == Register::None
+                && index != Register::None
             {
+                known_before
+                    .and_then(|regs| regs.get(&index).copied())
+                    .map(|val| {
+                        signed_displacement(used.displacement())
+                            .wrapping_add((val as i64).wrapping_mul(i64::from(used.scale())))
+                    })
+            } else if flat_address
+                && index == canonical(roles.vsp)
+                && used.index().size() == 8
+                && used.scale() == 1
+                && used.base() != Register::None
+            {
+                known_before
+                    .and_then(|regs| regs.get(&base).copied())
+                    .map(|val| signed_displacement(used.displacement()).wrapping_add(val as i64))
+            } else {
+                None
+            };
+            let is_vsp_access = flat_address
+                && ((base == canonical(roles.vsp)
+                    && full_base
+                    && (index == Register::None
+                        || effective_zero.contains(&index)
+                        || vsp_known_index_disp.is_some()))
+                    || (index == canonical(roles.vsp)
+                        && used.index().size() == 8
+                        && used.scale() == 1
+                        && (used.base() == Register::None
+                            || effective_zero.contains(&base)
+                            || vsp_known_index_disp.is_some())));
+            let region = if is_vsp_access {
                 HandlerMemoryRegion::VmStack
             } else if base == canonical(roles.context_base)
                 && full_base
                 && flat_address
                 && index != Register::None
                 && used.index().size() == 8
+                && !effective_zero.contains(&index)
+                && !known_before.is_some_and(|regs| regs.contains_key(&index))
+            {
+                HandlerMemoryRegion::NativeContext
+            } else if full_base
+                && flat_address
+                && index == Register::None
+                && context_pointer_aliases.contains_key(&base)
             {
                 HandlerMemoryRegion::NativeContext
             } else if base == canonical(roles.context_base) && full_base && flat_address {
@@ -683,12 +839,62 @@ pub fn extract_handler_effects_keyed(
             } else {
                 HandlerMemoryRegion::Other
             };
-            let displacement = signed_displacement(used.displacement());
+            let other_known_disp = if region == HandlerMemoryRegion::Other
+                && flat_address
+                && index != Register::None
+                && used.base() != Register::None
+            {
+                if let Some(val) = known_before.and_then(|regs| regs.get(&index).copied()) {
+                    Some(
+                        signed_displacement(used.displacement())
+                            .wrapping_add((val as i64).wrapping_mul(i64::from(used.scale()))),
+                    )
+                } else if used.scale() == 1
+                    && let Some(val) = known_before.and_then(|regs| regs.get(&base).copied())
+                {
+                    Some(signed_displacement(used.displacement()).wrapping_add(val as i64))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (effective_index, effective_displacement) = if is_vsp_access {
+                (
+                    None,
+                    vsp_known_index_disp.unwrap_or_else(|| signed_displacement(used.displacement())),
+                )
+            } else if let Some(disp) = other_known_disp {
+                (None, disp)
+            } else if region == HandlerMemoryRegion::NativeContext
+                && index == Register::None
+                && let Some(&(alias_index, alias_disp)) = context_pointer_aliases.get(&base)
+            {
+                (
+                    Some(format!("{alias_index:?}")),
+                    signed_displacement(used.displacement()).saturating_add(alias_disp),
+                )
+            } else if region == HandlerMemoryRegion::NativeContext
+                && canonical(roles.context_base) == Register::RSP
+                && base == Register::RSP
+                && let Some(delta) = rsp_delta
+            {
+                (
+                    (used.index() != Register::None).then(|| format!("{:?}", used.index())),
+                    signed_displacement(used.displacement()).saturating_add(delta),
+                )
+            } else {
+                (
+                    (used.index() != Register::None).then(|| format!("{:?}", used.index())),
+                    signed_displacement(used.displacement()),
+                )
+            };
+            let displacement = effective_displacement;
             let effect = HandlerMemoryEffect {
                 rva: decoded.rva,
                 region,
                 base: format!("{:?}", used.base()),
-                index: (used.index() != Register::None).then(|| format!("{:?}", used.index())),
+                index: effective_index,
                 scale: used.scale(),
                 displacement,
                 entry_displacement: (region == HandlerMemoryRegion::VmStack)
@@ -710,6 +916,72 @@ pub fn extract_handler_effects_keyed(
             instruction,
             &mut pre_adjustment_vsp_aliases,
         );
+        for alias in context_pointer_aliases.keys().copied().collect::<Vec<_>>() {
+            if writes_register(&mut factory, instruction, alias) {
+                context_pointer_aliases.remove(&alias);
+            }
+        }
+        if instruction.mnemonic() == Mnemonic::Lea
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 8
+            && canonical(instruction.memory_base()) == canonical(roles.context_base)
+            && instruction.memory_base().size() == 8
+            && instruction.memory_index() != Register::None
+            && instruction.memory_index().size() == 8
+            && !zero_registers.contains(&canonical(instruction.memory_index()))
+        {
+            let base_disp = signed_displacement(instruction.memory_displacement64());
+            let normalized_disp = if canonical(roles.context_base) == Register::RSP {
+                rsp_delta.map_or(base_disp, |d| base_disp.saturating_add(d))
+            } else {
+                base_disp
+            };
+            context_pointer_aliases.insert(
+                canonical(instruction.op0_register()),
+                (instruction.memory_index(), normalized_disp),
+            );
+        }
+        rsp_delta = match instruction.mnemonic() {
+            Mnemonic::Push | Mnemonic::Pushfq | Mnemonic::Call => {
+                rsp_delta.and_then(|d| d.checked_sub(8))
+            }
+            Mnemonic::Pop | Mnemonic::Popfq | Mnemonic::Ret => {
+                rsp_delta.and_then(|d| d.checked_add(8))
+            }
+            Mnemonic::Lea
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::RSP
+                    && instruction.memory_base() == Register::RSP
+                    && instruction.memory_index() == Register::None =>
+            {
+                rsp_delta
+                    .and_then(|d| {
+                        d.checked_add(signed_displacement(instruction.memory_displacement64()))
+                    })
+                    .filter(|&new_d| new_d <= 0)
+            }
+            Mnemonic::Add
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::RSP =>
+            {
+                signed_immediate(instruction, 1)
+                    .and_then(|imm| rsp_delta.and_then(|d| d.checked_add(imm)))
+                    .filter(|&new_d| new_d <= 0)
+            }
+            Mnemonic::Sub
+                if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register() == Register::RSP =>
+            {
+                signed_immediate(instruction, 1).and_then(|imm| rsp_delta.and_then(|d| d.checked_sub(imm)))
+            }
+            _ if writes_register(&mut factory, instruction, Register::RSP) => None,
+            _ => rsp_delta,
+        };
+        if let Some((_, op_end, _)) = operand_decode_span
+            && decoded.rva == op_end
+        {
+            in_operand_decode = false;
+        }
         if instruction.rflags_written()
             | instruction.rflags_cleared()
             | instruction.rflags_set()
@@ -846,8 +1118,10 @@ pub fn classify_handler_effects(
         .count();
     let is_add = summary.arithmetic_operations == ["Add"];
     let is_sub = summary.arithmetic_operations == ["Sub"];
-    let is_nor = summary.arithmetic_operations == ["Not", "Not", "And"];
-    let is_nand = summary.arithmetic_operations == ["Not", "Not", "Or"];
+    let is_nor = summary.arithmetic_operations == ["Not", "Not", "And"]
+        || summary.arithmetic_operations == ["Or", "Not"];
+    let is_nand = summary.arithmetic_operations == ["Not", "Not", "Or"]
+        || summary.arithmetic_operations == ["And", "Not"];
     let is_unsigned_divide = summary.arithmetic_operations == ["Div"];
     let is_unsigned_multiply = summary.arithmetic_operations == ["Mul"];
     let is_signed_multiply = summary.arithmetic_operations == ["Imul"];
@@ -1026,6 +1300,35 @@ pub fn classify_handler_effects(
         })
         .collect::<Vec<_>>();
     let binary_operation_width = unique_width(&binary_operation_widths);
+    let unflagged_binary_operation_widths = [BitWidth::W8, BitWidth::W16, BitWidth::W32, BitWidth::W64]
+        .into_iter()
+        .filter(|width| {
+            let width_bytes = width.bytes();
+            has_memory_width(
+                summary,
+                HandlerMemoryRegion::VmStack,
+                0,
+                width_bytes,
+                true,
+                false,
+            ) && has_memory_width(
+                summary,
+                HandlerMemoryRegion::VmStack,
+                i64::from(width_bytes),
+                width_bytes,
+                true,
+                false,
+            ) && has_memory_width(
+                summary,
+                HandlerMemoryRegion::VmStack,
+                0,
+                width_bytes,
+                false,
+                true,
+            ) && summary.vsp_delta == i32::try_from(width_bytes).ok()
+        })
+        .collect::<Vec<_>>();
+    let unflagged_binary_operation_width = unique_width(&unflagged_binary_operation_widths);
     let division_operation_widths = [BitWidth::W16, BitWidth::W32]
         .into_iter()
         .filter(|width| {
@@ -1105,6 +1408,27 @@ pub fn classify_handler_effects(
         })
         .collect::<Vec<_>>();
     let multiplication_operation_width = unique_width(&multiplication_operation_widths);
+    let unflagged_multiplication_widths = [BitWidth::W16, BitWidth::W32, BitWidth::W64]
+        .into_iter()
+        .filter(|width| {
+            let bytes = width.bytes();
+            let b = i64::from(bytes);
+            [(0, true, false), (b, true, false), (0, false, true), (b, false, true)]
+                .into_iter()
+                .all(|(displacement, reads, writes)| {
+                    has_memory_width(
+                        summary,
+                        HandlerMemoryRegion::VmStack,
+                        displacement,
+                        bytes,
+                        reads,
+                        writes,
+                    )
+                })
+                && summary.vsp_delta == Some(0)
+        })
+        .collect::<Vec<_>>();
+    let unflagged_multiplication_width = unique_width(&unflagged_multiplication_widths);
     // A divide handler that does not push native flags onto the VM stack: three
     // same-width operands (high dividend @0, low dividend @bytes, divisor
     // @2*bytes) reach DIV, and its two results are stored at @0 and @bytes while
@@ -1172,6 +1496,33 @@ pub fn classify_handler_effects(
         })
         .collect::<Vec<_>>();
     let double_shift_width = unique_width(&double_shift_widths);
+    let unflagged_double_shift_widths = [BitWidth::W16, BitWidth::W32, BitWidth::W64]
+        .into_iter()
+        .filter(|width| {
+            let bytes = width.bytes();
+            has_memory_width(summary, HandlerMemoryRegion::VmStack, 0, bytes, true, false)
+                && has_memory_width(
+                    summary,
+                    HandlerMemoryRegion::VmStack,
+                    i64::from(bytes),
+                    bytes,
+                    true,
+                    false,
+                )
+                && has_memory_width(
+                    summary,
+                    HandlerMemoryRegion::VmStack,
+                    i64::from(bytes.saturating_mul(2)),
+                    1,
+                    true,
+                    false,
+                )
+                && has_memory_width(summary, HandlerMemoryRegion::VmStack, 0, bytes, false, true)
+                && summary.vsp_delta
+                    == i32::try_from(bytes.saturating_add(2)).ok()
+        })
+        .collect::<Vec<_>>();
+    let unflagged_double_shift_width = unique_width(&unflagged_double_shift_widths);
     let narrow_vsp_push_width = match summary.narrow_vsp_pushes.as_slice() {
         [push] => BitWidth::from_bytes(push.width_bytes).filter(|width| {
             has_memory_width(
@@ -1370,7 +1721,11 @@ pub fn classify_handler_effects(
         .collect::<Vec<_>>();
     let memory_load_width = unique_width(&memory_load_widths);
     let segment_load = summary.memory.iter().any(|effect| {
-        effect.region == HandlerMemoryRegion::Other && effect.segment_override.is_some()
+        effect.region == HandlerMemoryRegion::Other
+            && effect
+                .segment_override
+                .as_deref()
+                .is_some_and(|seg| matches!(seg, "FS" | "GS"))
     });
     let gs_load = segment_load
         && summary.memory.iter().all(|effect| {
@@ -1711,6 +2066,60 @@ pub fn classify_handler_effects(
         && !other_read
         && !other_write
         && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_double_shift_width.is_some()
+        && (is_double_shift_left || is_double_shift_right)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_double_shift_left {
+                VmHandlerSemantic::ShiftLeftDouble
+            } else {
+                VmHandlerSemantic::ShiftRightDouble
+            },
+            unflagged_double_shift_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
         && summary.arithmetic_operations.is_empty()
         && is_cpuid
         && stack_effect_count == 6
@@ -1743,12 +2152,120 @@ pub fn classify_handler_effects(
         && !other_read
         && !other_write
         && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_double_shift_width.is_some()
+        && (is_double_shift_left || is_double_shift_right)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_double_shift_left {
+                VmHandlerSemantic::ShiftLeftDouble
+            } else {
+                VmHandlerSemantic::ShiftRightDouble
+            },
+            unflagged_double_shift_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
         && (summary.arithmetic_operations.is_empty() || arithmetic_only_feeds_cpuid_subleaf)
         && is_cpuid_leaf_only
         && stack_effect_count == 5
         && other_effect_count == 0
     {
         add_candidate(VmHandlerSemantic::Cpuid, Some(BitWidth::W32));
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_double_shift_width.is_some()
+        && (is_double_shift_left || is_double_shift_right)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_double_shift_left {
+                VmHandlerSemantic::ShiftLeftDouble
+            } else {
+                VmHandlerSemantic::ShiftRightDouble
+            },
+            unflagged_double_shift_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
     }
     if ordinary_operandless
         && !other_read
@@ -1765,12 +2282,120 @@ pub fn classify_handler_effects(
         && !other_read
         && !other_write
         && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_double_shift_width.is_some()
+        && (is_double_shift_left || is_double_shift_right)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_double_shift_left {
+                VmHandlerSemantic::ShiftLeftDouble
+            } else {
+                VmHandlerSemantic::ShiftRightDouble
+            },
+            unflagged_double_shift_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
         && summary.arithmetic_operations.is_empty()
         && narrow_vsp_push_width.is_some()
         && stack_effect_count == 1
         && other_effect_count == 0
     {
         add_candidate(VmHandlerSemantic::Push, narrow_vsp_push_width);
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_double_shift_width.is_some()
+        && (is_double_shift_left || is_double_shift_right)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_double_shift_left {
+                VmHandlerSemantic::ShiftLeftDouble
+            } else {
+                VmHandlerSemantic::ShiftRightDouble
+            },
+            unflagged_double_shift_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
     }
     if ordinary_operandless
         && !other_read
@@ -1805,6 +2430,44 @@ pub fn classify_handler_effects(
         && let Some(semantic) = resized_binary_semantic
     {
         add_candidate(semantic, Some(resized_binary_operations[0].output_width));
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_multiplication_width.is_some()
+        && (is_unsigned_multiply || is_signed_multiply)
+        && stack_effect_count == 4
+        && other_effect_count == 0
+    {
+        add_candidate(
+            if is_unsigned_multiply {
+                VmHandlerSemantic::Mul
+            } else {
+                VmHandlerSemantic::SignedMultiply
+            },
+            unflagged_multiplication_width,
+        );
+    }
+    if ordinary_operandless
+        && !other_read
+        && !other_write
+        && !summary.captures_native_flags_to_vsp
+        && unflagged_binary_operation_width.is_some()
+        && (is_add || is_sub || is_nor || is_nand)
+        && stack_effect_count == 3
+        && other_effect_count == 0
+    {
+        let semantic = if is_add {
+            VmHandlerSemantic::Add
+        } else if is_sub {
+            VmHandlerSemantic::Sub
+        } else if is_nor {
+            VmHandlerSemantic::Nor
+        } else {
+            VmHandlerSemantic::Nand
+        };
+        add_candidate(semantic, unflagged_binary_operation_width);
     }
     if ordinary_operandless
         && !other_read
@@ -1859,6 +2522,21 @@ pub fn classify_handler_effects(
     {
         add_candidate(VmHandlerSemantic::MemoryLoad, memory_load_width);
     }
+    let memory_load_w8_as_w16 = stack_read_0
+        && !segment_load
+        && has_memory_width(summary, HandlerMemoryRegion::Other, 0, 1, true, false)
+        && has_memory_width(summary, HandlerMemoryRegion::VmStack, 0, 2, false, true)
+        && summary.vsp_delta == Some(6)
+        && memory_load_width.is_none();
+    if ordinary_operandless
+        && memory_load_w8_as_w16
+        && !other_write
+        && other_read
+        && stack_effect_count == 2
+        && other_effect_count == 1
+    {
+        add_candidate(VmHandlerSemantic::MemoryLoad, Some(BitWidth::W16));
+    }
     if ordinary_operandless
         && !segment_load
         && resized_memory_loads.len() == 1
@@ -1891,6 +2569,7 @@ pub fn classify_handler_effects(
             [resized] if Some(resized.output_width) == operation_width => {
                 (Some(resized.input_width), Some(resized.operation))
             }
+            [] if memory_load_w8_as_w16 => (Some(BitWidth::W8), Some(ResizeOp::ZeroExtend)),
             [] => (operation_width, None),
             _ => (None, None),
         },
