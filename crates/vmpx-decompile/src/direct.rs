@@ -3078,6 +3078,40 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
             }
         }
     }
+    // #6 TLS: static thread-local storage, handled like the original. Allocate the
+    // TLS block (template + zero-fill), patch the module's TLS index, install the
+    // block in TEB->ThreadLocalStoragePointer[idx] so the original's gs:[0x58][idx]
+    // reads resolve, then run the TLS callbacks. Override with VMPX_CUSTOM_TLS to
+    // let your host own TLS (e.g. per-thread via its own loader).
+    p.push_str("#ifndef VMPX_CUSTOM_TLS\n");
+    if let Some(tls) = pe.report().tls {
+        let start = tls.start_address_of_raw_data.0;
+        let end = tls.end_address_of_raw_data.0;
+        let idx_addr = tls.address_of_index.0;
+        let zf = tls.size_of_zero_fill;
+        let raw = end.saturating_sub(start);
+        p.push_str(&format!(
+            "static void vmpx_tls_init(){{ size_t raw={raw}ULL, total=raw+{zf}ULL; \
+             unsigned char* blk=(unsigned char*)calloc(1,total?total:1); \
+             if(raw) memcpy(blk,(void*)(uintptr_t){start}ULL,(size_t)raw); \
+             uint32_t idx=0; if({idx_addr}ULL) *(uint32_t*)(uintptr_t){idx_addr}ULL=idx; \
+             void** tlsp=*(void***)(uintptr_t)(GS_BASE+0x58); \
+             if(!tlsp){{ tlsp=(void**)calloc(128,sizeof(void*)); *(void***)(uintptr_t)(GS_BASE+0x58)=tlsp; }} \
+             tlsp[idx]=blk;"
+        ));
+        for cb in &tls.callbacks {
+            if cb.0 != 0 {
+                p.push_str(&format!(
+                    " ((void(*)(void*,uint32_t,void*))(uintptr_t){}ULL)((void*)(uintptr_t){image_base}ULL,1,0);",
+                    cb.0
+                ));
+            }
+        }
+        p.push_str(" }\n");
+    } else {
+        p.push_str("static void vmpx_tls_init(){}\n");
+    }
+    p.push_str("#endif\n");
     p.push_str("static void init_data(){\n");
     if runnable {
         // point every DATA alias at g_image+rva (g_image must be mapped first)
@@ -3377,7 +3411,7 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
                  for(int i=0;i<nsec;i++){{ uint8_t* e=sh+i*40; uint32_t vrva=*(uint32_t*)(e+12); uint32_t rsz=*(uint32_t*)(e+16); uint32_t rptr=*(uint32_t*)(e+20); if(rsz) memcpy(img+vrva,raw+rptr,rsz); }}\n\
                  g_image=img; free(raw);\n\
                }}\n\
-               init_imports(); init_data();\n\
+               init_imports(); init_data(); vmpx_tls_init();\n\
                /* bind imports LAST so the resolved IAT addresses win over any\n\
                   init_data fixup that touches an .idata slot. */\n\
                if(g_image) vmpx_bind_imports(g_image);\n\
@@ -3386,7 +3420,7 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
              }}\n",
         ));
     } else {
-        p.push_str("int main(){ stack_init(); seg_init(); init_imports(); init_data(); return 0; }\n");
+        p.push_str("int main(){ stack_init(); seg_init(); init_imports(); init_data(); vmpx_tls_init(); return 0; }\n");
     }
 
     let call_sites = bodies.values().map(|b| b.matches("fn_").count()).sum();
