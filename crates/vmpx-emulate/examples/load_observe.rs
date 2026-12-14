@@ -112,8 +112,58 @@ fn main() {
 
     let obs = Rc::new(RefCell::new(BTreeMap::new()));
     let cap = Cap { img_lo, img_hi, cap: 200_000_000, seen: 0, obs: Rc::clone(&obs) };
-    let opts = DetonateOptions { max_steps, export_reference, dump: false, ..Default::default() };
+    // Optionally also save the post-run detonation state as a reusable VMPXSNP1
+    // snapshot (env LOADOBS_SNAPSHOT=<path>), so ONE detonation yields BOTH the
+    // memory-aliasing loadobs AND the import snapshot grouping/import-binding needs.
+    let save_snapshot = std::env::var("LOADOBS_SNAPSHOT").ok().map(std::path::PathBuf::from);
+    if let Some(p) = &save_snapshot {
+        eprintln!("will save snapshot -> {}", p.display());
+    }
+    // Lifecycle mode (env LOADOBS_FROM_SNAPSHOT=<post-init snapshot>): instead of
+    // detonating the ~27B-step init, restore the snapshot and DRIVE the X-Plane
+    // plugin lifecycle (XPluginStart/Enable + registered flight-loop/draw
+    // callbacks) with the XPLM SDK stubbed, so the observer records the loads in
+    // the REAL virtualized functions -- not just DllMain/CRT init. This breaks the
+    // init-only aliasing-coverage ceiling.
+    let from_snapshot = std::env::var("LOADOBS_FROM_SNAPSHOT").ok().map(std::path::PathBuf::from);
+    let lifecycle = from_snapshot.as_ref().map(|_| {
+        let budget = std::env::var("LOADOBS_LIFECYCLE_BUDGET")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5_000_000_000u64);
+        vmpx_emulate::LifecycleOptions {
+            max_steps: budget,
+            force_after_false_entry: std::env::var("LOADOBS_LIFECYCLE_FORCE").is_ok(),
+            ..Default::default()
+        }
+    });
+    if from_snapshot.is_some() {
+        eprintln!("lifecycle mode: restoring snapshot + driving XPLM plugin lifecycle");
+    }
+    let xplm = from_snapshot.is_some();
+    let opts = DetonateOptions {
+        max_steps,
+        export_reference,
+        dump: false,
+        save_snapshot,
+        start_from_snapshot: from_snapshot,
+        lifecycle,
+        xplm,
+        ..Default::default()
+    };
     let r = detonate_with(&pe, &opts, Some(Box::new(cap))).expect("detonate");
+    if let Some(lc) = &r.lifecycle {
+        eprintln!(
+            "lifecycle: skipped={:?} calls={} steps={} name={:?} sig={:?}",
+            lc.skipped,
+            lc.calls.len(),
+            lc.steps,
+            lc.plugin_name,
+            lc.plugin_sig
+        );
+    } else if opts.lifecycle.is_some() {
+        eprintln!("lifecycle: NO report produced (driver did not run)");
+    }
     let obs = obs.borrow();
     println!("stop={:?} steps={} observed load IPs={}", r.stop, r.steps, obs.len());
 
