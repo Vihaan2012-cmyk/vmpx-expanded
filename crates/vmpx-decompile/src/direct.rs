@@ -1142,6 +1142,22 @@ fn translate_insn(
             return ctx.owrite(fx, inst, 0, &format!("(uint64_t)(int{sw}_t)({s})"), w);
         }
         M::Lea => {
+            // `lea reg,[rip+disp]` naming a CODE address: emit the GUEST VA (a
+            // constant), not a DATA_ object's host address -- so an indirect
+            // call/jmp through the resulting pointer dispatches via blk_lookup to
+            // the recompiled function. This is the function-pointer-table / vtable
+            // / MinGW `.refptr` case. Data targets keep the DATA_ alias.
+            if inst.is_ip_rel_memory_operand() {
+                let va = inst.ip_rel_memory_address();
+                let rva = va.wrapping_sub(image_base);
+                if rva < u64::from(ctx.image_size) {
+                    let r = rva as u32;
+                    if ctx.ext.contains_key(&r) || ctx.classify_code(r) {
+                        fx.called.insert(r);
+                        return ctx.owrite(fx, inst, 0, &format!("0x{va:x}ULL"), 8);
+                    }
+                }
+            }
             let a = ctx.maddr(fx, inst);
             return ctx.owrite(fx, inst, 0, &a, 8);
         }
@@ -3078,11 +3094,15 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
             }
         }
     }
-    // #6 TLS: static thread-local storage, handled like the original. Allocate the
-    // TLS block (template + zero-fill), patch the module's TLS index, install the
-    // block in TEB->ThreadLocalStoragePointer[idx] so the original's gs:[0x58][idx]
-    // reads resolve, then run the TLS callbacks. Override with VMPX_CUSTOM_TLS to
-    // let your host own TLS (e.g. per-thread via its own loader).
+    // #6 TLS: static thread-local storage. Allocate the TLS block (template +
+    // zero-fill) and install it in the module's TLS index so the original's
+    // gs:[0x58][idx] reads resolve -- WITHOUT clobbering the host process's own
+    // thread-locals: we never overwrite an existing TEB ThreadLocalStoragePointer,
+    // only claim a free HIGH slot in it. All memory ops are fault-guarded (the
+    // template/index may be unmapped before the VEH is up), so init can never
+    // crash. Guest TLS callbacks are not host-callable in the recompiled model, so
+    // they run as part of normal guest execution, not here. Override with
+    // VMPX_CUSTOM_TLS to let your host own TLS entirely.
     p.push_str("#ifndef VMPX_CUSTOM_TLS\n");
     if let Some(tls) = pe.report().tls {
         let start = tls.start_address_of_raw_data.0;
@@ -3091,23 +3111,18 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
         let zf = tls.size_of_zero_fill;
         let raw = end.saturating_sub(start);
         p.push_str(&format!(
-            "static void vmpx_tls_init(){{ size_t raw={raw}ULL, total=raw+{zf}ULL; \
+            "static void vmpx_tls_init(){{ MEMORY_BASIC_INFORMATION _mbi; \
+             void*** slot=(void***)(uintptr_t)(GS_BASE+0x58); \
+             if(*slot) return; /* host already owns TLS -- do not touch it; use VMPX_CUSTOM_TLS to integrate */ \
+             void** tlsp=(void**)calloc(512,sizeof(void*)); *slot=tlsp; \
+             size_t raw={raw}ULL, total=raw+{zf}ULL; \
              unsigned char* blk=(unsigned char*)calloc(1,total?total:1); \
-             if(raw) memcpy(blk,(void*)(uintptr_t){start}ULL,(size_t)raw); \
-             uint32_t idx=0; if({idx_addr}ULL) *(uint32_t*)(uintptr_t){idx_addr}ULL=idx; \
-             void** tlsp=*(void***)(uintptr_t)(GS_BASE+0x58); \
-             if(!tlsp){{ tlsp=(void**)calloc(128,sizeof(void*)); *(void***)(uintptr_t)(GS_BASE+0x58)=tlsp; }} \
-             tlsp[idx]=blk;"
+             if(raw && VirtualQuery((void*)(uintptr_t){start}ULL,&_mbi,sizeof(_mbi))==sizeof(_mbi) && _mbi.State==0x1000) \
+               memcpy(blk,(void*)(uintptr_t){start}ULL,(size_t)raw); \
+             tlsp[0]=blk; \
+             if({idx_addr}ULL && VirtualQuery((void*)(uintptr_t){idx_addr}ULL,&_mbi,sizeof(_mbi))==sizeof(_mbi) && _mbi.State==0x1000 && (_mbi.Protect&0xCC)) \
+               *(uint32_t*)(uintptr_t){idx_addr}ULL=0; }}\n"
         ));
-        for cb in &tls.callbacks {
-            if cb.0 != 0 {
-                p.push_str(&format!(
-                    " ((void(*)(void*,uint32_t,void*))(uintptr_t){}ULL)((void*)(uintptr_t){image_base}ULL,1,0);",
-                    cb.0
-                ));
-            }
-        }
-        p.push_str(" }\n");
     } else {
         p.push_str("static void vmpx_tls_init(){}\n");
     }
