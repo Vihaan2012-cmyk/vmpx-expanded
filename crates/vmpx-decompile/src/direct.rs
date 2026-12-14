@@ -861,7 +861,7 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
                     }
                     _ => {
                         let tgt = ctx.oval(&mut fx, &inst, 0, 8);
-                        format!("pushq({}); return (uint64_t)({tgt});", vlit(next_va))
+                        format!("pushq({}); return (uint64_t)VMPX_INDIRECT({tgt});", vlit(next_va))
                     }
                 }
             }
@@ -888,7 +888,7 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
                 }
             } else {
                 let tgt = ctx.oval(&mut fx, &inst, 0, 8);
-                format!("return (uint64_t)({tgt});")
+                format!("return (uint64_t)VMPX_INDIRECT({tgt});")
             }
         } else if let Some(c) = jcc_condition(&m, &flag) {
             // conditional branch: take target or fall through
@@ -2567,6 +2567,10 @@ fn runtime_preamble() -> String {
     p.push_str(
         "#ifndef VMPX_ON_WRITE\n#define VMPX_ON_WRITE(a,n) ((void)0)\n#endif\n\
          #ifndef VMPX_ON_READ\n#define VMPX_ON_READ(a,n) ((void)0)\n#endif\n\
+         // #3 Indirect-call/jmp hook: every computed (vtable/function-pointer)\n\
+         // transfer target passes through VMPX_INDIRECT(addr). Define it to route\n\
+         // indirect calls through your own address-to-function table / redirector.\n\
+         #ifndef VMPX_INDIRECT\n#define VMPX_INDIRECT(a) (a)\n#endif\n\
          #ifndef VMPX_CUSTOM_MEM\n",
     );
     for bw in [8u32, 16, 32, 64] {
