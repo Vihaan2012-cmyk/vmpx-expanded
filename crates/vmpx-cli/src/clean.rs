@@ -280,6 +280,19 @@ pub(crate) fn export_dependency_report(pe: &PeImage<'_>) -> Vec<CleanExportRepor
                 continue;
             }
             if is_protector(start) {
+                // Only the export's own address reaches here: protector targets
+                // found below are never queued. An export that enters a VM stub
+                // directly reaches that routine as surely as one that calls it,
+                // so count it the same way instead of dropping it.
+                if vmpx_vm::analyze_vm_entry_at(
+                    pe,
+                    start,
+                    vmpx_vm::VmDiscoveryLimits::default(),
+                )
+                .is_some_and(|candidate| candidate.confidence >= 60)
+                {
+                    vm_entries.insert(start.0);
+                }
                 continue;
             }
             let Ok(graph) = recover_cfg(
