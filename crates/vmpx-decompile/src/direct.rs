@@ -3016,6 +3016,16 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
         let funcs: BTreeSet<(&str, &str)> =
             imports_used.iter().map(|(d, f)| (d.as_str(), f.as_str())).collect();
         p.push_str("#include <windows.h>\n// ---- recovered imports (runtime-interception IAT) ----\n");
+        // #4 Single import hook: every IMP_<f> is resolved through
+        // VMPX_RESOLVE_IMPORT(dll,name,default). Define it on your side to return
+        // your own implementation for a given (dll,name) -- D3D12, kernel, xmem --
+        // and fall back to `default` (the real GetProcAddress result) otherwise.
+        // All IMP_<f> are called through the uniform Win64 (fastcall) 8-arg ABI;
+        // the name tells you the original calling convention for varargs/float
+        // returns, which your replacement handles.
+        p.push_str(
+            "#ifndef VMPX_RESOLVE_IMPORT\n#define VMPX_RESOLVE_IMPORT(dll,name,deflt) (deflt)\n#endif\n",
+        );
         for (_, f) in &funcs {
             p.push_str(&format!("static void* IMP_{f} = 0;\n"));
         }
@@ -3026,7 +3036,9 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
                 p.push_str(&format!("    h = LoadLibraryA(\"{d}\");\n"));
                 last_dll = (*d).to_owned();
             }
-            p.push_str(&format!("    IMP_{f} = (void*)GetProcAddress(h, \"{f}\");\n"));
+            p.push_str(&format!(
+                "    IMP_{f} = (void*)VMPX_RESOLVE_IMPORT(\"{d}\", \"{f}\", (void*)GetProcAddress(h, \"{f}\"));\n"
+            ));
         }
         p.push_str("}\n");
     } else {
