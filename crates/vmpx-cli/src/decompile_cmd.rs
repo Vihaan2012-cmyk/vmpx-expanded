@@ -105,6 +105,12 @@ pub(crate) struct Options {
     /// VIP after VM_ENTER and seed it for entries whose VIP static recovery can't
     /// resolve (the VMP3 stack-switch / register-init case).
     pub dynamic: bool,
+    /// Whole-function devirt: recover each VM entry by whole-function abstract
+    /// interpretation (vmpx_mutation::wholefn) -- trace-free VPC-sensitive symbolic
+    /// emulation that bypasses the VM-IR, emitting the devirtualized return value(s)
+    /// f(inputs). Experimental / unproven tier. Runs directly (does not require the
+    /// parametric lift to fail first).
+    pub wf: bool,
 }
 
 /// Import slots from the image's own import directory, so the decompiler can
@@ -206,12 +212,50 @@ fn go(o: &Options) -> Result<()> {
         } else {
             println!("// ==== {short} [{stub:#x}]  ({full})");
         }
-        match vm_one(o, &pe, &short, stub) {
-            Ok(()) => {}
-            Err(e) => println!("// {short}: {e}\n"),
+        if o.wf {
+            // Explicit whole-function devirt: run the engine directly.
+            whole_function_fallback(o, &pe, &short, stub);
+            println!();
+        } else {
+            match vm_one(o, &pe, &short, stub) {
+                Ok(()) => {}
+                Err(e) => {
+                    println!("// {short}: {e}");
+                    whole_function_fallback(o, &pe, &short, stub);
+                    println!();
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Experimental fallback when the parametric per-handler lift refuses: recover the
+/// function by whole-function abstract-interpretation (vmpx_mutation::wholefn) --
+/// trace-free VPC-sensitive symbolic emulation that bypasses the VM-IR, emitting the
+/// devirtualized return value(s) as a function of the inputs. Gated behind the
+/// multi-stage/best-effort flag; unproven tier; bounded + panic-isolated.
+fn whole_function_fallback(o: &Options, pe: &PeImage<'_>, short: &str, stub: u32) {
+    if !o.wf && !vmpx_vm::symbolic_hook::multi_stage_codec_enabled() {
+        return;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vmpx_mutation::wholefn::devirt_whole_function_auto(pe, Rva(stub), None, 8_000)
+    }));
+    match result {
+        Ok(r) if !r.exits.is_empty() => {
+            println!("// {short}: whole-function devirt fallback (experimental, unproven):");
+            print!("{}", r.pseudocode);
+        }
+        Ok(r) => {
+            println!(
+                "// {short}: whole-function devirt reached {} CFG nodes but no VM exit:",
+                r.cfg_nodes
+            );
+            print!("{}", r.pseudocode);
+        }
+        Err(_) => println!("// {short}: whole-function devirt fallback panicked"),
+    }
 }
 
 /// A short, readable, C-identifier-safe name from a Rust v0 mangled symbol

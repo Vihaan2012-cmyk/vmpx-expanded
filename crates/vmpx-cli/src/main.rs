@@ -325,6 +325,13 @@ enum Command {
         /// recovery can't resolve (VMP3 stack-switch / register init) still lifts.
         #[arg(long)]
         dynamic: bool,
+        /// Whole-function devirt: recover each VM entry by whole-function abstract
+        /// interpretation (trace-free, VPC-sensitive symbolic emulation that bypasses
+        /// the VM-IR), emitting the devirtualized return value(s) f(inputs). Runs
+        /// directly; also auto-fires as a fallback under --bf/--symex when the
+        /// parametric lift refuses. Experimental / unproven tier.
+        #[arg(long)]
+        wf: bool,
     },
     /// One command: analyse a mapped VMProtect image and produce a clean PE --
     /// strip, directory rebuild, OEP, native relocation, guard devirtualization,
@@ -1604,6 +1611,7 @@ fn main() -> Result<()> {
             emit_direct,
             closure_limit,
             dynamic,
+            wf,
         } => decompile_cmd::run(decompile_cmd::Options {
             input,
             only: function,
@@ -1624,6 +1632,7 @@ fn main() -> Result<()> {
             emit_direct,
             closure_limit,
             dynamic,
+            wf,
         })?,
         Command::Auto {
             input,

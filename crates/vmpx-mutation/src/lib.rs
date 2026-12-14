@@ -18,6 +18,7 @@ pub mod sampling;
 pub mod state_model;
 pub mod substitution;
 pub mod symbolic_codec;
+pub mod wholefn;
 
 pub use cfg_recovery::{
     IndirectTarget,
