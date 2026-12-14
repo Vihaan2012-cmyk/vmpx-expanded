@@ -1274,6 +1274,103 @@ fn translate_insn(
             let a = vi(fx, 0);
             return ctx.owrite(fx, inst, 0, &format!("~{a}"), w);
         }
+        // ---- BMI1 / BMI2 (GPR bit-manipulation) ----
+        M::Andn => {
+            let bits = w * 8;
+            let hi = bits - 1;
+            let a = operand_c(ctx, fx, inst, 1);
+            let b = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _r=(uint{bits}_t)(~(uint{bits}_t)({a}) & (uint{bits}_t)({b})); {wr} zf=_r==0; sf=(_r>>{hi})&1; cf=0; of=0; }}");
+        }
+        M::Bextr => {
+            let bits = w * 8;
+            let s = operand_c(ctx, fx, inst, 1);
+            let c = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); unsigned _st=(unsigned)((uint64_t)({c})&0xff); unsigned _ln=(unsigned)(((uint64_t)({c})>>8)&0xff); uint{bits}_t _r=_st>={bits}?0:(uint{bits}_t)(_s>>_st); if(_ln<{bits}) _r=(uint{bits}_t)(_r & (((uint{bits}_t)1<<_ln)-1)); {wr} zf=_r==0; cf=0; of=0; }}");
+        }
+        M::Blsi => {
+            let bits = w * 8;
+            let hi = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); uint{bits}_t _r=(uint{bits}_t)(_s & (uint{bits}_t)(0-_s)); {wr} cf=_s!=0; zf=_r==0; sf=(_r>>{hi})&1; of=0; }}");
+        }
+        M::Blsmsk => {
+            let bits = w * 8;
+            let hi = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); uint{bits}_t _r=(uint{bits}_t)(_s ^ (uint{bits}_t)(_s-1)); {wr} cf=_s==0; sf=(_r>>{hi})&1; zf=0; of=0; }}");
+        }
+        M::Blsr => {
+            let bits = w * 8;
+            let hi = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); uint{bits}_t _r=(uint{bits}_t)(_s & (uint{bits}_t)(_s-1)); {wr} cf=_s==0; zf=_r==0; sf=(_r>>{hi})&1; of=0; }}");
+        }
+        M::Bzhi => {
+            let bits = w * 8;
+            let hi = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let i = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            *flag = None;
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); unsigned _i=(unsigned)((uint64_t)({i})&0xff); uint{bits}_t _r=_i>={bits}?_s:(uint{bits}_t)(_s & (((uint{bits}_t)1<<_i)-1)); {wr} cf=_i>={bits}?1:0; zf=_r==0; sf=(_r>>{hi})&1; of=0; }}");
+        }
+        M::Mulx => {
+            // MULX hi, lo, src2 ; implicit rdx/edx. Flags unaffected.
+            let bits = w * 8;
+            let s2 = operand_c(ctx, fx, inst, 2);
+            let lo = ctx.owrite(fx, inst, 1, "_lo", w);
+            let hi = ctx.owrite(fx, inst, 0, "_hi", w);
+            if w == 8 {
+                return format!("{{ unsigned __int128 _p=(unsigned __int128)(uint64_t)rdx * (uint64_t)({s2}); uint64_t _lo=(uint64_t)_p,_hi=(uint64_t)(_p>>64); {lo} {hi} }}");
+            }
+            return format!("{{ uint64_t _p=(uint64_t)(uint{bits}_t)rdx * (uint64_t)(uint{bits}_t)({s2}); uint{bits}_t _lo=(uint{bits}_t)_p,_hi=(uint{bits}_t)(_p>>{bits}); {lo} {hi} }}");
+        }
+        M::Rorx => {
+            let bits = w * 8;
+            let mask = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let imm = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); unsigned _n=(unsigned)((uint64_t)({imm})&{mask}); uint{bits}_t _r=_n? (uint{bits}_t)((_s>>_n)|(_s<<(({bits}-_n)&{mask}))) : _s; {wr} }}");
+        }
+        M::Sarx | M::Shlx | M::Shrx => {
+            let bits = w * 8;
+            let mask = bits - 1;
+            let s = operand_c(ctx, fx, inst, 1);
+            let sh = operand_c(ctx, fx, inst, 2);
+            let expr = match mn {
+                M::Shlx => format!("(uint{bits}_t)(_s << _n)"),
+                M::Sarx => format!("(uint{bits}_t)((int{bits}_t)_s >> _n)"),
+                _ => format!("(uint{bits}_t)(_s >> _n)"),
+            };
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}); unsigned _n=(unsigned)((uint64_t)({sh})&{mask}); uint{bits}_t _r={expr}; {wr} }}");
+        }
+        M::Pdep => {
+            let bits = w * 8;
+            let s = operand_c(ctx, fx, inst, 1);
+            let msk = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}),_m=(uint{bits}_t)({msk}),_r=0; unsigned _k=0; for(unsigned _i=0;_i<{bits};_i++){{ if((_m>>_i)&1){{ _r=(uint{bits}_t)(_r | ((uint{bits}_t)((_s>>_k)&1)<<_i)); _k++; }} }} {wr} }}");
+        }
+        M::Pext => {
+            let bits = w * 8;
+            let s = operand_c(ctx, fx, inst, 1);
+            let msk = operand_c(ctx, fx, inst, 2);
+            let wr = ctx.owrite(fx, inst, 0, "_r", w);
+            return format!("{{ uint{bits}_t _s=(uint{bits}_t)({s}),_m=(uint{bits}_t)({msk}),_r=0; unsigned _k=0; for(unsigned _i=0;_i<{bits};_i++){{ if((_m>>_i)&1){{ _r=(uint{bits}_t)(_r | ((uint{bits}_t)((_s>>_i)&1)<<_k)); _k++; }} }} {wr} }}");
+        }
         M::Imul => {
             // 2/3-operand imul: set CF=OF iff the signed product doesn't fit the
             // destination (x86 leaves ZF/SF/PF undefined). The 1-operand form
@@ -2461,14 +2558,27 @@ fn runtime_preamble() -> String {
     );
     p.push_str(apicall_default);
     p.push_str("#endif\n");
+    // Memory helpers: the single overridable load/store path. Every guest access
+    // routes through these. Override from your side with:
+    //   VMPX_ON_WRITE(addr,nbytes) -- fired on every store (e.g. mark GPU memory
+    //                                 dirty right at the write; no trap/scan needed)
+    //   VMPX_ON_READ(addr,nbytes)  -- fired on every load (off by default)
+    //   VMPX_CUSTOM_MEM            -- define to replace read_u*/write_u* entirely
+    p.push_str(
+        "#ifndef VMPX_ON_WRITE\n#define VMPX_ON_WRITE(a,n) ((void)0)\n#endif\n\
+         #ifndef VMPX_ON_READ\n#define VMPX_ON_READ(a,n) ((void)0)\n#endif\n\
+         #ifndef VMPX_CUSTOM_MEM\n",
+    );
     for bw in [8u32, 16, 32, 64] {
-        p.push_str(&format!("static inline uint{bw}_t read_u{bw}(uint64_t a){{ return *(uint{bw}_t*)(uintptr_t)a; }}\n"));
+        let nb = bw / 8;
+        p.push_str(&format!("static inline uint{bw}_t read_u{bw}(uint64_t a){{ VMPX_ON_READ(a,{nb}); return *(uint{bw}_t*)(uintptr_t)a; }}\n"));
         if bw == 64 {
-            p.push_str("static inline void write_u64(uint64_t a, uint64_t v){ if(g_watch&&a==g_watch&&g_watchf){ fprintf(g_watchf,\"blk %llx wrote %llx\\n\",(unsigned long long)(g_curblk),(unsigned long long)v); fflush(g_watchf); } *(uint64_t*)(uintptr_t)a = v; }\n");
+            p.push_str("static inline void write_u64(uint64_t a, uint64_t v){ VMPX_ON_WRITE(a,8); if(g_watch&&a==g_watch&&g_watchf){ fprintf(g_watchf,\"blk %llx wrote %llx\\n\",(unsigned long long)(g_curblk),(unsigned long long)v); fflush(g_watchf); } *(uint64_t*)(uintptr_t)a = v; }\n");
         } else {
-            p.push_str(&format!("static inline void write_u{bw}(uint64_t a, uint{bw}_t v){{ *(uint{bw}_t*)(uintptr_t)a = v; }}\n"));
+            p.push_str(&format!("static inline void write_u{bw}(uint64_t a, uint{bw}_t v){{ VMPX_ON_WRITE(a,{nb}); *(uint{bw}_t*)(uintptr_t)a = v; }}\n"));
         }
     }
+    p.push_str("#endif\n");
     // fs/gs segment bases. On Windows x64 the running thread has a real TEB, and
     // seg_init points GS_BASE straight at it (via `movq %gs:0x30`): segment reads
     // AND writes go to the live TEB, so OS mutations are tracked and dereferencing
