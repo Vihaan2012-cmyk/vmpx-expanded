@@ -2523,7 +2523,7 @@ fn runtime_preamble() -> String {
          // no external API calls. Re-emit with VMPX_FLAG_DCE=1 to route ALU flags\n\
          // through out-of-line helpers and shrink .text.\n",
     );
-    p.push_str("#include <cstdint>\n#include <cmath>\n#include <cstring>\n#include <cstdio>\n#include <cstdlib>\n");
+    p.push_str("#include <cstdint>\n#include <cmath>\n#include <cstring>\n#include <cstdio>\n#include <cstdlib>\n#include <immintrin.h>\n");
     // The scaffold (stack_init, the capture/VEH harness) uses the Win32 API, so
     // the header must be visible before any of it. Guarded so a non-Windows host
     // can still syntax-check the translated bodies.
@@ -2690,15 +2690,15 @@ fn runtime_preamble() -> String {
     );
     // faithful packed arithmetic/logic (3-arg d=a op b; SSE passes d,d,s)
     p.push_str(
-        "static inline void sse_paddb(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<16;i++) d->b[i]=a->b[i]+b->b[i]; }\n\
-         static inline void sse_paddw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++) d->h[i]=a->h[i]+b->h[i]; }\n\
-         static inline void sse_paddd(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->w[i]=a->w[i]+b->w[i]; }\n\
-         static inline void sse_paddq(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<2;i++) d->q[i]=a->q[i]+b->q[i]; }\n\
-         static inline void sse_psubb(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<16;i++) d->b[i]=a->b[i]-b->b[i]; }\n\
-         static inline void sse_psubw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++) d->h[i]=a->h[i]-b->h[i]; }\n\
-         static inline void sse_psubd(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->w[i]=a->w[i]-b->w[i]; }\n\
-         static inline void sse_psubq(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<2;i++) d->q[i]=a->q[i]-b->q[i]; }\n\
-         static inline void sse_pmulld(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->w[i]=a->w[i]*b->w[i]; }\n\
+        "static inline void sse_paddb(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_add_epi8(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_paddw(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_add_epi16(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_paddd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_add_epi32(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_paddq(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_add_epi64(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_psubb(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_sub_epi8(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_psubw(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_sub_epi16(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_psubd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_sub_epi32(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_psubq(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_sub_epi64(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
+         static inline void sse_pmulld(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_si128((__m128i*)d,_mm_mullo_epi32(_mm_loadu_si128((const __m128i*)a),_mm_loadu_si128((const __m128i*)b))); }\n\
          static inline void sse_pmullw(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<8;i++) d->h[i]=a->h[i]*b->h[i]; }\n\
          static inline void sse_pand3(Xmm*d,const Xmm*a,const Xmm*b){ d->q[0]=a->q[0]&b->q[0]; d->q[1]=a->q[1]&b->q[1]; }\n\
          static inline void sse_pandn3(Xmm*d,const Xmm*a,const Xmm*b){ d->q[0]=(~a->q[0])&b->q[0]; d->q[1]=(~a->q[1])&b->q[1]; }\n\
@@ -2712,14 +2712,14 @@ fn runtime_preamble() -> String {
          static inline void sse_pmaddwd(Xmm*d,const Xmm*a,const Xmm*b){ int32_t t[4]; for(int i=0;i<4;i++) t[i]=(int32_t)((int16_t)a->h[2*i])*(int16_t)b->h[2*i]+(int32_t)((int16_t)a->h[2*i+1])*(int16_t)b->h[2*i+1]; memcpy(d->w,t,16); }\n\
          static inline void sse_packsswb(Xmm*d,const Xmm*a,const Xmm*b){ int8_t t[16]; for(int i=0;i<8;i++){int16_t v=(int16_t)a->h[i]; t[i]=v<-128?-128:v>127?127:v;} for(int i=0;i<8;i++){int16_t v=(int16_t)b->h[i]; t[8+i]=v<-128?-128:v>127?127:v;} memcpy(d->b,t,16); }\n\
          static inline void sse_pmovzxbd(Xmm*d,const Xmm*s){ uint32_t t[4]; for(int i=0;i<4;i++) t[i]=s->b[i]; memcpy(d->w,t,16); }\n\
-         static inline void sse_addpd(Xmm*d,const Xmm*a,const Xmm*b){ d->d[0]=a->d[0]+b->d[0]; d->d[1]=a->d[1]+b->d[1]; }\n\
-         static inline void sse_subpd(Xmm*d,const Xmm*a,const Xmm*b){ d->d[0]=a->d[0]-b->d[0]; d->d[1]=a->d[1]-b->d[1]; }\n\
-         static inline void sse_mulpd(Xmm*d,const Xmm*a,const Xmm*b){ d->d[0]=a->d[0]*b->d[0]; d->d[1]=a->d[1]*b->d[1]; }\n\
-         static inline void sse_divpd(Xmm*d,const Xmm*a,const Xmm*b){ d->d[0]=a->d[0]/b->d[0]; d->d[1]=a->d[1]/b->d[1]; }\n\
-         static inline void sse_addps(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->f[i]=a->f[i]+b->f[i]; }\n\
-         static inline void sse_subps(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->f[i]=a->f[i]-b->f[i]; }\n\
-         static inline void sse_mulps(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->f[i]=a->f[i]*b->f[i]; }\n\
-         static inline void sse_divps(Xmm*d,const Xmm*a,const Xmm*b){ for(int i=0;i<4;i++) d->f[i]=a->f[i]/b->f[i]; }\n\
+         static inline void sse_addpd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_pd(d->d,_mm_add_pd(_mm_loadu_pd(a->d),_mm_loadu_pd(b->d))); }\n\
+         static inline void sse_subpd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_pd(d->d,_mm_sub_pd(_mm_loadu_pd(a->d),_mm_loadu_pd(b->d))); }\n\
+         static inline void sse_mulpd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_pd(d->d,_mm_mul_pd(_mm_loadu_pd(a->d),_mm_loadu_pd(b->d))); }\n\
+         static inline void sse_divpd(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_pd(d->d,_mm_div_pd(_mm_loadu_pd(a->d),_mm_loadu_pd(b->d))); }\n\
+         static inline void sse_addps(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_ps(d->f,_mm_add_ps(_mm_loadu_ps(a->f),_mm_loadu_ps(b->f))); }\n\
+         static inline void sse_subps(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_ps(d->f,_mm_sub_ps(_mm_loadu_ps(a->f),_mm_loadu_ps(b->f))); }\n\
+         static inline void sse_mulps(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_ps(d->f,_mm_mul_ps(_mm_loadu_ps(a->f),_mm_loadu_ps(b->f))); }\n\
+         static inline void sse_divps(Xmm*d,const Xmm*a,const Xmm*b){ _mm_storeu_ps(d->f,_mm_div_ps(_mm_loadu_ps(a->f),_mm_loadu_ps(b->f))); }\n\
          static inline void sse_unpcklpd(Xmm*d,const Xmm*a,const Xmm*b){ d->q[1]=b->q[0]; d->q[0]=a->q[0]; }\n\
          static inline void sse_movlhps(Xmm*d,const Xmm*a,const Xmm*b){ d->q[0]=a->q[0]; d->q[1]=b->q[0]; }\n\
          static inline void sse_movhlps(Xmm*d,const Xmm*a,const Xmm*b){ d->q[0]=b->q[1]; d->q[1]=a->q[1]; }\n\
