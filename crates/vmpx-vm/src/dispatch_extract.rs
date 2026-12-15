@@ -380,6 +380,24 @@ pub(crate) fn immediate_transform(instruction: &Instruction, width: BitWidth) ->
         Mnemonic::Not => (TransformOp::Not, 0),
         Mnemonic::Neg => (TransformOp::Neg, 0),
         Mnemonic::Bswap => (TransformOp::Bswap, 0),
+        // adc/sbb = VMProtect's carry-mutated form of add/sub (VMProtect 3.12
+        // interleaves these into the opcode-decode chain, preceded by a
+        // CF-clearing logical op so CF==0). Correct only when CF==0, which the
+        // VM's own mutation guarantees -- an assumption, so gated behind the
+        // multi-stage/best-effort flag (or the explicit VMPX_MUTATED_ARITH knob)
+        // and labeled unproven.
+        Mnemonic::Sbb
+            if multi_stage_codec_recovery_enabled()
+                || std::env::var_os("VMPX_MUTATED_ARITH").is_some() =>
+        {
+            (TransformOp::Sub, immediate(instruction, 1)?)
+        }
+        Mnemonic::Adc
+            if multi_stage_codec_recovery_enabled()
+                || std::env::var_os("VMPX_MUTATED_ARITH").is_some() =>
+        {
+            (TransformOp::Add, immediate(instruction, 1)?)
+        }
         _ => return None,
     };
     Some(Transform { op, width, operand })
