@@ -403,6 +403,47 @@ pub(crate) fn immediate_transform(instruction: &Instruction, width: BitWidth) ->
     Some(Transform { op, width, operand })
 }
 
+/// VMProtect 3.12 routes some decode-chain constants through a register instead
+/// of an immediate: `xor r11b, dl` where `dl` is provably constant across the
+/// executed bootstrap (e.g. `mov edx,r10d; and edx,0Fh`). Fold such a reg-reg
+/// op into the equivalent immediate transform by resolving the source register
+/// against the running constant map. The second operand must be a register that
+/// is NOT the decoded destination itself (that would be a width/data op, not a
+/// constant mix) and whose value is const-folded from the trace prefix. Gated by
+/// the multi-stage flag and labeled unproven, like the other const-fold levers.
+fn const_folded_register_transform(
+    instruction: &Instruction,
+    width: BitWidth,
+    all_insns: &[&DecodedInstruction],
+    index: usize,
+) -> Option<Transform> {
+    if instruction.op0_kind() != OpKind::Register
+        || instruction.op0_register().size() != usize::try_from(width.bytes()).ok()?
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let op = match instruction.mnemonic() {
+        Mnemonic::Add => TransformOp::Add,
+        Mnemonic::Sub => TransformOp::Sub,
+        Mnemonic::Xor => TransformOp::Xor,
+        _ => return None,
+    };
+    let source = instruction.op1_register();
+    // A reg-reg op on the same register is a data/zeroing op, not a constant mix.
+    if canonical(source) == canonical(instruction.op0_register()) {
+        return None;
+    }
+    let consts = const_map_upto(all_insns, 0, index);
+    let value = consts.get(&canonical(source)).copied()?;
+    let mask = reg_mask(usize::try_from(width.bytes()).ok()?);
+    Some(Transform {
+        op,
+        width,
+        operand: value & mask,
+    })
+}
+
 pub(crate) fn writes_register(
     factory: &mut InstructionInfoFactory,
     instruction: &Instruction,
@@ -1149,6 +1190,13 @@ fn attempt_candidate(
                 continue;
             }
             let transform = immediate_transform(instruction, width)
+                .or_else(|| {
+                    multi_stage_codec_recovery_enabled()
+                        .then(|| {
+                            const_folded_register_transform(instruction, width, all_insns, index)
+                        })
+                        .flatten()
+                })
                 .ok_or_else(|| format!("unsupported decoded-register write at {}", decoded.rva))?;
             transforms.push(transform);
             last_transform_index = Some(index);

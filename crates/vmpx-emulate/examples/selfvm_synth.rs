@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use iced_x86::Register;
 use vmpx_emulate::{
-    detonate_with, export_reference_from_imports, Cpu, DetonateOptions, FlowEvent, Hook,
+    detonate_with, export_reference_from_imports, Cpu, DetonateOptions, FlowEvent, FlowKind, Hook,
     HookAction, Interest, Memory, SysDllDb, DEFAULT_SYSTEM_MODULES,
 };
 use vmpx_pe::PeImage;
@@ -25,14 +25,32 @@ const WIN_QWORDS: usize = 28;
 const SLOT_LO: i64 = -0x20;
 const SLOT_HI: i64 = 0x30;
 
+fn reg_by_name(n: &str) -> Register {
+    match n.trim().to_ascii_uppercase().as_str() {
+        "RAX" => Register::RAX, "RCX" => Register::RCX, "RDX" => Register::RDX, "RBX" => Register::RBX,
+        "RSP" => Register::RSP, "RBP" => Register::RBP, "RSI" => Register::RSI, "RDI" => Register::RDI,
+        "R8" => Register::R8, "R9" => Register::R9, "R10" => Register::R10, "R11" => Register::R11,
+        "R12" => Register::R12, "R13" => Register::R13, "R14" => Register::R14, "R15" => Register::R15,
+        other => panic!("unknown register {other}"),
+    }
+}
+
 struct Snap { handler: u64, vsp: u64, vip: u64, window: Vec<u64> }
-struct Trace { dispatch: u64, snaps: Rc<RefCell<Vec<Snap>>> }
+/// An external call the self-VM made: position in the dispatch stream, the target
+/// (an import stub / system address), and the VIP when it happened.
+struct ExtCall { after_dispatch: usize, to: u64, vip: u64 }
+struct Trace {
+    dispatch: u64, vsp_reg: Register, vip_reg: Register,
+    img_lo: u64, img_hi: u64,
+    snaps: Rc<RefCell<Vec<Snap>>>,
+    calls: Rc<RefCell<Vec<ExtCall>>>,
+}
 impl Hook for Trace {
     fn interest(&self) -> Interest { Interest { flow_all: true, ..Interest::NONE } }
     fn on_flow(&mut self, ev: &FlowEvent, cpu: &mut Cpu, m: &mut Memory) -> HookAction {
         if ev.from == self.dispatch {
-            let vsp = cpu.reg(Register::R9).unwrap_or(0);
-            let vip = cpu.reg(Register::RSI).unwrap_or(0);
+            let vsp = cpu.reg(self.vsp_reg).unwrap_or(0);
+            let vip = cpu.reg(self.vip_reg).unwrap_or(0);
             let mut window = Vec::with_capacity(WIN_QWORDS);
             for k in 0..WIN_QWORDS {
                 let addr = vsp.wrapping_add((WIN_LO + 8 * k as i64) as u64);
@@ -40,6 +58,16 @@ impl Hook for Trace {
                 window.push(if m.read(addr, &mut b).is_ok() { u64::from_le_bytes(b) } else { 0 });
             }
             self.snaps.borrow_mut().push(Snap { handler: ev.to, vsp, vip, window });
+        }
+        // Record a transfer OUT of the main image (an import stub / native call):
+        // the self-VM's external behaviour, resolved to API names post-run.
+        if matches!(ev.kind, FlowKind::Call | FlowKind::Jmp)
+            && (ev.from >= self.img_lo && ev.from < self.img_hi)
+            && (ev.to < self.img_lo || ev.to >= self.img_hi)
+        {
+            let vip = cpu.reg(self.vip_reg).unwrap_or(0);
+            let after_dispatch = self.snaps.borrow().len();
+            self.calls.borrow_mut().push(ExtCall { after_dispatch, to: ev.to, vip });
         }
         HookAction::Continue
     }
@@ -301,10 +329,26 @@ fn main() {
     }
     let opts = DetonateOptions { max_steps, export_reference, dump: false, ..Default::default() };
     let snaps_rc = Rc::new(RefCell::new(Vec::new()));
-    let hook = Trace { dispatch, snaps: Rc::clone(&snaps_rc) };
+    // 3.11 self-VM: VSP=R9, VIP=RSI. Other instances (e.g. VMProtect 3.12's main
+    // VM: VSP=RSI, VIP=R9) override via SELFVM_VSP / SELFVM_VIP.
+    let vsp_reg = std::env::var("SELFVM_VSP").map(|s| reg_by_name(&s)).unwrap_or(Register::R9);
+    let vip_reg = std::env::var("SELFVM_VIP").map(|s| reg_by_name(&s)).unwrap_or(Register::RSI);
+    eprintln!("selfvm_synth: dispatch={dispatch:#x} vsp={vsp_reg:?} vip={vip_reg:?}");
+    let img_lo = base;
+    let img_hi = base + u64::from(pe.optional.size_of_image);
+    let calls_rc = Rc::new(RefCell::new(Vec::new()));
+    let hook = Trace {
+        dispatch, vsp_reg, vip_reg, img_lo, img_hi,
+        snaps: Rc::clone(&snaps_rc), calls: Rc::clone(&calls_rc),
+    };
     let r = detonate_with(&pe, &opts, Some(Box::new(hook))).expect("detonate");
     let snaps = snaps_rc.borrow();
     println!("stop={:?} steps={} dispatches={}", r.stop, r.steps, snaps.len());
+
+    // Import / API recovery: resolve each external transfer to module!symbol via
+    // the detonation's observed import stubs, then report the self-VM's external
+    // behaviour (distinct APIs + first calls in order).
+    report_imports(&r.observed.imports, &calls_rc.borrow());
 
     // consecutive (handler run i -> observed at i+1) pairs per handler.
     let mut evs: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
@@ -365,6 +409,10 @@ fn main() {
             ("NOT".to_string(), Some(PrimForm::Not { a, res, w }))
         } else if let Some((op, a, k, res, w)) = rigorous_const(insts, &snaps) {
             (format!("{}.imm", opname(op)), Some(PrimForm::BinConst { op, a, k, res, w }))
+        } else if let Some((label, prim)) = lane_compose(&forms, insts, &snaps) {
+            // The rigorous whole-value grid missed it, but the per-lane forms
+            // reassemble into one wider bitwise op (sound lane composition).
+            (label, Some(prim))
         } else {
             // no clean whole-value op: push (grew the stack with a decoded value),
             // vm-exit/ctx-restore, or a composed/control handler.
@@ -482,6 +530,69 @@ fn emit_program(snaps: &[Snap], models: &BTreeMap<u64, OpModel>, base: u64) {
     println!("  [{folded} fetch/dispatch micro-ops folded]");
 }
 
+/// Reassemble a handler's per-16-bit lanes into ONE whole-value op and VERIFY it
+/// against the concrete I/O at width 64/32. The per-lane `forms` only HINT the op
+/// and the base operand/result offsets (at 2-byte granularity the coarse
+/// `rigorous_op` grid misses); the proof is the width>=32 fit on every instance,
+/// so even SHL/SHR/ADD/SUB -- unsound to compose from independent lanes -- are
+/// admitted only when the composed whole-value op actually reproduces the result.
+/// Returns a whole-value `PrimForm` + label (e.g. `SHL.w64`, `XOR.w64`).
+fn lane_compose(
+    forms: &[(i64, Form, u32)], insts: &[(usize, usize)], snaps: &[Snap],
+) -> Option<(String, PrimForm)> {
+    // Candidate (op?, a, b?, res) hints from the interesting lanes. Each lane
+    // already carries its own absolute operand/result offsets, so the lane whose
+    // operands are the whole-value base verifies directly at width 64/32 -- no
+    // rebasing (which mis-aligned when a non-interesting low slot existed).
+    let mut cands: Vec<(Option<Op>, i64, Option<i64>, i64)> = Vec::new();
+    for (ro, f, _) in forms {
+        match f {
+            Form::Bin { op, a, b } => cands.push((Some(*op), *a, Some(*b), *ro)),
+            Form::Not { a } => cands.push((None, *a, None, *ro)),
+            Form::BinConst { op: Op::Xor, a, k }
+                if *k == u64::MAX || *k == 0xffff || *k == 0xffff_ffff =>
+                cands.push((None, *a, None, *ro)),
+            _ => {}
+        }
+    }
+    cands.sort_by_key(|(_, _, _, res)| *res); // lowest lane (true base) first
+    let verify_bin = |op: Op, a: i64, b: i64, res: i64, w: u32| -> bool {
+        insts.iter().all(|&(i, j)| match (
+            read(&snaps[i], snaps[i].vsp, a, w),
+            read(&snaps[i], snaps[i].vsp, b, w),
+            read(&snaps[j], snaps[j].vsp, res, w),
+        ) {
+            (Some(av), Some(bv), Some(r)) => apply(op, av, bv, w) == mask(w, r),
+            _ => false,
+        }) && !insts.iter().all(|&(i, j)| // reject pure copy
+            read(&snaps[i], snaps[i].vsp, a, w) == read(&snaps[j], snaps[j].vsp, res, w))
+    };
+    let verify_not = |a: i64, res: i64, w: u32| -> bool {
+        insts.iter().all(|&(i, j)| match (
+            read(&snaps[i], snaps[i].vsp, a, w), read(&snaps[j], snaps[j].vsp, res, w),
+        ) { (Some(av), Some(r)) => mask(w, !av) == mask(w, r), _ => false })
+    };
+    for &w in &[64u32, 32] {
+        for &(op, a, b, res) in &cands {
+            match (op, b) {
+                (Some(op), Some(b)) => {
+                    if verify_bin(op, a, b, res, w) {
+                        return Some((format!("{}.w{w}", opname(op)),
+                            PrimForm::Bin { op, a, b, res, w }));
+                    }
+                }
+                (None, None) => {
+                    if verify_not(a, res, w) {
+                        return Some((format!("NOT.w{w}"), PrimForm::Not { a, res, w }));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Is this lane form a meaningful computation (not a flag word, zero, or pure
 /// pass-through copy of the stack)?
 fn interesting(f: &Form) -> bool {
@@ -526,6 +637,45 @@ fn classify(forms: &[(i64, Form, u32)]) -> (String, bool) {
     } else { dominant };
     (name.to_string(), true)
 }
+/// Resolve the self-VM's external transfers to `module!symbol` using the observed
+/// import stubs, and print the recovered import set + call timeline. This is the
+/// "imports" half of source recovery: what external API surface the devirtualized
+/// program actually uses.
+fn report_imports(
+    imports: &[vmpx_emulate::ObservedImport], calls: &[ExtCall],
+) {
+    use std::collections::BTreeMap;
+    let name = |im: &vmpx_emulate::ObservedImport| match &im.symbol {
+        vmpx_emulate::SymbolOrOrdinal::Name(s) => format!("{}!{}", im.module, s),
+        vmpx_emulate::SymbolOrOrdinal::Ordinal(o) => format!("{}!#{o}", im.module),
+    };
+    let stub_name: BTreeMap<u64, String> =
+        imports.iter().map(|im| (im.stub_va_or_slot, name(im))).collect();
+    // Resolve each external call; targets not matching a known stub are kept as
+    // raw addresses (native thunks / forwarded entries).
+    let mut resolved: Vec<(usize, u64, String)> = Vec::new();
+    for c in calls {
+        let who = stub_name.get(&c.to).cloned().unwrap_or_else(|| format!("sub_{:x}", c.to));
+        resolved.push((c.after_dispatch, c.vip, who));
+    }
+    let mut distinct: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, _, w) in &resolved { *distinct.entry(w.clone()).or_default() += 1; }
+
+    println!("\n=== IMPORTS / API CALLS (self-VM external behaviour) ===");
+    println!("observed import stubs: {}  external calls: {}  distinct targets: {}",
+        imports.len(), calls.len(), distinct.len());
+    let named: Vec<_> = distinct.iter().filter(|(k, _)| k.contains('!')).collect();
+    println!("resolved API imports used ({}):", named.len());
+    let mut nv: Vec<_> = named.into_iter().collect();
+    nv.sort_by(|a, b| b.1.cmp(a.1));
+    for (api, n) in nv { println!("  {api:<40} x{n}"); }
+    println!("call timeline (first 40, by dispatch position):");
+    let cap = resolved.len().min(40);
+    for (pos, vip, who) in resolved.iter().take(cap) {
+        println!("  @disp {pos:<6} vip={vip:#x}  -> {who}");
+    }
+}
+
 fn opname(op: Op) -> &'static str {
     match op {
         Op::Add => "ADD", Op::Sub => "SUB", Op::And => "AND", Op::Or => "OR",

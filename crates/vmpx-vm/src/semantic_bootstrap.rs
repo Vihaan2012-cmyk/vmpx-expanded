@@ -119,6 +119,11 @@ struct Exec<'a> {
     pe: &'a PeImage<'a>,
     regs: HashMap<Register, u64>,
     scratch: HashMap<u64, u8>,
+    /// Concolic input overrides, consulted BEFORE the backing image. Empty for a
+    /// plain concrete run; the concolic driver populates it to concretize the
+    /// opcode byte at the VIP across its domain while everything else executes
+    /// against the real image.
+    overrides: HashMap<u64, u8>,
     rsp: u64,
     rip: u64,
     cf: bool,
@@ -134,6 +139,7 @@ impl<'a> Exec<'a> {
             pe,
             regs: HashMap::new(),
             scratch: HashMap::new(),
+            overrides: HashMap::new(),
             rsp: 0x7000_0000,
             rip: entry_va,
             cf: false,
@@ -155,6 +161,23 @@ impl<'a> Exec<'a> {
         Some(v)
     }
     fn read_mem(&self, va: u64, size: u32) -> u64 {
+        // Concolic overrides win over every backing store, byte by byte, so a
+        // patched opcode is seen even when it sits in the image.
+        if !self.overrides.is_empty()
+            && (0..u64::from(size)).any(|i| self.overrides.contains_key(&(va + i)))
+        {
+            let mut v = 0u64;
+            for i in 0..u64::from(size) {
+                let byte = self.overrides.get(&(va + i)).copied().unwrap_or_else(|| {
+                    let whole = self.image_read(va + i, 1).unwrap_or_else(|| {
+                        u64::from(*self.scratch.get(&(va + i)).unwrap_or(&0))
+                    });
+                    u8::try_from(whole & 0xff).unwrap_or(0)
+                });
+                v |= u64::from(byte) << (i * 8);
+            }
+            return v;
+        }
         if let Some(v) = self.image_read(va, size) {
             return v;
         }
@@ -964,6 +987,206 @@ pub fn semantic_dispatch_anchor(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
         }
         visited.insert(e.rip);
     }
+}
+
+/// Ground-truth handler table recovered by concolic execution of a bootstrap whose
+/// handler dispatch is RUNTIME-pointer-relative (VMProtect 3.12:
+/// `add index,rsp; mov h,[index + stack_base + disp]`), where the handler table is
+/// materialized on the stack during bootstrap and so cannot be read statically.
+#[derive(Clone, Debug)]
+pub struct ConcolicDispatchTable {
+    /// The runtime VIP address the opcode byte was read from (the memory operand of
+    /// the source load, resolved by concrete execution).
+    pub vip_address: u64,
+    /// Width in bytes of the opcode load.
+    pub opcode_width: u32,
+    /// `opcode_byte -> handler VA` at the first dispatch, for every opcode value
+    /// whose dispatch lands in the image. Observed, not inferred.
+    pub entries: Vec<(u8, Va)>,
+}
+
+impl ConcolicDispatchTable {
+    /// Distinct handler VAs across the table, sorted, deduplicated -- the recovered
+    /// handler set for the first dispatch.
+    #[must_use]
+    pub fn distinct_handlers(&self) -> Vec<Va> {
+        let mut vas: Vec<Va> = self.entries.iter().map(|(_, va)| *va).collect();
+        vas.sort_unstable_by_key(|va| va.0);
+        vas.dedup();
+        vas
+    }
+}
+
+/// Why a concolic drive stopped.
+enum DriveOutcome {
+    /// Reached `stop_va`; carries the instruction decoded there.
+    Reached(Instruction),
+    /// Ran out of budget or hit an undecodable/dead end before `stop_va`.
+    Exhausted,
+}
+
+/// Concretely execute the bootstrap from the current `e.rip`, FOLLOWING every
+/// control transfer (direct and indirect calls/jumps/returns) with a real call
+/// stack, until `e.rip == stop_va` (returns [`DriveOutcome::Reached`]) or the step
+/// budget is spent. Unlike [`semantic_dispatch_anchor`], it does not stop at the
+/// first indirect branch -- a runtime-relative bootstrap threads several indirect
+/// calls before the handler dispatch, so all of them must be executed. A decode
+/// loop is not hard-broken; the `visited` set only tie-breaks a conditional whose
+/// decided arm was already taken, matching the existing drivers.
+fn drive_following_all(
+    pe: &PeImage<'_>,
+    e: &mut Exec<'_>,
+    stop_va: u64,
+    max_steps: usize,
+) -> DriveOutcome {
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut steps = 0usize;
+    loop {
+        if e.rip == stop_va {
+            return match decode_at(pe, e.rip) {
+                Some((ins, _)) => DriveOutcome::Reached(ins),
+                None => DriveOutcome::Exhausted,
+            };
+        }
+        steps += 1;
+        if steps > max_steps {
+            return DriveOutcome::Exhausted;
+        }
+        let Some((ins, _)) = decode_at(pe, e.rip) else {
+            return DriveOutcome::Exhausted;
+        };
+        let next = e.rip.wrapping_add(ins.len() as u64);
+        match ins.flow_control() {
+            FlowControl::IndirectBranch => {
+                e.rip = e.src(&ins, 0);
+            }
+            FlowControl::Return => {
+                let target = e.read_mem(e.rsp, 8);
+                e.rsp = e.rsp.wrapping_add(8);
+                e.rip = target;
+            }
+            FlowControl::Call => {
+                e.rsp = e.rsp.wrapping_sub(8);
+                let r = e.rsp;
+                e.write_mem(r, 8, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::IndirectCall => {
+                let target = e.src(&ins, 0);
+                e.rsp = e.rsp.wrapping_sub(8);
+                let r = e.rsp;
+                e.write_mem(r, 8, next);
+                e.rip = target;
+            }
+            FlowControl::UnconditionalBranch => {
+                e.exec_data(&ins, next);
+                let target = ins.near_branch64();
+                e.rip = if target != 0 { target } else { next };
+            }
+            FlowControl::ConditionalBranch => {
+                e.exec_data(&ins, next);
+                let taken = e.cond(ins.condition_code());
+                let target = ins.near_branch64();
+                let decided = if taken { target } else { next };
+                let other = if taken { next } else { target };
+                e.rip = if visited.contains(&decided) && !visited.contains(&other) {
+                    other
+                } else {
+                    decided
+                };
+            }
+            _ => {
+                e.exec_data(&ins, next);
+                e.rip = next;
+            }
+        }
+        visited.insert(e.rip);
+    }
+}
+
+/// Resolve the in-image handler VA that the dispatch instruction (an indirect
+/// branch, or a `ret` consuming a pushed target) transfers to, given machine state
+/// `e` positioned at `dispatch`.
+fn dispatch_target(pe: &PeImage<'_>, e: &Exec<'_>, dispatch: &Instruction) -> Option<Va> {
+    let in_image = |va: u64| va != 0 && pe.optional.image_base.checked_rva_of(Va(va)).is_some();
+    let target = match dispatch.flow_control() {
+        FlowControl::IndirectBranch => e.src(dispatch, 0),
+        FlowControl::Return => e.read_mem(e.rsp, 8),
+        _ => return None,
+    };
+    in_image(target).then_some(Va(target))
+}
+
+/// Concolically recover the handler table of a runtime-relative dispatch
+/// bootstrap. The opcode byte at the VIP is the only symbolic input; the rest of
+/// the bootstrap -- including the stack-materialized handler table -- runs
+/// concretely against the real image. For each opcode value the byte is
+/// concretized at the runtime VIP address and the bootstrap is driven to
+/// `dispatch_rva` (the recovered `jmp reg` / `push;ret` site), where the handler VA
+/// is observed.
+///
+/// `source_load_rva` is the opcode load (`movzx r,[vip]`) and `dispatch_rva` the
+/// dispatch tail, both recovered statically. The VIP's runtime address is resolved
+/// by a concrete pass, so no static knowledge of the stack table layout is needed.
+/// Sound as a per-dispatch observation: the decoded handler stream is fixed for the
+/// function (only processed data varies), so the first-dispatch target per opcode
+/// is invariant.
+///
+/// Fidelity note: the drive runs on the lightweight [`Exec`] interpreter, which is
+/// broad but not a complete CPU (no `cqo`/`cdqe`/`div`, approximate flags, no page
+/// semantics). The existing bootstrap drivers only ever run to the FIRST indirect
+/// transfer, so deep following is untested there; over a long multi-layer bootstrap
+/// with integrity math (VMProtect 3.12) the small gaps compound and register state
+/// drifts, yielding an out-of-image dispatch. For such targets the enumeration must
+/// run on the production emulator (vmpx-emulate, Unicorn-lockstep validated). This
+/// function is faithful only when the dispatch is reachable in a short, fully
+/// modelled path.
+#[must_use]
+pub fn concolic_dispatch_table(
+    pe: &PeImage<'_>,
+    start_rva: Rva,
+    source_load_rva: Rva,
+    dispatch_rva: Rva,
+    max_steps: usize,
+) -> Option<ConcolicDispatchTable> {
+    let base = pe.optional.image_base.0;
+    let start_va = base.checked_add(u64::from(start_rva.0))?;
+    let source_load_va = base.checked_add(u64::from(source_load_rva.0))?;
+    let dispatch_va = base.checked_add(u64::from(dispatch_rva.0))?;
+
+    // Pass 1: resolve the runtime VIP address and opcode width at the source load.
+    let (vip_address, opcode_width) = {
+        let mut probe = Exec::new(pe, start_va);
+        match drive_following_all(pe, &mut probe, source_load_va, max_steps) {
+            DriveOutcome::Reached(ins) => (
+                probe.ea(&ins),
+                u32::try_from(ins.memory_size().size()).unwrap_or(1).max(1),
+            ),
+            DriveOutcome::Exhausted => return None,
+        }
+    };
+
+    // Pass 2: concretize the opcode byte across its domain, observe each dispatch.
+    // The override is installed from the start -- the VIP address is in the bytecode
+    // region, read only at the source load, so a pre-source read cannot collide.
+    let mut entries = Vec::new();
+    for opcode in 0u16..256 {
+        let opcode = u8::try_from(opcode).unwrap_or(0);
+        let mut e = Exec::new(pe, start_va);
+        e.overrides.insert(vip_address, opcode);
+        if let DriveOutcome::Reached(dispatch) =
+            drive_following_all(pe, &mut e, dispatch_va, max_steps)
+            && let Some(va) = dispatch_target(pe, &e, &dispatch)
+        {
+            entries.push((opcode, va));
+        }
+    }
+    (!entries.is_empty()).then_some(ConcolicDispatchTable {
+        vip_address,
+        opcode_width,
+        entries,
+    })
 }
 
 /// Concretely execute the bootstrap from `start_rva` (the entry stub, so its

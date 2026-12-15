@@ -36,8 +36,8 @@ mod profile_explore;
 mod profile_paths;
 mod semantic_bootstrap;
 pub use semantic_bootstrap::{
-    SemanticHandlerStep, VmSeed, VmStreamStep, semantic_handler_stream,
-    semantic_handler_stream_seeded, semantic_stream_decode,
+    ConcolicDispatchTable, SemanticHandlerStep, VmSeed, VmStreamStep, concolic_dispatch_table,
+    semantic_handler_stream, semantic_handler_stream_seeded, semantic_stream_decode,
 };
 mod semantic_exec;
 mod symbolic_domain;
