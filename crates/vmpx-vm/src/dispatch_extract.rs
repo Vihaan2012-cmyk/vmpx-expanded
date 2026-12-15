@@ -859,6 +859,7 @@ fn attempt_candidate(
     };
     let mut pre_source_handler_writes = Vec::new();
     let mut pre_source_key_writes = Vec::new();
+    let all_insns: &[&DecodedInstruction] = decoded;
     for (index, decoded) in decoded.iter().take(source_index).enumerate() {
         let disposition = dispositions
             .get(&decoded.rva)
@@ -902,7 +903,17 @@ fn attempt_candidate(
                 continue;
             }
             if direction == BytecodeDirection::Descending && index >= local_prefix_start {
-                let Some(delta) = vip_self_offset_delta(instruction, roles.vip) else {
+                // VMProtect 3.12 VIP-advance perturbation: `mov rN,imm;
+                // lea vip,[vip+rN-imm2]` nets to a constant self-advance
+                // (perturb/compensate), which `vip_self_offset_delta` (pure-disp
+                // only) refuses. Fold rN as a constant via the register-delta
+                // recognizer (labeled unproven, like the bit-perturbation accept).
+                let delta = vip_self_offset_delta(instruction, roles.vip).or_else(|| {
+                    multi_stage_codec_recovery_enabled()
+                        .then(|| vip_register_delta_advance(instruction, roles.vip, all_insns, index))
+                        .flatten()
+                });
+                let Some(delta) = delta else {
                     return Err(format!(
                         "descending VIP has an unmodelled pre-source write at {}",
                         decoded.rva
