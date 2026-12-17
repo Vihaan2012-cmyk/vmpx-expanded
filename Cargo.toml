@@ -21,6 +21,7 @@ members = [
     "crates/vmpx-vtil-sys",
     "crates/vmpx-demutate",
     "crates/vmpx-decompile",
+    "crates/vmpx-studio",
     "crates/vmpx-nativedump",
     "crates/vmpx-instrument-config",
     "crates/vmpx-instrument-rt",

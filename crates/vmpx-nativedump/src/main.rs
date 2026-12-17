@@ -37,6 +37,14 @@ unsafe extern "system" {
         process_information: *mut ProcessInformation,
     ) -> i32;
     fn ResumeThread(thread: Handle) -> u32;
+    fn SuspendThread(thread: Handle) -> u32;
+    fn GetThreadContext(thread: Handle, context: *mut u8) -> i32;
+    fn VirtualQueryEx(
+        process: Handle,
+        address: *const c_void,
+        buffer: *mut MemBasicInfo,
+        length: usize,
+    ) -> usize;
     fn Sleep(ms: u32);
     fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
     fn CloseHandle(object: Handle) -> i32;
@@ -60,6 +68,17 @@ unsafe extern "system" {
         module: Hmodule,
         info: *mut ModuleInfo,
         cb: u32,
+    ) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread: Handle,
+        info_class: u32,
+        info: *mut u8,
+        len: u32,
+        ret_len: *mut u32,
     ) -> i32;
 }
 
@@ -103,6 +122,144 @@ struct ModuleInfo {
     base_of_dll: *mut c_void,
     size_of_image: u32,
     entry_point: *mut c_void,
+}
+
+#[repr(C)]
+struct MemBasicInfo {
+    base_address: *mut c_void,
+    allocation_base: *mut c_void,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+const MEM_COMMIT: u32 = 0x1000;
+const PAGE_NOACCESS: u32 = 0x01;
+const PAGE_GUARD: u32 = 0x100;
+// x64 CONTEXT offsets (ContextFlags .. Rip) for a correctly 16-aligned buffer.
+const CONTEXT_SIZE: usize = 1232;
+const CTX_FLAGS: usize = 0x30;
+const CTX_RAX: usize = 0x78; // Rax..R15 then Rip, 8 bytes each from 0x78
+const CTX_RIP: usize = 0xF8;
+const CONTEXT_FULL: u32 = 0x0010_000B; // AMD64 | CONTROL | INTEGER | FLOATING_POINT
+
+/// Write a resumable snapshot of the native process: thread CONTEXT (16 GP regs +
+/// rip) and every committed, readable region, in a simple framed format the
+/// `resume_native` vmpx example parses. Perm bits: 1=R 2=W 4=X.
+fn snapshot_exe(target: &str, out: &str, wait_ms: u32) {
+    let Ok(app) = CString::new(target) else { die("target path has NUL") };
+    let mut si: StartupInfoA = unsafe { core::mem::zeroed() };
+    si.cb = core::mem::size_of::<StartupInfoA>() as u32;
+    let mut pi: ProcessInformation = unsafe { core::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessA(
+            app.as_ptr().cast::<u8>(), core::ptr::null_mut(), core::ptr::null_mut(),
+            core::ptr::null_mut(), 0, CREATE_SUSPENDED, core::ptr::null_mut(),
+            core::ptr::null(), &mut si, &mut pi,
+        )
+    };
+    if ok == 0 {
+        die(&format!("CreateProcess failed (err={})", unsafe { GetLastError() }));
+    }
+    unsafe { ResumeThread(pi.thread) };
+    unsafe { Sleep(wait_ms) };
+    unsafe { SuspendThread(pi.thread) };
+
+    // Thread context (16-aligned buffer).
+    let mut ctx_box = vec![0u8; CONTEXT_SIZE + 16];
+    let ctx = {
+        let p = ctx_box.as_mut_ptr();
+        let off = p.align_offset(16);
+        unsafe { p.add(off) }
+    };
+    unsafe { core::ptr::write_unaligned(ctx.add(CTX_FLAGS).cast::<u32>(), CONTEXT_FULL) };
+    if unsafe { GetThreadContext(pi.thread, ctx) } == 0 {
+        unsafe { TerminateProcess(pi.process, 1) };
+        die(&format!("GetThreadContext failed (err={})", unsafe { GetLastError() }));
+    }
+    let rd = |off: usize| -> u64 { unsafe { core::ptr::read_unaligned(ctx.add(off).cast::<u64>()) } };
+    let rip = rd(CTX_RIP);
+    let regs: Vec<u64> = (0..16).map(|i| rd(CTX_RAX + i * 8)).collect();
+
+    // TEB base (= gs base) via NtQueryInformationThread(ThreadBasicInformation).
+    // THREAD_BASIC_INFORMATION: ExitStatus(i32)+pad, TebBaseAddress at offset 8.
+    let mut tbi = [0u8; 48];
+    let mut rl = 0u32;
+    let gs_base = if unsafe { NtQueryInformationThread(pi.thread, 0, tbi.as_mut_ptr(), 48, &mut rl) } == 0 {
+        u64::from_le_bytes(tbi[8..16].try_into().unwrap())
+    } else {
+        0
+    };
+
+    // Enumerate committed regions and read them.
+    let mut out_buf: Vec<u8> = Vec::new();
+    out_buf.extend_from_slice(b"NSNAP002");
+    out_buf.extend_from_slice(&rip.to_le_bytes());
+    out_buf.extend_from_slice(&gs_base.to_le_bytes());
+    for r in &regs {
+        out_buf.extend_from_slice(&r.to_le_bytes());
+    }
+    let region_count_pos = out_buf.len();
+    out_buf.extend_from_slice(&0u32.to_le_bytes()); // region count placeholder
+    let mut count = 0u32;
+    let mut addr: usize = 0;
+    loop {
+        let mut mbi: MemBasicInfo = unsafe { core::mem::zeroed() };
+        let got = unsafe {
+            VirtualQueryEx(pi.process, addr as *const c_void, &mut mbi, core::mem::size_of::<MemBasicInfo>())
+        };
+        if got == 0 {
+            break;
+        }
+        let base = mbi.base_address as usize;
+        let size = mbi.region_size;
+        let next = base.wrapping_add(size);
+        if next <= addr {
+            break;
+        }
+        addr = next;
+        let readable = mbi.state == MEM_COMMIT
+            && mbi.protect & PAGE_NOACCESS == 0
+            && mbi.protect & PAGE_GUARD == 0;
+        if !readable || size == 0 || size > 0x4000_0000 {
+            continue;
+        }
+        let mut buf = vec![0u8; size];
+        let mut read: usize = 0;
+        let rpm = unsafe {
+            ReadProcessMemory(pi.process, base as *const c_void, buf.as_mut_ptr().cast(), size, &mut read)
+        };
+        if rpm == 0 || read == 0 {
+            continue;
+        }
+        buf.truncate(read);
+        let perm = {
+            let p = mbi.protect & 0xff;
+            // PAGE_EXECUTE*=0x10..0x80 -> X; READWRITE/WRITECOPY -> W; else R.
+            let x = (p & 0xf0) != 0;
+            let w = matches!(p, 0x04 | 0x08 | 0x40 | 0x80);
+            1u8 | if w { 2 } else { 0 } | if x { 4 } else { 0 }
+        };
+        out_buf.extend_from_slice(&(base as u64).to_le_bytes());
+        out_buf.extend_from_slice(&(buf.len() as u64).to_le_bytes());
+        out_buf.push(perm);
+        out_buf.extend_from_slice(&buf);
+        count += 1;
+    }
+    out_buf[region_count_pos..region_count_pos + 4].copy_from_slice(&count.to_le_bytes());
+    unsafe {
+        TerminateProcess(pi.process, 0);
+        CloseHandle(pi.thread);
+        CloseHandle(pi.process);
+    }
+    if let Err(e) = std::fs::write(out, &out_buf) {
+        die(&format!("write snapshot failed: {e}"));
+    }
+    println!("snapshot: rip={rip:#x} regions={count} bytes={} out={out}", out_buf.len());
 }
 
 fn read_u32(base: *const u8, off: usize) -> u32 {
@@ -285,6 +442,12 @@ fn main() {
     let target = &args[1];
     let out = &args[2];
     let wait_ms: u32 = args.get(3).and_then(|v| v.parse().ok()).unwrap_or(3000);
+    // 4th arg "snap" => capture a resumable CPU+memory snapshot (EXE only).
+    if args.get(4).map(String::as_str) == Some("snap") {
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        snapshot_exe(target, out, wait_ms);
+        return;
+    }
 
     // Suppress error dialogs so a faulting target fails fast instead of blocking.
     // SAFETY: plain Win32 call, no pointers.

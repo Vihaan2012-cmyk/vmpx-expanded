@@ -170,6 +170,7 @@ def main():
     # pure-computation segment BETWEEN boundaries and can reach the final decision.
     MODREGION = 0x20_0000_0000
     boundaries = []
+    divergences = []
     cur_rip = snap["rip"]
     fault = None
     real_div = None
@@ -182,8 +183,23 @@ def main():
         except UcError as e:
             fault = e
         i = state["step"]
-        if state["regdiv"] is not None or i >= n:
+        if i >= n:
             break
+        if state["regdiv"] is not None:
+            si, k, vmpx_v, uc_v = state["regdiv"]
+            divergences.append((si, k, vmpx_v, uc_v))
+            if len(divergences) >= 100000:
+                break
+            # Resync Unicorn to vmpx's recorded post-state at si-1 and continue,
+            # so undefined-flag false positives (bsr/bsf PF etc., where Unicorn's
+            # approximation differs from real silicon) don't mask later real bugs.
+            row = tr[si - 1]
+            for kk in range(16):
+                uc.reg_write(REGMAP[kk], int(row[1 + kk]))
+            uc.reg_write(UC_X86_REG_RFLAGS, int(row[17]) | 0x2)
+            state["step"] = si
+            cur_rip = int(exec_rips[si])
+            continue
         if state["div"] is not None:
             si, uc_rip, want_rip = state["div"]
             is_boundary = want_rip < MODREGION <= uc_rip
@@ -214,6 +230,35 @@ def main():
         break
 
     print(f"\nresynced across {len(boundaries)} API/boundary points")
+    if divergences:
+        try:
+            from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+            md = Cs(CS_ARCH_X86, CS_MODE_64)
+        except Exception:
+            md = None
+        print(f"\n== {len(divergences)} GP-register divergence(s) (resynced past each) ==")
+        for (si, k, vmpx_v, uc_v) in divergences:
+            buggy = int(tr[si - 1][0])
+            txt = "?"
+            if md is not None:
+                try:
+                    code = snap_bytes(snap, buggy, 16)
+                    ins = next(md.disasm(code, buggy), None)
+                    txt = (ins.mnemonic + " " + ins.op_str) if ins else code[:8].hex()
+                except Exception:
+                    pass
+            print(f"  step {si:>8} rip={buggy:#x}  reg {RNAMES[k]:<4} vmpx={vmpx_v:#x} uc={uc_v:#x}  [{txt}]")
+        # Still report the control-flow verdict after resyncing all GP divergences.
+        if real_div is not None:
+            si, uc_rip, want_rip = real_div
+            print(f"\nCONTROL-FLOW (RIP) DIVERGENCE at step {si}: vmpx->{want_rip:#x} unicorn->{uc_rip:#x}")
+        elif state["step"] >= n:
+            print(f"\nNO RIP DIVERGENCE: vmpx and Unicorn took the IDENTICAL path through all "
+                  f"{n} steps (GP divergences above are in dead/undefined computation). Both "
+                  f"reach the same bail — so it is NOT a vmpx control-flow bug vs Unicorn.")
+        else:
+            print(f"\nStopped at step {state['step']}/{n} (fault={fault}).")
+        return
     for (si, frm, tgt, rax) in boundaries[-12:]:
         print(f"  step {si}: call from {frm:#x} -> {tgt:#x} (vmpx rax->{rax:#x})")
     if real_div is not None:

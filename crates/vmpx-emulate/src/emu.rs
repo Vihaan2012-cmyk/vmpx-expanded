@@ -2382,6 +2382,10 @@ impl Emulator {
             if !p.nf {
                 self.apply(fl);
             }
+        } else {
+            // Shift count 0: no flag change, but the destination is still written,
+            // so a 32-bit result zero-extends into the 64-bit register (x86-64).
+            self.wn::<N>(&p.a, a);
         }
         Ok(())
     }
@@ -2635,6 +2639,10 @@ impl Emulator {
                 if let Some((r, fl)) = alu::shift(kind, a, c, n) {
                     self.wr(&p.a, r)?;
                     self.apply(fl);
+                } else {
+                    // Count 0: no flag change; the destination is still written
+                    // (zero-extends a 32-bit register result on x86-64).
+                    self.wr(&p.a, a)?;
                 }
             }
             K::RotR | K::RotM => {
@@ -2653,6 +2661,10 @@ impl Emulator {
                 if let Some((r, fl)) = alu::rotate(kind, a, c, cf_in, n) {
                     self.wr(&p.a, r)?;
                     self.apply(fl);
+                } else {
+                    // Rotate count 0: no flag change, but the destination is still
+                    // written, so a 32-bit result zero-extends into the 64-bit reg.
+                    self.wr(&p.a, a)?;
                 }
             }
             K::PushR => {
@@ -2795,13 +2807,21 @@ impl Emulator {
                 let dest = self.rd(&p.a)?;
                 let src = self.rd(&p.b)?;
                 let (sum, fl) = alu::arith(Alu::Add, dest, src, n);
-                self.wr(&p.a, sum)?;
+                // SDM order: SRC = DEST, then DEST = TEMP (dest written last) so a
+                // same-register `xadd r, r` ends as the sum, not the old value.
                 self.wr(&p.b, dest)?;
+                self.wr(&p.a, sum)?;
                 self.apply(fl);
             }
             K::Bswap => {
                 let v = self.rreg(&p.a);
-                let r = if n == 4 { u64::from((v as u32).swap_bytes()) } else { v.swap_bytes() };
+                let r = match n {
+                    4 => u64::from((v as u32).swap_bytes()),
+                    8 => v.swap_bytes(),
+                    // bswap r16 is architecturally undefined; real hardware (and
+                    // Unicorn) zero the 16-bit register (upper bits preserved).
+                    _ => v & !0xffff,
+                };
                 self.wreg(&p.a, r);
             }
             K::Cwde => self.cpu.regs[RAX] = alu_sext(self.cpu.regs[RAX], 2) & 0xffff_ffff,
@@ -2830,6 +2850,17 @@ impl Emulator {
         let mn = ins.mnemonic();
         match mn {
             Mnemonic::Nop => {}
+            // Cache hints and speculation fences: architecturally no-ops for a
+            // functional emulator (real system memcpy/RtlCopyMemory emit these).
+            Mnemonic::Prefetchw
+            | Mnemonic::Prefetchnta
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchwt1
+            | Mnemonic::Lfence
+            | Mnemonic::Mfence
+            | Mnemonic::Sfence => {}
             Mnemonic::Mov => {
                 let n = self.op_bytes(ins, 0)?;
                 let v = self.read_op(ins, 1, n)?;
@@ -2907,6 +2938,13 @@ impl Emulator {
                 if let Some((r, fl)) = alu::shift(kind, a, c, n) {
                     self.write_op(ins, 0, n, r)?;
                     self.apply(fl);
+                } else {
+                    // Shift count 0: flags are unaffected, but the instruction
+                    // still WRITES its destination, so a 32-bit register result
+                    // zero-extends into the full 64-bit register (x86-64). Writing
+                    // the unchanged value back performs that zero-extension; for
+                    // 8/16-bit and memory destinations it is a harmless no-op.
+                    self.write_op(ins, 0, n, a)?;
                 }
             }
             Mnemonic::Push => {
@@ -3079,6 +3117,10 @@ impl Emulator {
                 if let Some((r, fl)) = alu::rotate(kind, a, c, cf_in, n) {
                     self.write_op(ins, 0, n, r)?;
                     self.apply(fl);
+                } else {
+                    // Rotate count 0: no flag change, but the 32-bit destination
+                    // still zero-extends into the full 64-bit register.
+                    self.write_op(ins, 0, n, a)?;
                 }
             }
             Mnemonic::Shld | Mnemonic::Shrd => {
@@ -3088,12 +3130,33 @@ impl Emulator {
                 let src = self.read_op(ins, 1, n)?;
                 let cnt = (self.read_op(ins, 2, 1)? & if n == 8 { 63 } else { 31 }) as u32;
                 if cnt >= bits {
-                    // Count beyond the operand width (only reachable for 16-bit,
-                    // whose count still masks mod 32) leaves both the result and
-                    // the status flags architecturally undefined; VMProtect emits
-                    // these as junk. Match the bsf/bsr convention: destination
-                    // unchanged, status group flagged undefined.
-                    self.apply(Flags { def: 0, val: 0, undef: STATUS });
+                    // Count beyond the 16-bit operand width is architecturally
+                    // undefined, but real silicon produces a deterministic value
+                    // that VMProtect fingerprints as an anti-emulation check. The
+                    // 16-bit barrel shifter is 32-bit wide; reverse-engineered from
+                    // a native probe for masked count C in 16..=31 (SHRD):
+                    //   res = ((dest << (32 - C)) | (src >> (C - 16))) & 0xffff
+                    //   CF  = bit(src, C - 17) (0 for C == 16)
+                    //   OF  = bit15(res) ^ bit14(res);  SF/ZF/PF from res.
+                    // SHLD overshift is left undefined until a sample exercises it.
+                    if mn == Mnemonic::Shrd {
+                        let d = dest & mask(n);
+                        let s = src & mask(n);
+                        let res = ((d << (32 - cnt)) | (s >> (cnt - 16))) & mask(n);
+                        self.write_op(ins, 0, n, res)?;
+                        let cf = if cnt >= 17 { (s >> (cnt - 17)) & 1 } else { 0 };
+                        let of = ((res >> 15) ^ (res >> 14)) & 1;
+                        let sf = (res >> 15) & 1;
+                        let pf = (res & 0xff).count_ones() % 2 == 0;
+                        let val = (if sf != 0 { SF } else { 0 })
+                            | (if res == 0 { ZF } else { 0 })
+                            | (if pf { PF } else { 0 })
+                            | (if cf != 0 { CF } else { 0 })
+                            | (if of != 0 { OF } else { 0 });
+                        self.apply(Flags { def: CF | SF | ZF | PF | OF, val, undef: AF });
+                    } else {
+                        self.apply(Flags { def: 0, val: 0, undef: STATUS });
+                    }
                 } else if cnt != 0 {
                     let (r, fl) = alu::dshift(mn == Mnemonic::Shld, dest, src, cnt, n);
                     self.write_op(ins, 0, n, r)?;
@@ -3119,8 +3182,14 @@ impl Emulator {
                     if std::env::var_os("VMPX_OLDBSF").is_some() {
                         self.apply(Flags { def: ZF, val: 0, undef: STATUS & !ZF });
                     } else {
+                        // Real silicon (native probe): after BSF/BSR with a non-zero
+                        // source, ZF=0 and CF/OF/AF/SF are all CLEARED (the result is
+                        // a small bit index, so SF=0); PF = parity of the result's
+                        // low byte. VMProtect folds the full flag image (pushfq/popfq,
+                        // setcc) as an anti-emulation check, so define every status
+                        // bit — not just ZF/PF — or a stale OF/CF leaks.
                         let pf = if (u64::from(idx) & 0xff).count_ones() % 2 == 0 { PF } else { 0 };
-                        self.apply(Flags { def: ZF | PF, val: pf, undef: STATUS & !(ZF | PF) });
+                        self.apply(Flags { def: STATUS, val: pf, undef: 0 });
                     }
                 }
             }
@@ -3157,8 +3226,10 @@ impl Emulator {
                 let dest = self.read_op(ins, 0, n)?;
                 let src = self.read_op(ins, 1, n)?;
                 let (sum, fl) = alu::arith(Alu::Add, dest, src, n);
-                self.write_op(ins, 0, n, sum)?;
+                // SDM order: SRC = DEST, then DEST = TEMP. Write src first so that
+                // when src and dest are the SAME register, dest = sum wins.
                 self.write_op(ins, 1, n, dest)?;
+                self.write_op(ins, 0, n, sum)?;
                 self.apply(fl);
             }
             Mnemonic::Leave => {
@@ -3210,9 +3281,8 @@ impl Emulator {
                         self.write_op(ins, 0, n, v.swap_bytes())?;
                     }
                     // bswap r16 is architecturally undefined (it does not touch
-                    // flags); VMProtect emits it as junk. Destination left
-                    // unchanged, matching the bsf/bsr undefined-result convention.
-                    2 => {}
+                    // flags); real hardware (and Unicorn) zero the 16-bit register.
+                    2 => self.write_op(ins, 0, 2, 0)?,
                     _ => return Err(self.unsup()),
                 }
             }
@@ -3616,6 +3686,29 @@ fn cpuid(leaf: u64, _sub: u64) -> (u64, u64, u64, u64) {
     // hypervisor-present bit + a hypervisor leaf; VMPX_CPUID_AMD swaps the vendor.
     let hv = std::env::var_os("VMPX_CPUID_HV").is_some();
     let amd = std::env::var_os("VMPX_CPUID_AMD").is_some();
+    // VMPX_CPUID_REALISTIC: present a full bare-metal Skylake i7-6700K signature
+    // (valid brand string at 0x80000002..4, rich SSE/AVX feature bits). An empty
+    // brand string / sparse features is a classic VMProtect anti-emulation tell.
+    if std::env::var_os("VMPX_CPUID_REALISTIC").is_some() && !amd {
+        // "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz"
+        const BRAND: &[u8; 48] = b"Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz\0\0\0\0\0\0\0\0";
+        let w = |i: usize| -> u64 {
+            u64::from(u32::from_le_bytes([BRAND[i], BRAND[i + 1], BRAND[i + 2], BRAND[i + 3]]))
+        };
+        return match leaf {
+            0x0 => (0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),
+            0x1 => (0x0005_06e3, 0x0010_0800, if hv { 0xffff_ffff } else { 0x7ffa_fbbf }, 0xbfeb_fbff),
+            0x7 => (0, 0x029c_67af, 0, 0),
+            0x4000_0000 if hv => (0x4000_0001, 0x7263_694d, 0x666f_736f, 0x0000_7674),
+            0x8000_0000 => (0x8000_0008, 0, 0, 0),
+            0x8000_0001 => (0, 0, 0x0000_0121, 0x2c10_0800),
+            0x8000_0002 => (w(0), w(4), w(8), w(12)),
+            0x8000_0003 => (w(16), w(20), w(24), w(28)),
+            0x8000_0004 => (w(32), w(36), w(40), w(44)),
+            0x8000_0008 => (0x0000_3027, 0, 0, 0),
+            _ => (0, 0, 0, 0),
+        };
+    }
     match leaf {
         0x0 if amd => (0x16, 0x6874_7541, 0x444d_4163, 0x6974_6e65), // AuthenticAMD
         0x0 => (0x16, 0x756e_6547, 0x6c65_746e, 0x4965_6e69),

@@ -5,7 +5,11 @@ mod cfg;
 mod checksum;
 mod checksum_handler;
 mod codec_recovery;
+mod concretize_all;
 mod decoder;
+mod guard_sites;
+mod native_lower;
+mod revirt;
 mod dispatch_extract;
 mod effect_extract;
 mod env_gate;
@@ -95,10 +99,18 @@ pub use codec_recovery::{
 };
 pub use decoder::{
     BytecodeDecodeError, DecodedDispatch, DecodedOperandDispatch, DecodedVmInstruction,
-    KeyOperation, KeyedDecodeResult, KeyedTransformCodec, LinearDecodeStop, LinearVmDecodeReport,
-    RelativeDispatchCodec, RelativeDispatchState, RelativeThreadedCodec, TableIndexedDispatch,
-    VmHandlerDecodeSpec, decode_linear_vm_stream, decode_linear_vm_stream_direction,
+    EmittedInstruction, KeyOperation, KeyedDecodeResult, KeyedTransformCodec, LinearDecodeStop,
+    LinearVmDecodeReport, RelativeDispatchCodec, RelativeDispatchState, RelativeThreadedCodec,
+    TableIndexedDispatch, VmHandlerDecodeSpec, decode_linear_vm_stream,
+    decode_linear_vm_stream_direction, encode_inline_vm_stream,
 };
+pub use concretize_all::{ConcretizeAllReport, concretize_all_guards};
+pub use guard_sites::{
+    GuardEntry, GuardSitePatch, classify_guard_entries, neutralize_guard_sites,
+    neutralize_guard_sites_in_code,
+};
+pub use native_lower::{Escape, NativeLowerResult, VmRegMap, lower_native_to_vm_ops};
+pub use revirt::{GraftOp, HandlerEmitTable, lower_graft};
 pub use dispatch_extract::{
     DispatchExtractionCandidate, DispatchExtractionRejection, DispatchExtractionReport,
     HandlerRegisterRoles, PostludeDispatch, StackCheckRoles, extract_relative_dispatch_codecs,

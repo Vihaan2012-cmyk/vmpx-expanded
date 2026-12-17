@@ -61,6 +61,8 @@ pub use lzma_decode::{
     LzmaState, decode_lzma1, decode_lzma1_snapshot, decode_lzma1_snapshot_at_input, resume_lzma1,
 };
 
+pub mod crc_forge;
+
 /// Decode a raw VMProtect LZMA1 section stream with the native decoder, bounded
 /// by `cap` output bytes. `properties[0]` packs lc/lp/pb the standard way.
 fn decode_native(properties: [u8; 5], payload: &[u8], cap: usize) -> Result<Vec<u8>, String> {
@@ -69,6 +71,187 @@ fn decode_native(properties: [u8; 5], payload: &[u8], cap: usize) -> Result<Vec<
     decode_lzma1(payload, cap, lc, lp, pb)
         .map(|(out, _consumed)| out)
         .map_err(str::to_string)
+}
+
+/// Encode `data` as a raw header-less VMProtect LZMA1 stream at reference ratio
+/// (BT4 match finder + optimal parse). The `lc`/`lp`/`pb` and `dict_size` come
+/// from the recovered packer table (`PackerTable::lzma_properties`), so this is
+/// generalisable across samples -- nothing is hardcoded to one binary.
+///
+/// `end_marker` controls the 6-byte LZMA end-of-stream marker. VMProtect streams
+/// are size-delimited -- the loader stores each decompressed size in its packer
+/// table and decodes exactly that many bytes -- so the real VMProtect stream shape
+/// has NO end marker. Pass `false` to match it (and recover ~6 bytes per stream
+/// for an in-place rewrite); `true` keeps the self-terminating shape for callers
+/// that need it.
+///
+/// # Errors
+/// If the encoder fails to produce a stream.
+pub fn encode_lzma1(
+    data: &[u8],
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dict_size: u32,
+) -> Result<Vec<u8>, String> {
+    encode_lzma1_opt(data, lc, lp, pb, dict_size, true)
+}
+
+/// `encode_lzma1` with explicit control of the end-of-stream marker. See
+/// `encode_lzma1`.
+///
+/// # Errors
+/// If the encoder fails to produce a stream.
+pub fn encode_lzma1_opt(
+    data: &[u8],
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dict_size: u32,
+    end_marker: bool,
+) -> Result<Vec<u8>, String> {
+    use lzma_rust2::{EncodeMode, LzmaOptions, LzmaWriter, MfType};
+    let mut opts = LzmaOptions::with_preset(9);
+    opts.lc = lc;
+    opts.lp = lp;
+    opts.pb = pb;
+    opts.dict_size = dict_size.max(1 << 12);
+    opts.mode = EncodeMode::Normal;
+    opts.mf = MfType::Bt4;
+    opts.nice_len = LzmaOptions::NICE_LEN_MAX; // 273 -- the "extreme" nice length
+    let mut out = Vec::new();
+    {
+        let mut w = LzmaWriter::new_no_header(&mut out, &opts, end_marker).map_err(|e| e.to_string())?;
+        w.write_all(data).map_err(|e| e.to_string())?;
+        w.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
+/// Outcome of repacking an image back into a packed PE: which streams were
+/// rewritten in place, and which overflowed their original slot.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RepackReport {
+    /// (section, destination RVA, recompressed byte length) written in place.
+    pub rewritten: Vec<(String, u32, u32)>,
+    /// (section, destination RVA, our length, original slot length) -- overflowed
+    /// the original slot and was NOT written (the loader is virtualized, so an
+    /// overflowing stream cannot be re-pointed in place).
+    pub overflowed: Vec<(String, u32, u32, u32)>,
+    /// File-offset ranges `[start, end)` of zeroed slot tails left after a stream
+    /// recompressed smaller than its slot. The LZMA decoder stops at the
+    /// decompressed size, so these bytes are never interpreted -- free "donor"
+    /// bytes a CRC forge can set to any value, each covered by the self-check.
+    pub free_tails: Vec<(usize, usize)>,
+}
+
+/// Repack a (possibly edited) mapped `image` back into the original packed PE,
+/// recompressing EVERY recovered stream and writing each back at its original
+/// file offset when the recompressed stream fits the original slot. The loader
+/// decodes until EOS, so an equal-or-smaller stream in the same slot needs no
+/// table/offset fix (there is no descriptor table). Overflowing streams are
+/// reported, not written.
+///
+/// `original` is the packed PE; `image` is the full mapped image (SizeOfImage
+/// bytes) with any edits applied at section destination RVAs.
+///
+/// # Errors
+/// If the PE cannot be parsed/unpacked, the image is too small for a block, or a
+/// stream fails to decode/encode.
+pub fn repack_in_place(original: &[u8], image: &[u8]) -> Result<(Vec<u8>, RepackReport), String> {
+    // VMPX_REPACK_ONLY=<section_name>: rewrite ONLY that stream (back-compat env).
+    let only = std::env::var("VMPX_REPACK_ONLY").ok();
+    let filter = only.as_ref().map(std::slice::from_ref);
+    repack_streams(original, image, filter)
+}
+
+/// Repack `image` into the packed PE, recompressing only the streams whose
+/// section name is in `only` (or every stream when `only` is `None`). Leaves
+/// every other stream's original compressed bytes byte-identical -- the minimal
+/// file diff needed for a targeted edit, which keeps CRC-forging cheap.
+///
+/// # Errors
+/// If the PE cannot be parsed/unpacked, the image is too small for a block, or a
+/// stream fails to decode/encode.
+pub fn repack_streams(
+    original: &[u8],
+    image: &[u8],
+    only: Option<&[String]>,
+) -> Result<(Vec<u8>, RepackReport), String> {
+    let pe = PeImage::parse(original).map_err(|e| e.to_string())?;
+    let unpacked = unpack_to_mapped_image(original, UnpackLimits::default()).map_err(|e| e.to_string())?;
+    let props = unpacked.report.packer_table.lzma_properties;
+    let (lc, lp, pb) = lzma_lclppb(props);
+    let dict = lzma_dict_size(props);
+
+    let mut out = original.to_vec();
+    let mut report = RepackReport::default();
+    for block in &unpacked.report.blocks {
+        if let Some(names) = only
+            && !names.iter().any(|n| *n == block.section_name)
+        {
+            continue;
+        }
+        let dst = block.destination_rva.0 as usize;
+        let dlen = block.decompressed_size as usize;
+        let section_bytes = image
+            .get(dst..dst + dlen)
+            .ok_or_else(|| format!("image too small for block at dest {:#x}", block.destination_rva.0))?;
+        let file_offset = pe.rva_to_file_offset(block.source_rva).map_err(|e| e.to_string())?.0 as usize;
+        // Original slot length = bytes the original stream consumes.
+        let (_, slot) = decode_lzma1(
+            original.get(file_offset..).ok_or("source offset past end")?,
+            dlen,
+            lc,
+            lp,
+            pb,
+        )
+        .map_err(str::to_string)?;
+        // VMProtect streams are size-delimited (no EOS marker); match that shape
+        // so the recompressed stream fits the original slot. Diagnostic toggles:
+        // VMPX_REPACK_EOS=1 re-adds the EOS marker; VMPX_REPACK_NO_TAILZERO=1 skips
+        // clearing the slot tail.
+        let eos = std::env::var("VMPX_REPACK_EOS").is_ok();
+        let no_tailzero = std::env::var("VMPX_REPACK_NO_TAILZERO").is_ok();
+        let recompressed = encode_lzma1_opt(section_bytes, lc, lp, pb, dict, eos)?;
+        let name = block.section_name.clone();
+        if recompressed.len() <= slot {
+            if !no_tailzero {
+                out.get_mut(file_offset..file_offset + slot)
+                    .ok_or("slot write out of range")?
+                    .fill(0); // clear the whole original slot first
+            }
+            out.get_mut(file_offset..file_offset + recompressed.len())
+                .ok_or("slot write out of range")?
+                .copy_from_slice(&recompressed);
+            report.rewritten.push((name, block.destination_rva.0, u32::try_from(recompressed.len()).unwrap_or(0)));
+            // The zeroed tail [recompressed.len(), slot) is free donor space.
+            if recompressed.len() < slot {
+                report.free_tails.push((file_offset + recompressed.len(), file_offset + slot));
+            }
+        } else {
+            report.overflowed.push((
+                name,
+                block.destination_rva.0,
+                u32::try_from(recompressed.len()).unwrap_or(0),
+                u32::try_from(slot).unwrap_or(0),
+            ));
+        }
+    }
+    Ok((out, report))
+}
+
+/// Split `properties[0]` into `(lc, lp, pb)` the standard LZMA way.
+#[must_use]
+pub fn lzma_lclppb(properties: [u8; 5]) -> (u32, u32, u32) {
+    let props = u32::from(properties[0]);
+    (props % 9, (props / 9) % 5, props / 45)
+}
+
+/// Dictionary size from `properties[1..5]` (little-endian).
+#[must_use]
+pub fn lzma_dict_size(properties: [u8; 5]) -> u32 {
+    u32::from_le_bytes([properties[1], properties[2], properties[3], properties[4]])
 }
 
 const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
