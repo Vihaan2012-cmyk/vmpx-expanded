@@ -12,7 +12,7 @@
   <b>vmpx-expanded</b> &nbsp;·&nbsp;
   <a href="themida-expanded.md">Themida Expanded</a> &nbsp;·&nbsp;
   <a href="instrument-expanded.md">vmprotect-instrumented</a> &nbsp;·&nbsp;
-  <a href="#vmp-editor">VMP Editor</a> &nbsp;·&nbsp;
+  <a href="vmp-editor.md">VMP Editor</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contributing</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
@@ -184,65 +184,25 @@ vmpx instrument config.vmpx --apply  # attach + apply (Windows; DANGEROUS)
 
 ## VMP Editor
 
-A native desktop workbench (egui) for inspecting a packed binary and editing it
-**in place** — recovering source, attaching changes, and writing a standalone
-protected binary that still passes the protector's own self-integrity check.
+A native desktop workbench (egui) — plus a headless MCP server over the same engine
+— for inspecting a packed binary and editing it **in place**: recover source,
+attach a data edit or a native graft, and write a **standalone** protected binary
+that still passes the protector's own self-integrity check (no launcher). It does
+this by forging the loader's reflected CRC-32 as a GF(2) linear solve over the
+captured read order, using dead padding bytes as donors.
 
 <p align="center">
-  <img src="docs/assets/vmp-editor.png" alt="VMP Editor: streams tree, protected disassembly, recovered C, and the graft panel on a VMProtect-packed target" width="100%">
+  <a href="vmp-editor.md"><img src="docs/assets/vmp-editor.png" alt="VMP Editor: streams tree, protected disassembly, recovered C, and the graft panel on a VMProtect-packed target" width="100%"></a>
 </p>
-
-The three panes mirror a code browser: the **program tree** (sections / streams /
-VM entries) on the left, the **Listing** (real protected disassembly) and the
-**Decompiler** (recovered C) in the center, and the **Grafts** dock on the right.
-A staged progress bar reports each build phase, and the output name is
-user-choosable (it keeps the target's own extension — `.dll`/`.xpl`/…, not forced
-to `.exe`).
-
-**Two edit paths, both producing a standalone binary that passes the loader's
-self-check:**
-
-- **Data / behavior edit** — change any byte of recovered code, a string, or a
-  constant; the editor recompresses only the owning stream (minimal diff) and
-  re-balances the protector's self-integrity CRC so the file still validates.
-- **Native graft** — attach machine code at a site; the editor places a detour +
-  stub in a non-integrity-checked code cave, repacks only the touched streams, and
-  re-balances the CRC across **every** checkpoint.
-
-**How the CRC is defeated without a launcher.** The demo protector computes a
-reflected CRC-32 over its own file on disk and *consumes* the running value at a
-handful of checkpoints to drive later execution (checksum-as-continuation), so
-there is no single branch to flip. Because CRC-32 is linear over GF(2), the editor
-forges it: it captures the loader's read order once (via a native pre-CRC snapshot
-replayed in the emulator), auto-detects the checkpoints, and solves — over GF(2) —
-for a set of **donor** bytes that zero the running-CRC delta at each checkpoint.
-
-> **Note — the CRC-profile capture requires one native execution of the target.**
-> The read-order trace is produced by taking a native pre-CRC snapshot of the
-> target (it runs on a real CPU up to the point just before the integrity check),
-> which is then replayed in the emulator. This one capture step per target is *not*
-> static; everything after it — editing, repacking, checkpoint detection, and the
-> forge — is static. Only run a target natively when you are authorized to and in a
-> contained environment.
-The donors are *dead* file bytes: because every packed stream is decompressed, the
-editor knows exactly which bytes the decoder consumes versus which are padding /
-slot-tails, and the padding bytes are safe to set to any value. The result is a
-genuinely standalone file — no runtime interception, no patched check.
-
-Both front-ends drive the same engine:
 
 ```bash
 vmpx-studio  <target>          # the GUI workbench
 vmpx-studio --mcp              # headless MCP (stdio) server exposing the same tools
 ```
 
-The MCP server exposes `load_target`, `list_sections` / `list_streams` /
-`list_vm_entries`, `get_bytecode`, `get_devirt`, `attach_graft` / `remove_graft`,
-`set_output_path`, `capture_crc_profile`, `patch_image`, and `build` — so an agent
-can inspect and edit a target programmatically.
-
-> The editor's CRC forging and native-graft features target binaries you own or
-> are authorized to analyze. See the [Terms of Use](TERMS_OF_USE.md).
+**→ [VMP Editor](vmp-editor.md)** — full write-up: the two edit paths, CRC forging
+over GF(2), automatic checkpoint detection, dead-zero donors, native-graft
+placement, and the one native-execution step (CRC-profile capture).
 
 ## Crates
 
