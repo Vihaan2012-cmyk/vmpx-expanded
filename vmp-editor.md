@@ -70,8 +70,10 @@ The MCP server exposes: `load_target`, `list_sections` / `list_streams` /
 
 ## The obstacle: a self-integrity CRC, consumed as a continuation
 
-The demo protector's loader opens **its own file on disk**, maps it, and computes a
-**reflected CRC-32** (poly `0xEDB88320`, the zlib/PNG table) over the file. It does
+VMProtect's loader opens **its own file on disk**, maps it, and computes a
+**reflected CRC-32** (poly `0xEDB88320`, the zlib/PNG table) over the file. This is
+a VMProtect integrity-check feature — the same mechanism in demo and retail builds,
+which share the protection core. It does
 not compare the result to a stored constant and branch. Instead it *consumes* the
 running CRC value at a handful of **checkpoints** to drive later execution —
 "checksum-as-continuation". Flipping a file byte makes the virtualized loader reach
@@ -79,8 +81,9 @@ a *different* VM handler, so there is no single branch to patch and no stored
 expected value to match: the checksum must be bit-exact or the VM derails.
 
 A naïve single-value CRC "fix-up" fails here, because the value is read at several
-points, each covering a contiguous slice of the read order. For the demo target
-there are **four** consume points.
+points, each covering a contiguous slice of the read order. For the target used to
+develop and validate this there are **four** consume points; the editor detects
+however many a given binary has (see below).
 
 ## Forging the CRC as linear algebra over GF(2)
 
@@ -131,7 +134,7 @@ donor sources, in order of use:
   every stream*, it knows exactly which file bytes are **live** (consumed by some
   LZMA decoder) and which are **dead** (slot tails, inter-stream gaps, alignment
   padding). A dead byte that is also zero in the original is padding, safe to set to
-  any value. On the demo target this is ~184 k bytes in one mid-file slice alone —
+  any value. On the validated target this is ~184 k bytes in one mid-file slice alone —
   so even a recompression that spills changes across several slices stays forgeable.
 
 The editor buckets donor runs by the slice of their first read and takes a
@@ -184,12 +187,30 @@ divergence = covered; a forged file shows **no divergence** through the check).
 
 ## Scope and limits
 
-- This targets the **VMProtect demo** loader's self-integrity CRC on the file-read
-  domain. App sections (`.text` / `.rdata` / `.data`) are file-CRC-only, so the
-  forge fully covers behavior edits and native grafts into them.
-- A separate **image-CRC** domain covers only the protector's own high-RVA section;
-  editing *that* (as opposed to the application) is out of scope for the file-CRC
-  forge.
+What this **is**: a forge for VMProtect's self-integrity **file-CRC** — VMProtect's
+integrity check that CRC-32s the protected file on disk. That mechanism is the
+same in demo and retail builds. App sections (`.text` / `.rdata` / `.data`) live
+below the image-CRC range and are file-CRC-only, so the forge fully covers behavior
+edits and native grafts into them.
+
+What this is **not**:
+
+- **Not a general VMProtect anti-tamper defeat.** It handles *one* check — the
+  file-integrity CRC. It does nothing about debugger/VM detection, timing checks,
+  import protection, licensing, or any other VMProtect defense.
+- **Image-CRC out of scope.** A separate CRC covers the protector's own high-RVA
+  section over the *unpacked image*; editing that region (the protector's code or
+  the VM bytecode itself, as opposed to the application) is not forged here, and the
+  file-only resume oracle cannot even validate it (its image is the original).
+
+Per-binary caveats:
+
+- **Validated on one target** (a demo-protected x64 PE). The mechanism is believed
+  the same across builds, but retail has not been independently validated here.
+- **One per-binary input**: the checksum read-loop instruction the trace hook
+  watches is currently a constant for the validated target; a different protected
+  binary would need that read-point located before capture. Everything else —
+  checkpoint detection, donor discovery, the forge — is already per-binary automatic.
 - Binaries with no slot slack and no usable code cave cannot host a native graft in
   place; the editor reports this honestly rather than writing a broken file.
 
