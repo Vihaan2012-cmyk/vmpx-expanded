@@ -12,6 +12,7 @@
   <b>vmpx-expanded</b> &nbsp;·&nbsp;
   <a href="themida-expanded.md">Themida Expanded</a> &nbsp;·&nbsp;
   <a href="instrument-expanded.md">vmprotect-instrumented</a> &nbsp;·&nbsp;
+  <a href="#vmp-editor">VMP Editor</a> &nbsp;·&nbsp;
   <a href="CONTRIBUTING.md">Contributing</a> &nbsp;·&nbsp;
   <a href="SECURITY.md">Security</a> &nbsp;·&nbsp;
   <a href="LICENSE">MIT license</a>
