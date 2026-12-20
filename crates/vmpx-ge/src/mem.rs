@@ -1,0 +1,232 @@
+//! The unified mutable-memory address space.
+//!
+//! One flat image (sections mapped at their RVAs) is both the instruction
+//! source and read-only data: a read of a known image address returns concrete
+//! bytes, which is what lets the engine decode unpacked / self-modifying code
+//! and fold image-closed values. A symbolic store list over it provides
+//! store-to-load forwarding for the stack and heap.
+
+use crate::ir::{BinOp, Dag, Node, Ref, Width};
+use crate::simplify::simplify;
+
+/// A flat virtual image: `va -> byte`, mutable so unpacker/JIT writes take
+/// effect and later fetches see the materialised bytes. An optional page
+/// overlay carries live snapshot memory (stack/heap/self-modified code), which
+/// takes priority over the static section bytes.
+pub struct Image {
+    pub base: u64,
+    pub bytes: Vec<u8>,
+    pub overlay: std::collections::HashMap<u64, Vec<u8>>,
+}
+
+impl Image {
+    /// Map a PE's sections into a flat image addressed by VA.
+    #[must_use]
+    pub fn from_pe(file: &[u8]) -> Option<Image> {
+        let pe = vmpx_pe::PeImage::parse(file).ok()?;
+        let base = pe.optional.image_base.checked_add_rva(vmpx_pe::Rva(0))?.0;
+        let size = pe
+            .sections
+            .iter()
+            .map(|s| s.virtual_address.0 as usize + s.virtual_size as usize)
+            .max()
+            .unwrap_or(0);
+        let mut bytes = vec![0u8; size];
+        for s in &pe.sections {
+            let rva = s.virtual_address.0 as usize;
+            let raw = s.pointer_to_raw_data.0 as usize;
+            let avail = file.len().saturating_sub(raw);
+            let n = (s.size_of_raw_data as usize).min(avail);
+            let end = (rva + n).min(bytes.len());
+            if rva < bytes.len() && raw < file.len() && end > rva {
+                let n = end - rva;
+                bytes[rva..end].copy_from_slice(&file[raw..raw + n]);
+            }
+        }
+        Some(Image { base, bytes, overlay: std::collections::HashMap::new() })
+    }
+
+    /// A buffer already mapped so offset == RVA (e.g. `xpl_mapped.bin`).
+    #[must_use]
+    pub fn from_mapped(bytes: Vec<u8>, base: u64) -> Image {
+        Image { base, bytes, overlay: std::collections::HashMap::new() }
+    }
+
+    /// Overlay a live memory page (snapshot stack/heap/self-modified code).
+    pub fn set_page(&mut self, page_base: u64, data: Vec<u8>) {
+        self.overlay.insert(page_base & !0xFFF, data);
+    }
+
+    #[must_use]
+    pub fn read(&self, va: u64, n: usize) -> Option<&[u8]> {
+        // Overlay (live snapshot memory) takes priority when it covers the span.
+        let page = va & !0xFFF;
+        if let Some(p) = self.overlay.get(&page) {
+            let off = (va & 0xFFF) as usize;
+            if off + n <= p.len() {
+                return Some(&p[off..off + n]);
+            }
+        }
+        let off = va.checked_sub(self.base)? as usize;
+        self.bytes.get(off..off + n)
+    }
+
+    #[must_use]
+    pub fn read_uint(&self, va: u64, w: Width) -> Option<u64> {
+        let b = self.read(va, w.0 as usize)?;
+        let mut v = 0u64;
+        for (i, &byte) in b.iter().enumerate() {
+            v |= u64::from(byte) << (i * 8);
+        }
+        Some(v)
+    }
+
+    pub fn write(&mut self, va: u64, data: &[u8]) {
+        if let Some(off) = va.checked_sub(self.base)
+            && let Some(slot) = self.bytes.get_mut(off as usize..off as usize + data.len())
+        {
+            slot.copy_from_slice(data);
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, va: u64) -> bool {
+        self.overlay.contains_key(&(va & !0xFFF))
+            || va.checked_sub(self.base).is_some_and(|o| (o as usize) < self.bytes.len())
+    }
+}
+
+/// A symbolic store: `width` bytes of `value` at `addr`, in program order.
+#[derive(Clone)]
+struct Store {
+    addr: Ref,
+    value: Ref,
+    width: Width,
+}
+
+/// Abstract memory for execution: concrete image reads + a symbolic store list.
+#[derive(Default, Clone)]
+pub struct AbstractMem {
+    stores: Vec<Store>,
+}
+
+impl AbstractMem {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn store(&mut self, addr: Ref, value: Ref, width: Width) {
+        self.stores.push(Store { addr, value, width });
+    }
+
+    /// Load `width` bytes at `addr`, with `base + displacement` alias reasoning.
+    ///
+    /// Two addresses `B + d1` and `B + d2` over the same symbolic base `B` (e.g.
+    /// a stack pointer `rsp_in + k`) are compared by their constant
+    /// displacements: an exact same-width hit forwards, a disjoint range is
+    /// skipped (scan continues deeper -- this is what forwards a VM handler
+    /// table built by a run of `push`es to a later `[rsp+idx]` load), and a
+    /// partial overlap or an unprovable different base stops at an opaque load.
+    pub fn load(&self, dag: &mut Dag, image: &Image, addr: Ref, width: Width) -> Ref {
+        let (lbase, ld) = decompose(dag, addr);
+        for s in self.stores.iter().rev() {
+            let (sbase, sd) = decompose(dag, s.addr);
+            if lbase == sbase {
+                if ld == sd && s.width == width {
+                    return s.value; // exact forward
+                }
+                if disjoint(ld, width, sd, s.width) {
+                    continue; // provably no alias; keep scanning
+                }
+                break; // overlap we cannot forward exactly -> opaque
+            }
+            // Different bases: if either is a concrete address we can still
+            // reason; two unknown different bases cannot be proven disjoint.
+            match (lbase, sbase) {
+                (None, None) => {
+                    if ranges_overlap_i(ld, width, sd, s.width) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if let Some(a) = dag.as_const(addr)
+            && let Some(v) = image.read_uint(a, width)
+        {
+            return dag.konst(width, v);
+        }
+        dag.load(width, addr)
+    }
+
+    /// A fresh copy at a control-flow fork.
+    #[must_use]
+    pub fn fork(&self) -> AbstractMem {
+        AbstractMem { stores: self.stores.clone() }
+    }
+
+    /// Sound join at a control-flow merge: keep the stores both predecessors
+    /// made identically (their common prefix). A store on only one path is not
+    /// guaranteed after the merge, so it is dropped and its slot reads opaque.
+    #[must_use]
+    pub fn join(&self, other: &AbstractMem) -> AbstractMem {
+        let n = self
+            .stores
+            .iter()
+            .zip(&other.stores)
+            .take_while(|(a, b)| a.addr == b.addr && a.value == b.value && a.width == b.width)
+            .count();
+        AbstractMem { stores: self.stores[..n].to_vec() }
+    }
+
+    /// The program-order store list as `(addr, value, width)` for emission.
+    #[must_use]
+    pub fn snapshot_stores(&self) -> Vec<(Ref, Ref, Width)> {
+        self.stores.iter().map(|s| (s.addr, s.value, s.width)).collect()
+    }
+}
+
+/// Split an address into a symbolic base and a constant displacement, folding
+/// `base + c` / `base - c` / a bare constant. `None` base = absolute address.
+fn decompose(dag: &Dag, addr: Ref) -> (Option<Ref>, i64) {
+    match *dag.node(addr) {
+        Node::Const { val, .. } => (None, val as i64),
+        Node::Bin { op: BinOp::Add, a, b, .. } => {
+            if let Some(c) = dag.as_const(b) {
+                let (base, d) = decompose(dag, a);
+                (base, d.wrapping_add(c as i64))
+            } else if let Some(c) = dag.as_const(a) {
+                let (base, d) = decompose(dag, b);
+                (base, d.wrapping_add(c as i64))
+            } else {
+                (Some(addr), 0)
+            }
+        }
+        Node::Bin { op: BinOp::Sub, a, b, .. } if dag.as_const(b).is_some() => {
+            let c = dag.as_const(b).unwrap() as i64;
+            let (base, d) = decompose(dag, a);
+            (base, d.wrapping_sub(c))
+        }
+        _ => (Some(addr), 0),
+    }
+}
+
+/// Whether `[d1, d1+w1)` and `[d2, d2+w2)` do not overlap.
+fn disjoint(d1: i64, w1: Width, d2: i64, w2: Width) -> bool {
+    let e1 = d1 + i64::from(w1.0);
+    let e2 = d2 + i64::from(w2.0);
+    e1 <= d2 || e2 <= d1
+}
+
+fn ranges_overlap_i(d1: i64, w1: Width, d2: i64, w2: Width) -> bool {
+    !disjoint(d1, w1, d2, w2)
+}
+
+/// Resolve `addr` against memory with a prior simplify pass.
+#[must_use]
+pub fn load_simplified(dag: &mut Dag, mem: &AbstractMem, image: &Image, addr: Ref, w: Width) -> Ref {
+    let a = simplify(dag, addr);
+    let v = mem.load(dag, image, a, w);
+    simplify(dag, v)
+}

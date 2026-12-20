@@ -2984,6 +2984,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmpx-ge"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "vmpx-disasm",
+ "vmpx-pe",
+ "z3",
+]
+
+[[package]]
 name = "vmpx-instrument"
 version = "0.1.0"
 dependencies = [
