@@ -635,16 +635,208 @@ fn rsp_tracks_constant_adjustments_and_fails_closed_otherwise() {
     );
     assert_eq!(sem.regs[&Gpr::Rsp], rsp_off(-8));
     assert_eq!(sem.writes[0].address, rsp_off(-0x30));
-    let untracked = lift(|a| {
+    // `mov rsp, rbp` from an untracked rbp rebases the stack onto rbp: rsp now
+    // IS rbp, so the push is tracked relative to rbp (sound, not a refusal).
+    let rebased = ok(|a| {
         a.mov(rsp, rbp).unwrap();
         a.push(rax).unwrap();
+        a.mov(rbx, qword_ptr(rsp)).unwrap(); // reads the just-pushed rax
     });
-    assert!(matches!(untracked, Err(LiftError::Unsupported { .. })));
+    assert_eq!(rebased.regs[&Gpr::Rbx], input("rax_in"));
+    // `and rsp, imm` is non-linear: rsp genuinely stops being a constant offset
+    // from any base, so a later pop fails closed.
     let masked = lift(|a| {
         a.and(rsp, -16).unwrap();
         a.pop(rax).unwrap();
     });
     assert!(matches!(masked, Err(LiftError::Unsupported { .. })));
+}
+
+#[test]
+fn rbp_frame_pointer_restores_rsp_and_forwards_locals() {
+    // Standard MSVC frame: push rbp; mov rbp,rsp; sub rsp,N; ...; mov rsp,rbp; pop rbp.
+    // The epilogue restores rsp THROUGH rbp, which only tracks if rbp is followed
+    // as a frame pointer. A local spilled to [rbp-8] must forward on reload.
+    let sem = ok(|a| {
+        a.push(rbp).unwrap();
+        a.mov(rbp, rsp).unwrap();
+        a.sub(rsp, 0x20).unwrap();
+        a.mov(qword_ptr(rbp - 8), rcx).unwrap();
+        a.mov(rax, qword_ptr(rbp - 8)).unwrap();
+        a.mov(rsp, rbp).unwrap();
+        a.pop(rbp).unwrap();
+    });
+    // Local forwarded from the frame slot.
+    assert_eq!(sem.regs[&Gpr::Rax], input("rcx_in"));
+    // rbp and rsp both restored to their entry values.
+    assert_eq!(sem.regs[&Gpr::Rbp], input("rbp_in"));
+    assert_eq!(sem.regs[&Gpr::Rsp], input("rsp_in"));
+}
+
+#[test]
+fn lea_frame_pointer_and_lea_teardown_track_rsp() {
+    // Frame pointer established with `lea rbp,[rsp]` and torn down with
+    // `lea rsp,[rbp]` (the large-frame idiom that avoids `mov`/`add rsp`).
+    let sem = ok(|a| {
+        a.push(rbp).unwrap();
+        a.lea(rbp, qword_ptr(rsp)).unwrap(); // rbp = saved-rbp slot
+        a.sub(rsp, 0x100).unwrap();
+        a.mov(qword_ptr(rbp - 0x80), rdx).unwrap();
+        a.mov(rax, qword_ptr(rbp - 0x80)).unwrap();
+        a.lea(rsp, qword_ptr(rbp)).unwrap(); // restore rsp through the frame ptr
+        a.pop(rbp).unwrap();
+    });
+    assert_eq!(sem.regs[&Gpr::Rax], input("rdx_in"));
+    assert_eq!(sem.regs[&Gpr::Rbp], input("rbp_in"));
+    assert_eq!(sem.regs[&Gpr::Rsp], input("rsp_in"));
+}
+
+#[test]
+fn leave_tears_down_a_tracked_frame() {
+    // `leave` == `mov rsp,rbp; pop rbp`, restoring both through the frame ptr.
+    let sem = ok(|a| {
+        a.push(rbp).unwrap();
+        a.mov(rbp, rsp).unwrap();
+        a.sub(rsp, 0x100).unwrap();
+        a.mov(qword_ptr(rbp - 0x80), rdx).unwrap();
+        a.mov(rax, qword_ptr(rbp - 0x80)).unwrap();
+        a.leave().unwrap();
+    });
+    assert_eq!(sem.regs[&Gpr::Rax], input("rdx_in"));
+    assert_eq!(sem.regs[&Gpr::Rbp], input("rbp_in"));
+    assert_eq!(sem.regs[&Gpr::Rsp], input("rsp_in"));
+    // `leave` with no established frame pointer must fail closed.
+    assert!(matches!(
+        lift(|a| {
+            a.leave().unwrap();
+            a.pop(rax).unwrap();
+        }),
+        Err(LiftError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn control_and_debug_registers_lift_as_opaque_state_and_sinks() {
+    use iced_x86::code_asm::{cr3, dr7};
+    // Reading a control register yields an opaque 64-bit term (not a bail), and
+    // the same register reads back to the same term.
+    let sem = ok(|a| {
+        a.mov(rax, cr3).unwrap();
+        a.mov(rbx, cr3).unwrap();
+    });
+    assert_eq!(sem.regs[&Gpr::Rax], sem.regs[&Gpr::Rbx]);
+    assert_ne!(sem.regs[&Gpr::Rax], input("rax_in"));
+    // Writing a control/debug register is a sink: it changes no modeled GPR.
+    let sem = ok(|a| {
+        a.mov(cr3, rax).unwrap();
+        a.mov(dr7, rbx).unwrap();
+    });
+    assert_eq!(sem.regs[&Gpr::Rax], input("rax_in"));
+    assert_eq!(sem.regs[&Gpr::Rbx], input("rbx_in"));
+}
+
+#[test]
+fn string_ops_model_loads_scans_and_ports() {
+    // lods: al <- [rsi], rsi advances; no flags.
+    let sem = ok(|a| a.lodsb().unwrap());
+    assert_ne!(sem.regs[&Gpr::Rsi], input("rsi_in"));
+    // scas (non-rep): compare sets flags (ZF present).
+    let sem = ok(|a| a.scasb().unwrap());
+    assert!(sem.flags.contains_key(&Flag::Zf));
+    assert_ne!(sem.regs[&Gpr::Rdi], input("rdi_in"));
+    // repne scas: data-dependent stop -> rcx/rdi opaque, flags clobbered.
+    let sem = ok(|a| a.repne().scasb().unwrap());
+    assert!(matches!(sem.flags[&Flag::Zf], FlagState::Clobbered));
+    // ins: writes [rdi] from a port (one store), rdi advances.
+    let sem = ok(|a| a.insb().unwrap());
+    assert_eq!(sem.writes.len(), 1);
+    assert_ne!(sem.regs[&Gpr::Rdi], input("rdi_in"));
+    // outs: reads [rsi] and writes a port (a sink -> no modeled store).
+    let sem = ok(|a| a.outsb().unwrap());
+    assert_eq!(sem.writes.len(), 0);
+    assert_ne!(sem.regs[&Gpr::Rsi], input("rsi_in"));
+}
+
+#[test]
+fn cmpxchg_selects_on_the_accumulator_compare() {
+    // Not equal: accumulator (rax) != dest (rbx) -> rax loaded with dest, dest kept.
+    let ne = ok(|a| {
+        a.mov(rax, 0x11u64).unwrap();
+        a.mov(rbx, 0x22u64).unwrap();
+        a.mov(rcx, 0x33u64).unwrap();
+        a.cmpxchg(rbx, rcx).unwrap();
+    });
+    assert_eq!(reg(&ne, 0, Gpr::Rax), 0x22);
+    assert_eq!(reg(&ne, 0, Gpr::Rbx), 0x22);
+    // Equal: accumulator == dest -> dest written with src, accumulator kept.
+    let eq = ok(|a| {
+        a.mov(rax, 0x22u64).unwrap();
+        a.mov(rbx, 0x22u64).unwrap();
+        a.mov(rcx, 0x33u64).unwrap();
+        a.cmpxchg(rbx, rcx).unwrap();
+    });
+    assert_eq!(reg(&eq, 0, Gpr::Rax), 0x22);
+    assert_eq!(reg(&eq, 0, Gpr::Rbx), 0x33);
+}
+
+#[test]
+fn lock_prefix_is_stripped_and_lifts_as_the_base_rmw() {
+    // `lock xadd [rsp-8], rdx` has the same data effect as the unlocked form.
+    let locked = lift(|a| {
+        a.sub(rsp, 0x10).unwrap();
+        a.mov(qword_ptr(rsp), rcx).unwrap();
+        a.lock().xadd(qword_ptr(rsp), rdx).unwrap();
+        a.mov(rax, qword_ptr(rsp)).unwrap(); // sum forwarded
+    });
+    let sem = locked.expect("lock xadd lifts");
+    // rax = old [rsp] (rcx) + rdx ; rdx (old dest = rcx) returned in rdx.
+    for seed in SEEDS {
+        let (c, d) = (inp(seed, Gpr::Rcx), inp(seed, Gpr::Rdx));
+        assert_eq!(reg(&sem, seed, Gpr::Rax), c.wrapping_add(d));
+        assert_eq!(reg(&sem, seed, Gpr::Rdx), c);
+    }
+}
+
+#[test]
+fn rep_stos_clears_rcx_and_clobbers_the_region() {
+    // `rep stosb` zeroes rcx and advances rdi; a later aliasing load fails closed
+    // under default options (the region barrier forbids forwarding a stale store).
+    let sem = ok(|a| {
+        a.mov(rcx, 0x40u64).unwrap();
+        a.rep().stosb().unwrap();
+    });
+    assert_eq!(sem.regs[&Gpr::Rcx], NativeAlgebra.constant(Width::W64, 0));
+    assert_ne!(sem.regs[&Gpr::Rdi], input("rdi_in"));
+    // A store then a rep-clobber then a reload of the same slot cannot forward.
+    let aliased = lift(|a| {
+        a.mov(qword_ptr(rdi), rcx).unwrap();
+        a.rep().stosb().unwrap();
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+    });
+    assert!(matches!(
+        aliased,
+        Err(LiftError::MemoryAliasing { .. } | LiftError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn rsp_set_from_a_clobbered_register_rebases_soundly() {
+    // rbp is reloaded with rcx, then rsp is set from it: rsp now IS rcx, so the
+    // pop reads from rcx-based memory. This is sound (exactly what the code does)
+    // rather than a refusal -- the rebase follows rsp onto whatever it is set to.
+    let sem = ok(|a| {
+        a.push(rbp).unwrap();
+        a.mov(rbp, rsp).unwrap();
+        a.mov(rbp, rcx).unwrap(); // rbp now holds rcx
+        a.mov(rsp, rbp).unwrap(); // rsp = rcx
+        a.mov(qword_ptr(rsp), rdx).unwrap(); // store at [rcx]
+        a.pop(rax).unwrap(); // reads [rcx] back -> rdx
+    });
+    assert_eq!(sem.regs[&Gpr::Rax], input("rdx_in"));
+    // rsp advanced by 8 past the rebased base (rcx).
+    for seed in SEEDS {
+        assert_eq!(reg(&sem, seed, Gpr::Rsp), inp(seed, Gpr::Rcx).wrapping_add(8));
+    }
 }
 
 struct Ref {
@@ -1430,10 +1622,14 @@ fn bit_test_family_sets_cf_and_updates_the_operand() {
         let old = mix(inp(seed, Gpr::Rcx) ^ 0xABCD) & 0xFFFF_FFFF;
         assert_eq!(eval_expr(&sem.writes[0].value, seed), old & !(1 << 1));
     }
-    assert!(matches!(
-        lift(|a| a.bts(dword_ptr(rdx), ecx).unwrap()),
-        Err(LiftError::Unsupported { .. })
-    ));
+    // `bts [mem], reg`: the register bit offset selects a byte at base+(off sar 3)
+    // and bit off&7 within it. Now modeled (was refused): one byte read + write,
+    // CF from the tested bit.
+    let sem = ok(|a| a.bts(dword_ptr(rdx), ecx).unwrap());
+    assert_eq!(sem.writes.len(), 1);
+    assert_eq!(sem.writes[0].width, Width::W8);
+    assert!(matches!(sem.flags[&Flag::Cf], FlagState::Value(_)));
+    assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered));
 }
 
 #[test]

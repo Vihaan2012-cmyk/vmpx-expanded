@@ -1187,8 +1187,31 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
         const SCRATCH_BASE: u64 = 0x0000_4000_0000_0000;
         let start = rva as usize;
         if let Some(code) = bytes.get(start..(start + 1024).min(bytes.len())) {
-            let model =
+            let mut model =
                 vmpx_relations::inputs::infer_shapes(code, image_base + u64::from(rva), SCRATCH_BASE);
+            // Value recovery (M1 stage 2): find a real call to this function and
+            // resolve the concrete arguments the caller passes -- a `lea rcx,[rip+blob]`
+            // yields the real .rdata pointer, so a data-dependent VM (one whose
+            // handler delta is decoded from input-addressed bytes) follows its TRUE
+            // path instead of a garbage path driven by a zeroed scratch buffer.
+            let layout = vmpx_relations::inputs::ImageLayout {
+                image_base,
+                functions: input_pe
+                    .report()
+                    .exception_functions
+                    .iter()
+                    .map(|f| (u64::from(f.begin.0), u64::from(f.end.0)))
+                    .collect(),
+            };
+            if let Some(rec) =
+                vmpx_relations::inputs::recover_args_from_callsite(bytes, &layout, u64::from(rva))
+            {
+                model.apply_recovered(&rec);
+                eprintln!(
+                    "// [inputs] recovered concrete args from call site {:#x}",
+                    rec.site_va
+                );
+            }
             args = vmpx_relations::inputs::ARG_REGS
                 .iter()
                 .map(|&r| {
@@ -1214,6 +1237,8 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
         // Directed entry skips the packer's VirtualProtect of its own code, so make
         // the image writable for this trace-generation run.
         writable_image: entry_override.is_some(),
+        // Decode-point evidence for transform synthesis (bounded directed run).
+        capture_image_loads: entry_override.is_some(),
         ..base
     };
     match vmpx_emulate::detonate(&input_pe, &opts) {
@@ -1251,7 +1276,7 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
                 }
                 let traces = by_group
                     .into_values()
-                    .map(|snapshots| Trace { snapshots, edges: Vec::new() })
+                    .map(|snapshots| Trace { snapshots, edges: Vec::new(), dispatch: Vec::new() })
                     .collect();
                 let m = vmpx_relations::discover(&Evidence { traces });
                 eprintln!(
@@ -1261,6 +1286,110 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
                     m.roles.vsp,
                     m.roles.handler,
                 );
+                // Transform synthesis (M2) from DECODE-POINT evidence. The handler
+                // delta is decoded from a VIP-indexed load; the codec is
+                // data-independent, so (loaded value -> decoded register) is the
+                // same affine (GF(2)) map even on a cold trace. For each load-site,
+                // align its value sequence to each dispatch (most recent load
+                // before the dispatch, by event seq) and test every register: the
+                // (load-site, register) pair that fits IS the decode transform the
+                // static bootstrap reported as ambiguous.
+                let mut by_site: std::collections::HashMap<u64, Vec<(u64, u64)>> =
+                    std::collections::HashMap::new();
+                for l in &result.image_loads {
+                    by_site.entry(l.load_ip).or_default().push((l.seq, l.value));
+                }
+                for v in by_site.values_mut() {
+                    v.sort_unstable_by_key(|&(s, _)| s);
+                }
+                let recent = |loads: &[(u64, u64)], before: u64| -> Option<u64> {
+                    let i = loads.partition_point(|&(s, _)| s < before);
+                    (i > 0).then(|| loads[i - 1].1 & 0xffff_ffff)
+                };
+                let mut found: Option<(u64, usize, vmpx_relations::transform::AffineGf2)> = None;
+                'sites: for (&site, loads) in &by_site {
+                    if loads.len() < 16 {
+                        continue;
+                    }
+                    for dst in 0..16usize {
+                        if dst == vmpx_relations::evidence::RSP_IDX {
+                            continue;
+                        }
+                        let samples: Vec<(u64, u64)> = result
+                            .dispatch_snapshots
+                            .iter()
+                            .filter_map(|ds| {
+                                recent(loads, ds.seq).map(|raw| (raw, ds.regs[dst] & 0xffff_ffff))
+                            })
+                            .collect();
+                        let distinct_raw = {
+                            let mut v: Vec<u64> = samples.iter().map(|&(r, _)| r).collect();
+                            v.sort_unstable();
+                            v.dedup();
+                            v.len()
+                        };
+                        if distinct_raw < 12 || samples.iter().all(|&(_, d)| d == samples[0].1) {
+                            continue;
+                        }
+                        if let Some(t) = vmpx_relations::transform::recover_and_validate(&samples, 32)
+                            && t.matrix.iter().any(|&row| row != 0)
+                        {
+                            found = Some((site, dst, t));
+                            break 'sites;
+                        }
+                    }
+                }
+                match found {
+                    Some((site, dst, t)) => eprintln!(
+                        "// [transform] decode codec RECOVERED: {:?} (32-bit) = affine_gf2(load @ {site:#x}); permutation+const={} across {} load-sites",
+                        GPR64[dst], t.is_permutation_plus_constant(), by_site.len()
+                    ),
+                    None => eprintln!(
+                        "// [transform] no affine decode found ({} load-sites, {} snapshots)",
+                        by_site.len(),
+                        result.dispatch_snapshots.len()
+                    ),
+                }
+                // M3 (role -> devirt integration): drive the semantic stream-decoder
+                // with the discovered roles + a concrete snapshot from the real run.
+                // The decoder executes each handler's own native code, so from a real
+                // VM-dispatch state it recovers the actual handler sequence --
+                // devirtualization from the autonomously discovered method, no
+                // hand-set roles. Output quality tracks the seed's context fidelity.
+                {
+                    use iced_x86::Register;
+                    use vmpx_vm::{VmSeed, semantic_stream_decode};
+                    let img_lo = image_base;
+                    let img_hi = image_base + bytes.len() as u64;
+                    let vip_reg = m.roles.vip.unwrap_or(Register::RBX);
+                    let vip_i = vmpx_relations::evidence::gpr_index(vip_reg).unwrap_or(3);
+                    if let Some(ds) = result
+                        .dispatch_snapshots
+                        .iter()
+                        .find(|ds| ds.regs[vip_i] >= img_lo && ds.regs[vip_i] < img_hi)
+                    {
+                        let seed = VmSeed {
+                            regs: (0..16).map(|i| (GPR64[i], ds.regs[i])).collect(),
+                            mem: Vec::new(),
+                            dispatch_reg: GPR64[ds.dispatch_reg],
+                            vip_reg,
+                            key_reg: m.roles.handler.unwrap_or(Register::RAX),
+                            vsp_reg: m.roles.vsp.unwrap_or(Register::RSP),
+                        };
+                        let stream = semantic_stream_decode(&input_pe, ds.site, &seed, 256, 200_000);
+                        eprintln!(
+                            "// [m3] semantic stream-decode from dispatch {:#x} (vip={vip_reg:?}): {} handlers recovered",
+                            ds.site,
+                            stream.len()
+                        );
+                        for (i, s) in stream.iter().take(8).enumerate() {
+                            eprintln!(
+                                "// [m3]   handler[{i}] @ {:#x} vip={:#x} vsp={:#x}",
+                                s.handler.0, s.vip, s.vsp
+                            );
+                        }
+                    }
+                }
             }
             match result.observed.branch_targets.first().map(|bt| bt.site_vip) {
             Some(vip) => {

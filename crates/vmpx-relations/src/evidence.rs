@@ -62,6 +62,9 @@ pub struct Trace {
     pub snapshots: Vec<StateSnapshot>,
     /// Observed `(dispatch-site VA, target VA)` edges.
     pub edges: Vec<(u64, u64)>,
+    /// Per-transfer dispatch observations (how each handler target was obtained),
+    /// for dispatch-model classification. Empty when not recorded.
+    pub dispatch: Vec<crate::dispatch::DispatchObservation>,
 }
 
 /// Several runs with varied inputs: identical structure, different data, which

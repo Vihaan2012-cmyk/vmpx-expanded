@@ -22,7 +22,8 @@ use std::rc::Rc;
 use iced_x86::Register;
 
 use crate::cpu::Cpu;
-use crate::emu::{FlowEvent, FlowKind, Hook, HookAction, Interest};
+use crate::emu::{FlowEvent, FlowKind, Hook, HookAction, Interest, MemEvent};
+use crate::memory::Access;
 use crate::memory::Memory;
 use crate::vm_observe::{DispatchAt, VipLoc, VmInstance, VmInstanceSpec};
 
@@ -61,12 +62,19 @@ const MIN_SAMPLES: usize = 64;
 const MAX_STEP: u64 = 0x100;
 const MAX_ENTRIES: usize = 4_096;
 
+/// Caps for image-load capture (decode-point evidence for transform synthesis):
+/// at most this many distinct load-sites, each keeping at most this many values.
+const MAX_LOAD_SITES: usize = 4_096;
+const LOAD_VALUES_CAP: usize = 512;
+
 #[derive(Clone, Copy)]
 struct Sample {
     regs: [u64; 16],
     slots: [u64; SLOTS],
     site: u64,
     win: u64,
+    /// Global event sequence at this dispatch, for aligning with image loads.
+    seq: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -91,6 +99,19 @@ pub struct DispatchSnapshot {
     pub regs: [u64; 16],
     pub site: u64,
     pub dispatch_reg: usize,
+    /// Global event sequence at capture, for aligning with [`ImageLoad`]s.
+    pub seq: u64,
+}
+
+/// One image-region memory read observed during the run, for decode-point
+/// transform synthesis: the instruction that read (`load_ip`), the global event
+/// sequence, and the loaded value. The codec is data-independent, so the
+/// `(value -> decoded register)` relation holds even on a cold/garbage trace.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageLoad {
+    pub load_ip: u64,
+    pub seq: u64,
+    pub value: u64,
 }
 
 /// Raw survey tallies; read through [`Survey::discover`].
@@ -104,6 +125,14 @@ pub struct Survey {
     /// walk cannot recover when the VM's handler table is runtime/stack-relative
     /// (the index is clobbered before the dispatch load). Capped per site.
     edges: HashMap<u64, Vec<u64>>,
+    /// Monotonic event counter, bumped on every captured image load and every
+    /// dispatch sample, so loads and dispatches can be temporally aligned.
+    seq: u64,
+    /// Image-region loads keyed by the reading instruction (decode-point evidence
+    /// for transform synthesis). `None` disables capture.
+    loads: Option<HashMap<u64, Vec<(u64, u64)>>>,
+    /// The image VA range loads must fall in to be captured.
+    image: (u64, u64),
 }
 
 /// One VM found behind a handler-pointer register.
@@ -153,7 +182,31 @@ impl Survey {
             totals: [0; 16],
             samples: vec![Vec::new(); 16],
             overflow: false,
+            seq: 0,
+            loads: None,
+            image: (0, 0),
         }
+    }
+
+    /// Enable decode-point image-load capture over the given VA range.
+    fn enable_load_capture(&mut self, image: (u64, u64)) {
+        self.loads = Some(HashMap::new());
+        self.image = image;
+    }
+
+    /// Captured image loads, flattened: `(load_ip, seq, value)`, when capture was
+    /// enabled.
+    #[must_use]
+    pub fn image_loads(&self) -> Vec<ImageLoad> {
+        let mut out = Vec::new();
+        if let Some(loads) = &self.loads {
+            for (&load_ip, vals) in loads {
+                for &(seq, value) in vals {
+                    out.push(ImageLoad { load_ip, seq, value });
+                }
+            }
+        }
+        out
     }
 
     /// `true` if the site table hit its cap and the run was stopped.
@@ -179,7 +232,12 @@ impl Survey {
         let mut out = Vec::new();
         for (group, samples) in self.samples.iter().enumerate() {
             for s in samples {
-                out.push(DispatchSnapshot { regs: s.regs, site: s.site, dispatch_reg: group });
+                out.push(DispatchSnapshot {
+                    regs: s.regs,
+                    site: s.site,
+                    dispatch_reg: group,
+                    seq: s.seq,
+                });
             }
         }
         out
@@ -341,6 +399,15 @@ impl SurveyHook {
         Self { s: Rc::new(RefCell::new(Survey::new())) }
     }
 
+    /// Like [`Self::new`], but also captures image-region loads over `image` for
+    /// decode-point transform synthesis.
+    #[must_use]
+    pub fn with_load_capture(image: (u64, u64)) -> Self {
+        let mut survey = Survey::new();
+        survey.enable_load_capture(image);
+        Self { s: Rc::new(RefCell::new(survey)) }
+    }
+
     /// Shared handle to the tallies; clone before installing the hook.
     #[must_use]
     pub fn survey(&self) -> Rc<RefCell<Survey>> {
@@ -350,7 +417,39 @@ impl SurveyHook {
 
 impl Hook for SurveyHook {
     fn interest(&self) -> Interest {
-        Interest { flow_all: true, ..Interest::NONE }
+        let read_all = self.s.borrow().loads.is_some();
+        Interest { flow_all: true, read_all, ..Interest::NONE }
+    }
+
+    fn on_mem(&mut self, ev: &MemEvent, cpu: &mut Cpu, mem: &mut Memory) -> HookAction {
+        // Decode-point evidence: record image-region reads (keyed by the reading
+        // instruction) so transform synthesis can recover the VIP-indexed decode
+        // codec, which is data-independent and so recoverable even cold.
+        if ev.access != Access::Read || !matches!(ev.size, 1 | 2 | 4 | 8) {
+            return HookAction::Continue;
+        }
+        let s = &mut *self.s.borrow_mut();
+        let (lo, hi) = s.image;
+        if ev.addr < lo || ev.addr >= hi {
+            return HookAction::Continue;
+        }
+        // Read events carry `value: None`; read the value directly (a load does not
+        // mutate memory, so this is the value the instruction sees).
+        let Ok(value) = mem.read_uint(ev.addr, ev.size as usize) else {
+            return HookAction::Continue;
+        };
+        let seq = s.seq;
+        s.seq += 1;
+        let ip = cpu.rip;
+        let Some(loads) = &mut s.loads else { return HookAction::Continue };
+        if loads.len() >= MAX_LOAD_SITES && !loads.contains_key(&ip) {
+            return HookAction::Continue;
+        }
+        let vals = loads.entry(ip).or_default();
+        if vals.len() < LOAD_VALUES_CAP {
+            vals.push((seq, value));
+        }
+        HookAction::Continue
     }
 
     fn on_flow(&mut self, ev: &FlowEvent, cpu: &mut Cpu, mem: &mut Memory) -> HookAction {
@@ -383,7 +482,9 @@ impl Hook for SurveyHook {
             for (i, v) in slots.iter_mut().enumerate() {
                 *v = mem.read_uint(sp.wrapping_add(8 * i as u64), 8).unwrap_or(0);
             }
-            s.samples[r].push(Sample { regs, slots, site: entry, win: n / WINDOW });
+            let seq = s.seq;
+            s.seq += 1;
+            s.samples[r].push(Sample { regs, slots, site: entry, win: n / WINDOW, seq });
         }
         HookAction::Continue
     }

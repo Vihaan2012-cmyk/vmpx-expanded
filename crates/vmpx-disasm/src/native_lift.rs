@@ -509,6 +509,9 @@ struct StoreRec<E> {
     write: MemoryWrite<E>,
     /// The stored value may be derived from `rsp`.
     derived: bool,
+    /// A bulk write of symbolic length (`rep stos`/`movs`): it may cover any
+    /// address, so a later load reaching it cannot be proven disjoint.
+    region: bool,
 }
 
 enum Rel {
@@ -517,6 +520,18 @@ enum Rel {
     /// The load lies wholly inside the store, `shift` bytes above its start.
     Within(i64),
     Unknown,
+}
+
+/// The family of a string instruction, independent of element width.
+#[derive(Clone, Copy)]
+enum StrKind {
+    Stos,
+    Movs,
+    Lods,
+    Scas,
+    Cmps,
+    Ins,
+    Outs,
 }
 
 fn relate<E: Eq>(a: &MemKey<E>, aw: Width, b: &MemKey<E>, bw: Width) -> Rel {
@@ -609,8 +624,18 @@ struct Lifter<'a, A: Algebra> {
     flags: BTreeMap<Flag, FlagState<A::Expr>>,
     stores: Vec<StoreRec<A::Expr>>,
     reads: Vec<MemoryRead<A::Expr>>,
-    /// `Some(k)` while `regs[rsp] == rsp_in + k`.
+    /// `Some(k)` while `regs[rsp] == stack_base + k`.
     rsp_off: Option<i64>,
+    /// The base `rsp_off` is measured from. Starts at the block-entry `rsp_in`;
+    /// a `mov rsp, reg` / `lea rsp, [reg+d]` from an untracked register rebases it
+    /// to that register's value, so a frame torn down through a saved pointer in a
+    /// later block still tracks (`rsp` then literally equals `reg+d`).
+    stack_base: A::Expr,
+    /// `Some(k)` while `regs[gpr] == rsp_in + k` for a non-rsp GPR used as a
+    /// frame pointer (`mov rbp, rsp` / `lea rbp, [rsp+k]`). Lets the epilogue
+    /// restore `rsp` through the frame pointer and makes `[rbp±N]` locals real
+    /// frame slots. Any other write to the register clears its entry.
+    frame_off: [Option<i64>; 16],
     options: LiftOptions,
     used_assumption: bool,
     deferred: Vec<DeferredAlias<A::Expr>>,
@@ -653,6 +678,8 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             stores: Vec::new(),
             reads: Vec::new(),
             rsp_off: Some(0),
+            stack_base: alg.input(Width::W64, &Gpr::Rsp.input_name()),
+            frame_off: [None; 16],
             options,
             used_assumption: false,
             deferred: Vec::new(),
@@ -746,6 +773,15 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 .alg
                 .intrinsic(Width::W16, &format!("segment_selector_{reg:?}"), Vec::new()));
         }
+        // Control/debug registers (`mov rax, cr8` etc.) hold unknown-but-
+        // deterministic system state we do not model. An opaque 64-bit term lets
+        // kernel code lift instead of refusing the block; two reads of the same
+        // register are the same term.
+        if reg.is_cr() || reg.is_dr() || reg.is_tr() {
+            return Ok(self
+                .alg
+                .intrinsic(Width::W64, &format!("sysreg_{reg:?}"), Vec::new()));
+        }
         let (gpr, width, high) = gpr_info(reg)?;
         let full = self.regs[gpr as usize].clone();
         if high {
@@ -756,6 +792,11 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     fn write_reg(&mut self, reg: Register, value: A::Expr) -> R<()> {
+        // A write to a control/debug/task register changes no modeled GPR or
+        // memory value, so it lifts as a sink rather than refusing the block.
+        if reg.is_cr() || reg.is_dr() || reg.is_tr() {
+            return Ok(());
+        }
         let (gpr, width, high) = gpr_info(reg)?;
         if self.alg.width(&value) != width {
             return Err(Reason::Algebra(format!(
@@ -784,12 +825,21 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         if gpr == Gpr::Rsp {
             self.rsp_off = None;
         }
+        // Any generic write to a frame-pointer register drops its tracked
+        // offset; a recognised frame idiom re-establishes it afterwards.
+        self.frame_off[gpr as usize] = None;
         Ok(())
     }
 
     fn operand_width(inst: &Instruction, index: u32) -> R<Width> {
         match inst.op_kind(index) {
-            OpKind::Register => Ok(gpr_info(inst.op_register(index))?.1),
+            OpKind::Register => {
+                let reg = inst.op_register(index);
+                if reg.is_cr() || reg.is_dr() || reg.is_tr() {
+                    return Ok(Width::W64);
+                }
+                Ok(gpr_info(reg)?.1)
+            }
             OpKind::Memory => {
                 let size = inst.memory_size().size();
                 Width::from_bytes(size).map_or_else(
@@ -821,10 +871,11 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             base if base.is_gpr64() => {
                 sym = Some(self.read_reg(base)?);
                 clean &= !self.derived_reg(base);
-                if base == Register::RSP
-                    && let Some(off) = self.rsp_off
-                {
-                    sym = Some(self.rsp_entry());
+                // A base tracked as `rsp_in + k` (rsp itself, or a frame
+                // pointer such as rbp) resolves to an entry-relative frame
+                // slot, so locals spilled to `[rbp-N]` forward like `[rsp+N]`.
+                if let Some(off) = self.reg_frame_off(base) {
+                    sym = Some(self.stack_base.clone());
                     disp = disp.wrapping_add(off);
                     frame = inst.memory_index() == Register::None;
                 }
@@ -895,17 +946,13 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         gpr_info(reg).is_ok_and(|(gpr, ..)| gpr == Gpr::Rsp || self.tainted[gpr as usize])
     }
 
-    fn rsp_entry(&self) -> A::Expr {
-        self.alg.input(Width::W64, &Gpr::Rsp.input_name())
-    }
-
     fn tracked_rsp(&self) -> R<i64> {
         self.rsp_off
             .map_or_else(|| unsupported("rsp is not entry rsp plus a constant"), Ok)
     }
 
     fn stack_slot(&self, off: i64) -> R<(A::Expr, MemKey<A::Expr>)> {
-        let base = self.rsp_entry();
+        let base = self.stack_base.clone();
         let address = if off == 0 {
             base.clone()
         } else {
@@ -928,7 +975,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     fn set_rsp(&mut self, off: i64) -> R<()> {
-        let base = self.rsp_entry();
+        let base = self.stack_base.clone();
         self.regs[Gpr::Rsp as usize] = if off == 0 {
             base
         } else {
@@ -937,6 +984,72 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         self.rsp_off = Some(off);
         self.written.insert(Gpr::Rsp);
         Ok(())
+    }
+
+    /// The offset `k` such that `reg == rsp_in + k`, if currently tracked.
+    fn reg_frame_off(&self, reg: Register) -> Option<i64> {
+        let gpr = gpr_info(reg).ok()?.0;
+        if gpr == Gpr::Rsp {
+            self.rsp_off
+        } else {
+            self.frame_off[gpr as usize]
+        }
+    }
+
+    /// Record `reg == rsp_in + off` (or clear it with `None`). `rsp` routes to
+    /// [`Self::set_rsp`] so its symbolic value stays in step with the offset.
+    fn set_reg_frame_off(&mut self, reg: Register, off: Option<i64>) -> R<()> {
+        let gpr = gpr_info(reg).ok().map(|i| i.0);
+        match (gpr, off) {
+            (Some(Gpr::Rsp), Some(o)) => self.set_rsp(o)?,
+            (Some(Gpr::Rsp), None) => self.rsp_off = None,
+            (Some(g), v) => self.frame_off[g as usize] = v,
+            (None, _) => {}
+        }
+        Ok(())
+    }
+
+    /// After a `mov`/`lea`/`add`/`sub` with register destination, propagate
+    /// frame-pointer tracking: a value copied from a tracked register, or a
+    /// tracked register adjusted by a constant, stays `rsp_in + k`.
+    fn track_frame_reg(&mut self, inst: &Instruction, mnemonic: Mnemonic) -> R<()> {
+        if inst.op_kind(0) != OpKind::Register {
+            return Ok(());
+        }
+        let dst = inst.op_register(0);
+        if !dst.is_gpr64() {
+            return Ok(());
+        }
+        // The source base register and the constant added to it.
+        let (src, disp) = match mnemonic {
+            Mnemonic::Mov if inst.op_kind(1) == OpKind::Register => (inst.op_register(1), 0i64),
+            Mnemonic::Lea
+                if inst.op_kind(1) == OpKind::Memory
+                    && inst.memory_index() == Register::None
+                    && inst.memory_base().is_gpr64() =>
+            {
+                (inst.memory_base(), inst.memory_displacement64().cast_signed())
+            }
+            _ => return Ok(()),
+        };
+        // Source already tracked (`rsp_in + k`): the destination stays tracked.
+        if let Some(off) = self.reg_frame_off(src).and_then(|o| o.checked_add(disp)) {
+            return self.set_reg_frame_off(dst, Some(off));
+        }
+        // rsp set from an UNTRACKED register: rebase the stack onto that
+        // register's value. `rsp` now literally equals `src + disp`, so stack
+        // slots are `src + disp + off` -- a frame torn down through a saved
+        // pointer (`lea rsp, [rbp+8]`) in a block that did not itself set the
+        // pointer still tracks. Sound: it is exactly what rsp holds.
+        if dst == Register::RSP
+            && let Ok((g, ..)) = gpr_info(src)
+            && g != Gpr::Rsp
+        {
+            self.stack_base = self.regs[g as usize].clone();
+            self.rsp_off = Some(disp);
+            return Ok(());
+        }
+        self.set_reg_frame_off(dst, None)
     }
 
     fn stack_width(inst: &Instruction, push: bool) -> R<Width> {
@@ -961,6 +1074,23 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let mut deferred: Vec<DeferredAlias<A::Expr>> = Vec::new();
         let mut forwarded: Option<(A::Expr, Rel, bool)> = None;
         for store in self.stores.iter().rev() {
+            // A bulk region write of symbolic length may cover this load; once
+            // reached (no newer store satisfied it) the value is unprovable.
+            if store.region {
+                if self.options.opaque_unprovable_load {
+                    return Ok(self.alg.intrinsic(
+                        width,
+                        "unmodeled_aliased_load",
+                        vec![self.k(Width::W64, self.current_ip)],
+                    ));
+                }
+                if self.options.plain_unprovable_load {
+                    return Ok(self.alg.load(width, address));
+                }
+                return Err(Reason::Aliasing(
+                    "load may alias a bulk region write".into(),
+                ));
+            }
             let rel = match relate(key, width, &store.key, store.write.width) {
                 Rel::Unknown
                     if assume && frame_vs_clean(key, width, &store.key, store.write.width) =>
@@ -1205,12 +1335,251 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         self.stores.push(StoreRec {
             key,
             derived,
+            region: false,
             write: MemoryWrite {
                 address,
                 value,
                 width,
             },
         });
+    }
+
+    /// Record a bulk write of symbolic length (`rep stos`/`movs`): a barrier that
+    /// makes any later overlapping load unprovable, so stale stores under it never
+    /// forward. Sound over-approximation of a region whose extent we do not track.
+    fn clobber_region(&mut self, address: A::Expr, key: MemKey<A::Expr>) {
+        let derived = self.inst_derived;
+        let value = self
+            .alg
+            .intrinsic(Width::W8, "bulk_region_write", vec![self.k(Width::W64, self.current_ip)]);
+        self.stores.push(StoreRec {
+            key,
+            derived,
+            region: true,
+            write: MemoryWrite {
+                address,
+                value,
+                width: Width::W8,
+            },
+        });
+    }
+
+    /// Branch-free select: `cond` (an 8-bit 0/1) picks `if_true`, else `if_false`.
+    /// Folds when `cond` is constant; otherwise the `xor`/`and`/`neg` mask idiom.
+    fn select(
+        &self,
+        cond: A::Expr,
+        if_true: A::Expr,
+        if_false: A::Expr,
+        width: Width,
+    ) -> R<A::Expr> {
+        if let Some(taken) = self.alg.as_const(&cond) {
+            return Ok(if taken & 1 == 1 { if_true } else { if_false });
+        }
+        let wide = self.resize(Resize::ZeroExtend, width, cond)?;
+        let mask = self.un(UnOp::Neg, wide)?;
+        let diff = self.bin(BinOp::Xor, if_false.clone(), if_true)?;
+        let picked = self.bin(BinOp::And, diff, mask)?;
+        self.bin(BinOp::Xor, if_false, picked)
+    }
+
+    /// Address + alias key for an implicit pointer register (`[rdi]`/`[rsi]` in
+    /// string ops), tracking a frame-pointer base as an entry-relative slot.
+    fn reg_pointer(&self, reg: Register) -> R<(A::Expr, MemKey<A::Expr>)> {
+        if let Some(off) = self.reg_frame_off(reg) {
+            return self.stack_slot(off);
+        }
+        let base = self.read_reg(reg)?;
+        let clean = !self.derived_reg(reg);
+        Ok((
+            base.clone(),
+            MemKey {
+                sym: Some(base),
+                disp: 0,
+                frame: false,
+                clean,
+                arg_in: false,
+            },
+        ))
+    }
+
+    /// All string ops (`stos`/`movs`/`lods`/`scas`/`cmps`/`ins`/`outs`), with or
+    /// without a `rep`/`repe`/`repne` prefix. DF is assumed 0 (forward) — the ABI
+    /// guarantee for compiler-emitted string ops. A *counted* rep (stos/movs/
+    /// lods/ins/outs) runs exactly rcx times: writes become sound region
+    /// clobbers and registers advance by `rcx*size`. A *conditional* rep
+    /// (repe/repne scas/cmps) stops on a data value, so its pointers, rcx and
+    /// flags become opaque. Port I/O (`ins`/`outs`) is a primitive: the value is
+    /// opaque and the output is a sink.
+    fn exec_string(&mut self, inst: &Instruction) -> R<()> {
+        use StrKind::{Cmps, Ins, Lods, Movs, Outs, Scas, Stos};
+        let mnem = inst.mnemonic();
+        let (kind, size) = match mnem {
+            Mnemonic::Stosb => (Stos, 1u64),
+            Mnemonic::Stosw => (Stos, 2),
+            Mnemonic::Stosd => (Stos, 4),
+            Mnemonic::Stosq => (Stos, 8),
+            Mnemonic::Movsb => (Movs, 1),
+            Mnemonic::Movsw => (Movs, 2),
+            Mnemonic::Movsd => (Movs, 4),
+            Mnemonic::Movsq => (Movs, 8),
+            Mnemonic::Lodsb => (Lods, 1),
+            Mnemonic::Lodsw => (Lods, 2),
+            Mnemonic::Lodsd => (Lods, 4),
+            Mnemonic::Lodsq => (Lods, 8),
+            Mnemonic::Scasb => (Scas, 1),
+            Mnemonic::Scasw => (Scas, 2),
+            Mnemonic::Scasd => (Scas, 4),
+            Mnemonic::Scasq => (Scas, 8),
+            Mnemonic::Cmpsb => (Cmps, 1),
+            Mnemonic::Cmpsw => (Cmps, 2),
+            Mnemonic::Cmpsd => (Cmps, 4),
+            Mnemonic::Cmpsq => (Cmps, 8),
+            Mnemonic::Insb => (Ins, 1),
+            Mnemonic::Insw => (Ins, 2),
+            Mnemonic::Insd => (Ins, 4),
+            Mnemonic::Outsb => (Outs, 1),
+            Mnemonic::Outsw => (Outs, 2),
+            Mnemonic::Outsd => (Outs, 4),
+            _ => return unsupported(format!("string op {mnem:?}")),
+        };
+        let width = Width::from_bytes(size as usize)
+            .map_or_else(|| unsupported("string element width"), Ok)?;
+        let rep = inst.has_rep_prefix() || inst.has_repe_prefix() || inst.has_repne_prefix();
+        let acc = match width {
+            Width::W8 => Register::AL,
+            Width::W16 => Register::AX,
+            Width::W32 => Register::EAX,
+            Width::W64 => Register::RAX,
+        };
+        // A rep scas/cmps stops on a compare, so its post-state is data-dependent.
+        let conditional = rep && matches!(kind, Scas | Cmps);
+
+        // Memory effects and flags (per single element; rep writes clobber regions).
+        match kind {
+            Stos => {
+                let (di, dik) = self.reg_pointer(Register::RDI)?;
+                if rep {
+                    self.clobber_region(di, dik);
+                } else {
+                    let v = self.read_reg(acc)?;
+                    self.store_at(di, dik, v);
+                }
+            }
+            Movs => {
+                let (si, sik) = self.reg_pointer(Register::RSI)?;
+                let (di, dik) = self.reg_pointer(Register::RDI)?;
+                if rep {
+                    self.clobber_region(di, dik);
+                } else {
+                    let v = self.load_at(si, &sik, width)?;
+                    self.store_at(di, dik, v);
+                }
+            }
+            Lods => {
+                let (si, sik) = self.reg_pointer(Register::RSI)?;
+                let v = if rep {
+                    self.opaque(width, "rep_lods")
+                } else {
+                    self.load_at(si, &sik, width)?
+                };
+                self.write_reg(acc, v)?;
+            }
+            Ins => {
+                // Value read from an I/O port (a primitive); write to [rdi].
+                let (di, dik) = self.reg_pointer(Register::RDI)?;
+                if rep {
+                    self.clobber_region(di, dik);
+                } else {
+                    let v = self.opaque(width, "port_in");
+                    self.store_at(di, dik, v);
+                }
+            }
+            Outs => {
+                // Read [rsi]; write to an I/O port (a sink -- no modeled effect).
+                if !rep {
+                    let (si, sik) = self.reg_pointer(Register::RSI)?;
+                    let _ = self.load_at(si, &sik, width)?;
+                }
+            }
+            Scas => {
+                let (di, dik) = self.reg_pointer(Register::RDI)?;
+                if conditional {
+                    let _ = self.load_at(di, &dik, width)?;
+                    self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+                } else {
+                    let a = self.read_reg(acc)?;
+                    let b = self.load_at(di, &dik, width)?;
+                    let diff = self.bin(BinOp::Sub, a.clone(), b.clone())?;
+                    self.set_flags(Arith::Sub, &a, &b, &diff, false);
+                }
+            }
+            Cmps => {
+                let (si, sik) = self.reg_pointer(Register::RSI)?;
+                let (di, dik) = self.reg_pointer(Register::RDI)?;
+                let a = self.load_at(si, &sik, width)?;
+                let b = self.load_at(di, &dik, width)?;
+                if conditional {
+                    self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+                } else {
+                    let diff = self.bin(BinOp::Sub, a.clone(), b.clone())?;
+                    self.set_flags(Arith::Sub, &a, &b, &diff, false);
+                }
+            }
+        }
+
+        // Register post-state. rsi is advanced by lods/movs/cmps/outs; rdi by
+        // stos/movs/scas/cmps/ins.
+        let uses_si = matches!(kind, Movs | Lods | Cmps | Outs);
+        let uses_di = matches!(kind, Stos | Movs | Scas | Cmps | Ins);
+        let size_k = self.k(Width::W64, size);
+        if conditional {
+            // Data-dependent stop: pointers, rcx and flags are not statically known.
+            if uses_si {
+                let v = self.opaque(Width::W64, "rep_str_rsi");
+                self.write_reg(Register::RSI, v)?;
+            }
+            if uses_di {
+                let v = self.opaque(Width::W64, "rep_str_rdi");
+                self.write_reg(Register::RDI, v)?;
+            }
+            let v = self.opaque(Width::W64, "rep_str_rcx");
+            self.write_reg(Register::RCX, v)?;
+        } else {
+            if uses_si {
+                self.advance_ptr(Register::RSI, rep, &size_k)?;
+            }
+            if uses_di {
+                self.advance_ptr(Register::RDI, rep, &size_k)?;
+            }
+            if rep {
+                self.write_reg(Register::RCX, self.k(Width::W64, 0))?;
+            }
+        }
+        if rep {
+            self.used_assumption = true; // DF=0 assumed
+        }
+        Ok(())
+    }
+
+    /// An opaque value keyed to the current instruction site (stable across a
+    /// recovered/recompiled pair, distinct between sites).
+    fn opaque(&self, width: Width, tag: &str) -> A::Expr {
+        self.alg
+            .intrinsic(width, tag, vec![self.k(Width::W64, self.current_ip)])
+    }
+
+    /// Advance a string pointer forward: by `rcx * size` for a `rep`, else `size`.
+    fn advance_ptr(&mut self, reg: Register, rep: bool, size_k: &A::Expr) -> R<()> {
+        let base = self.read_reg(reg)?;
+        let delta = if rep {
+            let rcx = self.read_reg(Register::RCX)?;
+            self.bin(BinOp::Mul, rcx, size_k.clone())?
+        } else {
+            size_k.clone()
+        };
+        let next = self.bin(BinOp::Add, base, delta)?;
+        self.write_reg(reg, next)
     }
 
     fn read_operand(&mut self, inst: &Instruction, index: u32, width: Width) -> R<A::Expr> {
@@ -1494,15 +1863,21 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     fn exec(&mut self, inst: &Instruction) -> R<()> {
-        if inst.has_lock_prefix() || inst.has_rep_prefix() || inst.has_repne_prefix() {
-            return unsupported("lock/rep prefix");
-        }
+        // A `lock` prefix only guarantees atomicity; the data effect equals the
+        // unprefixed read-modify-write in this straight-line lift, so lift the
+        // base operation. `rep`/`repne` are handled in the string-op arms below;
+        // any other prefixed form still falls through to its base arm or the
+        // default refusal.
         let mnemonic = inst.mnemonic();
         if self.options.assume_stack_disjoint {
             self.inst_derived = self.reads_derived(inst, mnemonic);
         }
         self.current_ip = inst.ip();
-        {
+        // String ops (`stos`/`movs`, with or without `rep`) are dispatched here
+        // because iced shares `Movsd` with the SSE scalar form; the string-ness
+        // check disambiguates before the mnemonic match.
+        if inst.is_string_instruction() {
+            return self.exec_string(inst);
         }
         match mnemonic {
             Mnemonic::Nop => Ok(()),
@@ -1517,17 +1892,21 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 );
                 self.write_reg(Register::AH, value)
             }
-            // DF is not modeled, and neither is any instruction that reads it:
-            // no string operation (`movs`/`stos`/`lods`/`scas`/`cmps`) has an
-            // arm here, so none can observe the direction flag. Setting or
-            // clearing it is therefore a no-op on the modeled state. Modeling
-            // any string operation later must add DF to `Flag` first.
-            Mnemonic::Cld | Mnemonic::Std => Ok(()),
+            // DF is not modeled; `exec_string` assumes DF=0 (the ABI default for
+            // compiler-emitted string ops) and flags the block as assumption-using.
+            // `cld` is therefore a no-op; `std` (backward) is refused rather than
+            // silently mis-advancing a pointer under the DF=0 assumption.
+            Mnemonic::Cld => Ok(()),
+            Mnemonic::Std => unsupported("std: backward string direction not modeled"),
             Mnemonic::Mov => {
                 Self::expect_ops(inst, 2)?;
                 let width = Self::operand_width(inst, 0)?;
                 let value = self.read_operand(inst, 1, width)?;
-                self.write_operand(inst, 0, value)
+                self.write_operand(inst, 0, value)?;
+                if width == Width::W64 {
+                    self.track_frame_reg(inst, Mnemonic::Mov)?;
+                }
+                Ok(())
             }
             Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
                 Self::expect_ops(inst, 2)?;
@@ -1553,7 +1932,11 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 let dst = Self::operand_width(inst, 0)?;
                 let (address, _) = self.mem_address(inst, false)?;
                 let value = self.resize(Resize::Truncate, dst, address)?;
-                self.write_operand(inst, 0, value)
+                self.write_operand(inst, 0, value)?;
+                if dst == Width::W64 {
+                    self.track_frame_reg(inst, Mnemonic::Lea)?;
+                }
+                Ok(())
             }
             Mnemonic::Add
             | Mnemonic::Sub
@@ -1683,6 +2066,21 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                     .map_or_else(|| unsupported("rsp offset overflow"), Ok)?;
                 self.set_rsp(new)?;
                 self.write_operand(inst, 0, value)
+            }
+            // `leave` == `mov rsp, rbp; pop rbp`. Restoring rsp needs the frame
+            // pointer to be tracked; the pop then reads the saved rbp.
+            Mnemonic::Leave => {
+                let off = self
+                    .reg_frame_off(Register::RBP)
+                    .map_or_else(|| unsupported("leave: rbp is not a tracked frame pointer"), Ok)?;
+                self.set_rsp(off)?;
+                let (address, key) = self.stack_slot(off)?;
+                let value = self.load_at(address, &key, Width::W64)?;
+                let new = off
+                    .checked_add(8)
+                    .map_or_else(|| unsupported("rsp offset overflow"), Ok)?;
+                self.set_rsp(new)?;
+                self.write_reg(Register::RBP, value)
             }
             m if Self::is_cmov(m) => {
                 Self::expect_ops(inst, 2)?;
@@ -1881,6 +2279,75 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                     self.write_operand(inst, 0, sum)
                 }
             }
+            // cmpxchg DEST, SRC: compare the accumulator with DEST; equal ->
+            // DEST=SRC, else accumulator=DEST. Flags set as (acc - DEST). Modeled
+            // branch-free with `select` on ZF.
+            Mnemonic::Cmpxchg => {
+                Self::expect_ops(inst, 2)?;
+                let width = Self::operand_width(inst, 0)?;
+                let acc_reg = match width {
+                    Width::W8 => Register::AL,
+                    Width::W16 => Register::AX,
+                    Width::W32 => Register::EAX,
+                    Width::W64 => Register::RAX,
+                };
+                let temp = self.read_operand(inst, 0, width)?;
+                let acc = self.read_reg(acc_reg)?;
+                let src = self.read_operand(inst, 1, width)?;
+                let diff = self.bin(BinOp::Sub, acc.clone(), temp.clone())?;
+                self.set_flags(Arith::Sub, &acc, &temp, &diff, false);
+                let eq = self.flag_value(Flag::Zf)?;
+                let new_dst = self.select(eq.clone(), src, temp.clone(), width)?;
+                let new_acc = self.select(eq, acc, temp, width)?;
+                // Memory dest: its address uses pre-write registers, so store it
+                // first. Register dest: write the accumulator first so a dest that
+                // IS the accumulator ends with the destination value.
+                if inst.op_kind(0) == OpKind::Memory {
+                    self.write_operand(inst, 0, new_dst)?;
+                    self.write_reg(acc_reg, new_acc)
+                } else {
+                    self.write_reg(acc_reg, new_acc)?;
+                    self.write_operand(inst, 0, new_dst)
+                }
+            }
+            // cmpxchg16b [m]: compare rdx:rax with the 128-bit [m]; equal ->
+            // [m]=rcx:rbx, else rdx:rax=[m]. Modeled as two 64-bit halves.
+            Mnemonic::Cmpxchg16b => {
+                Self::expect_ops(inst, 1)?;
+                if inst.op_kind(0) != OpKind::Memory {
+                    return unsupported("cmpxchg16b non-memory operand");
+                }
+                let (addr, key) = self.mem_address(inst, true)?;
+                let lo = self.load_at(addr.clone(), &key, Width::W64)?;
+                let hi_addr = self.bin(BinOp::Add, addr.clone(), self.k(Width::W64, 8))?;
+                let hi_key = MemKey {
+                    sym: key.sym.clone(),
+                    disp: key.disp.wrapping_add(8),
+                    frame: key.frame,
+                    clean: key.clean,
+                    arg_in: false,
+                };
+                let hi = self.load_at(hi_addr.clone(), &hi_key, Width::W64)?;
+                let (rax, rdx) = (self.read_reg(Register::RAX)?, self.read_reg(Register::RDX)?);
+                let (rbx, rcx) = (self.read_reg(Register::RBX)?, self.read_reg(Register::RCX)?);
+                // eq = (lo == rax) & (hi == rdx)
+                let xlo = self.bin(BinOp::Xor, lo.clone(), rax.clone())?;
+                let xhi = self.bin(BinOp::Xor, hi.clone(), rdx.clone())?;
+                let zlo = self.alg.intrinsic(Width::W8, "zf", vec![xlo]);
+                let zhi = self.alg.intrinsic(Width::W8, "zf", vec![xhi]);
+                let eq = self.bin(BinOp::And, zlo, zhi)?;
+                let new_lo = self.select(eq.clone(), rbx, lo.clone(), Width::W64)?;
+                let new_hi = self.select(eq.clone(), rcx, hi.clone(), Width::W64)?;
+                let new_rax = self.select(eq.clone(), rax, lo, Width::W64)?;
+                let new_rdx = self.select(eq.clone(), rdx, hi, Width::W64)?;
+                self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
+                self.set_flag(Flag::Zf, eq);
+                // Memory first (address from pre-write registers), then the regs.
+                self.store_at(addr, key, new_lo);
+                self.store_at(hi_addr, hi_key, new_hi);
+                self.write_reg(Register::RAX, new_rax)?;
+                self.write_reg(Register::RDX, new_rdx)
+            }
             Mnemonic::Stc | Mnemonic::Clc | Mnemonic::Cmc => {
                 Self::expect_ops(inst, 0)?;
                 let cf = match mnemonic {
@@ -2040,8 +2507,43 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     fn exec_bit_test(&mut self, inst: &Instruction, mnemonic: Mnemonic) -> R<()> {
         Self::expect_ops(inst, 2)?;
         let width = Self::operand_width(inst, 0)?;
+        // `bt{,s,r,c} [mem], reg`: the register bit offset is NOT masked to the
+        // operand -- it selects a byte at `base + (offset sar 3)` and a bit
+        // `offset & 7` within it. Model that byte directly.
         if inst.op_kind(0) == OpKind::Memory && inst.op_kind(1) == OpKind::Register {
-            return unsupported("bit offset in a register addresses beyond the memory operand");
+            let (base, _) = self.mem_address(inst, true)?;
+            let raw = self.read_operand(inst, 1, width)?;
+            let byte_off = self.bin(BinOp::Sar, raw.clone(), self.k(width, 3))?;
+            let byte_off = self.resize(Resize::SignExtend, Width::W64, byte_off)?;
+            let addr = self.bin(BinOp::Add, base, byte_off)?;
+            let bit = self.bin(BinOp::And, raw, self.k(width, 7))?;
+            let bit = self.resize(Resize::Truncate, Width::W8, bit)?;
+            let key = MemKey {
+                sym: Some(addr.clone()),
+                disp: 0,
+                frame: false,
+                clean: false,
+                arg_in: false,
+            };
+            let byte = self.load_at(addr.clone(), &key, Width::W8)?;
+            let shifted = self.bin(BinOp::Shr, byte.clone(), bit.clone())?;
+            let carry = self.bin(BinOp::And, shifted, self.k(Width::W8, 1))?;
+            self.clobber(&[Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
+            self.set_flag(Flag::Cf, carry);
+            if mnemonic == Mnemonic::Bt {
+                return Ok(());
+            }
+            let mask = self.bin(BinOp::Shl, self.k(Width::W8, 1), bit)?;
+            let new = match mnemonic {
+                Mnemonic::Bts => self.bin(BinOp::Or, byte, mask)?,
+                Mnemonic::Btr => {
+                    let inv = self.un(UnOp::Not, mask)?;
+                    self.bin(BinOp::And, byte, inv)?
+                }
+                _ => self.bin(BinOp::Xor, byte, mask)?,
+            };
+            self.store_at(addr, key, new);
+            return Ok(());
         }
         let value = self.read_operand(inst, 0, width)?;
         let raw = self.read_operand(inst, 1, width)?;

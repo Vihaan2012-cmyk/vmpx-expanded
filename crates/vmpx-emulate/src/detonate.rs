@@ -146,6 +146,10 @@ pub struct DetonateOptions {
     /// packer init's `VirtualProtect` RWX of its own sections) can write into
     /// `.vmp2` without faulting. Unsound for faithful execution; trace-only.
     pub writable_image: bool,
+    /// Capture image-region loads during the survey run (decode-point evidence for
+    /// transform synthesis). Adds a per-read hook, so only enable on a bounded
+    /// directed run. Requires `vm_discover`.
+    pub capture_image_loads: bool,
 }
 
 /// Bounds for the in-model plugin lifecycle (all offline, step-capped).
@@ -195,6 +199,7 @@ impl Default for DetonateOptions {
             entry_override: None,
             seed_regions: Vec::new(),
             writable_image: false,
+            capture_image_loads: false,
         }
     }
 }
@@ -288,6 +293,9 @@ pub struct DetonationResult {
     /// group), when `opts.vm_discover` was set. Concrete evidence for relational
     /// role discovery (VIP/VSP/handler).
     pub dispatch_snapshots: Vec<DispatchSnapshot>,
+    /// Image-region loads `(load_ip, seq, value)`, when `opts.capture_image_loads`
+    /// was set. Decode-point evidence for transform synthesis.
+    pub image_loads: Vec<crate::vm_discover::ImageLoad>,
     /// Import-slot fills observed in `opts.iat_region`, mapped to `module!name`
     /// only on an exact known-address match.
     pub iat_fill: IatFill,
@@ -447,7 +455,14 @@ pub fn detonate(pe: &PeImage, opts: &DetonateOptions) -> Result<DetonationResult
         return detonate_with(pe, opts, None);
     }
     // Survey run: watch every threaded indirect transfer, no dump.
-    let survey_hook = SurveyHook::new();
+    let report = pe.report();
+    let base = report.optional.image_base.0;
+    let image = (base, base + u64::from(report.optional.size_of_image));
+    let survey_hook = if opts.capture_image_loads {
+        SurveyHook::with_load_capture(image)
+    } else {
+        SurveyHook::new()
+    };
     let survey = survey_hook.survey();
     let survey_opts = DetonateOptions {
         dump: false,
@@ -457,9 +472,6 @@ pub fn detonate(pe: &PeImage, opts: &DetonateOptions) -> Result<DetonationResult
         ..opts.clone()
     };
     detonate_with(pe, &survey_opts, Some(Box::new(survey_hook)))?;
-    let report = pe.report();
-    let base = report.optional.image_base.0;
-    let image = (base, base + u64::from(report.optional.size_of_image));
     let found = survey.borrow().discover(image);
     let vm_instances = found
         .iter()
@@ -476,6 +488,7 @@ pub fn detonate(pe: &PeImage, opts: &DetonateOptions) -> Result<DetonationResult
         .map(|(k, v)| (*k, v.clone()))
         .collect();
     res.dispatch_snapshots = survey.borrow().snapshots();
+    res.image_loads = survey.borrow().image_loads();
     Ok(res)
 }
 
@@ -950,6 +963,7 @@ pub fn detonate_with(
         discovered: Vec::new(),
         dispatch_edges: BTreeMap::new(),
         dispatch_snapshots: Vec::new(),
+        image_loads: Vec::new(),
         iat_fill,
         iat_discovered,
         lifecycle,

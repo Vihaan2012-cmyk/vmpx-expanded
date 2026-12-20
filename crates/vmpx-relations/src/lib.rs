@@ -14,21 +14,28 @@
 //! the hand-coded `pick_vip` / `detect_vsp_register` / handler recovery.
 
 pub mod detectors;
+pub mod dispatch;
 pub mod evidence;
 pub mod inputs;
 pub mod relation;
 pub mod role;
+pub mod transform;
 
 use detectors::{FeedsIndirectBranch, Monotonic, TracksStackPointer};
+use dispatch::DispatchModel;
 use evidence::Evidence;
 use relation::{Detector, Relation};
 use role::RoleAssignment;
 
-/// The output of a discovery run (M0: roles + the relations that justify them).
+/// The output of a discovery run: the register roles and the relations that
+/// justify them (M0), plus the classified dispatch mechanism (M2).
 #[derive(Clone, Debug, Default)]
 pub struct DiscoveredMethod {
     pub roles: RoleAssignment,
     pub relations: Vec<Relation>,
+    /// How the VM computes its next handler, when dispatch observations are
+    /// present in the evidence (else [`DispatchModel::Unknown`]).
+    pub dispatch: DispatchModel,
 }
 
 /// The default M0 detector set.
@@ -48,7 +55,8 @@ pub fn discover(evidence: &Evidence) -> DiscoveredMethod {
     let refs: Vec<&dyn Detector> = detectors.iter().map(AsRef::as_ref).collect();
     let relations = relation::mine(evidence, &refs);
     let roles = role::synthesize(&relations);
-    DiscoveredMethod { roles, relations }
+    let dispatch = dispatch::classify(evidence);
+    DiscoveredMethod { roles, relations, dispatch }
 }
 
 #[cfg(test)]
@@ -80,7 +88,7 @@ mod tests {
                 dispatch_reg: Some(Register::R14),
             });
         }
-        Trace { snapshots: snaps, edges: Vec::new() }
+        Trace { snapshots: snaps, edges: Vec::new(), dispatch: Vec::new() }
     }
 
     #[test]

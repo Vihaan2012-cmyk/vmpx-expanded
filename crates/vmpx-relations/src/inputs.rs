@@ -51,8 +51,7 @@ impl InputModel {
             }
         }
         let seeds = self.reg_seeds;
-        self.regions
-            .retain(|r| seeds.iter().any(|s| *s == Some(r.base)));
+        self.regions.retain(|r| seeds.contains(&Some(r.base)));
     }
 }
 
@@ -204,7 +203,7 @@ pub fn recover_args_from_callsite(
     layout: &ImageLayout,
     target_rva: u64,
 ) -> Option<RecoveredArgs> {
-    let target_va = layout.image_base.wrapping_add(target_rva);
+    let target_abs = layout.image_base.wrapping_add(target_rva);
     for &(begin, end) in &layout.functions {
         if end <= begin {
             continue;
@@ -215,7 +214,7 @@ pub fn recover_args_from_callsite(
         let Some(window) = mapped.get(b..e.min(mapped.len())) else {
             continue;
         };
-        if let Some(r) = scan_block_for_call(window, layout.image_base + begin, target_va, mapped, layout.image_base) {
+        if let Some(r) = scan_block_for_call(window, layout.image_base + begin, target_abs, mapped, layout.image_base) {
             return Some(r);
         }
     }
@@ -251,13 +250,14 @@ fn scan_block_for_call(
         let resolved = classify_const(&ins, &map, image, image_base);
         let info = factory.info(&ins);
         for ur in info.used_registers() {
-            if matches!(
+            if !matches!(
                 ur.access(),
                 OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite
             ) {
-                if let Some(i) = gpr_index(ur.register().full_register()) {
-                    map[i] = None;
-                }
+                continue;
+            }
+            if let Some(i) = gpr_index(ur.register().full_register()) {
+                map[i] = None;
             }
         }
         // A call to anything else clobbers the Win64 volatile registers (return +
