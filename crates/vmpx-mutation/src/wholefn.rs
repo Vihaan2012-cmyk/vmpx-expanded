@@ -690,7 +690,7 @@ pub fn devirt_whole_function(
                         }
                         None => {
                             symbolic_dispatch += 1;
-                            let targets = if let Some(c) = enum_cache.get(&rip) {
+                            let mut targets = if let Some(c) = enum_cache.get(&rip) {
                                 c.clone()
                             } else {
                                 let t = g.map_or(Vec::new(), |g| {
@@ -699,6 +699,19 @@ pub fn devirt_whole_function(
                                 enum_cache.insert(rip, t.clone());
                                 t
                             };
+                            // Dynamic-guided resolution: when a `--dynamic` detonation
+                            // observed the concrete native targets this dispatch site took,
+                            // follow them. This is the only way through a runtime/stack-
+                            // relative VM handler table (the index is clobbered before the
+                            // dispatch load), which the static `enumerate_targets` cannot
+                            // resolve. Union with any static targets; keep in-image only.
+                            if let Some(observed) = vmpx_vm::symbolic_hook::dispatch_targets(rip) {
+                                for t in observed {
+                                    if img.in_image(t) && !targets.contains(&t) {
+                                        targets.push(t);
+                                    }
+                                }
+                            }
                             // A symbolic dispatch with NO in-image target is the VM's
                             // final transfer out of the image (the VM-leave jump to the
                             // restored native return) -- record it as the function's

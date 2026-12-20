@@ -27,7 +27,13 @@ const FRAME_BASE: &str = "rsp";
 
 #[must_use]
 pub fn enabled() -> bool {
-    std::env::var_os("VMPX_STACK_VARS").is_some()
+    // Default ON: the transform is fail-closed (it reverts and changes nothing if
+    // any frame address could have escaped) and the ctext/roundtrip differential
+    // re-checks the result, so a bad rewrite cannot slip through. It turns frame
+    // "pointer soup" into named locals (`i`/`loc_8`), which is the single biggest
+    // readability/editability win. Opt out with VMPX_NO_STACK_VARS to see the raw
+    // frame-pointer form.
+    std::env::var_os("VMPX_NO_STACK_VARS").is_none()
 }
 
 fn width_bytes(w: BitWidth) -> u64 {

@@ -180,6 +180,26 @@ impl Memory {
         Ok(())
     }
 
+    /// Ensure `[addr, addr+len)` is writable: OR write permission into each mapped
+    /// page, and map a zeroed RW page where none exists. Page-granular. The
+    /// directed-input lane uses this to mimic the packer init's `VirtualProtect` of
+    /// its own code sections (which starting at a function skips), so a VM writing
+    /// into `.vmp2` does not fault mid-trace.
+    pub fn make_writable(&mut self, addr: u64, len: u64) {
+        let start = addr & !PAGE_MASK;
+        let end = addr.saturating_add(len).saturating_add(PAGE_MASK) & !PAGE_MASK;
+        self.xgen += 1;
+        let mut a = start;
+        while a < end {
+            if let Some(p) = self.page_mut(a) {
+                p.perm.0 |= Perm::W.0;
+            } else {
+                let _ = self.map(a, PAGE_SIZE, Perm::RW);
+            }
+            a = a.saturating_add(PAGE_SIZE);
+        }
+    }
+
     fn check(&self, addr: u64, len: usize, access: Access) -> Result<(), MemFault> {
         let fault = |addr| MemFault { addr, access };
         let end = addr.checked_add(len as u64).ok_or_else(|| fault(addr))?;

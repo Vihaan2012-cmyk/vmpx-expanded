@@ -179,7 +179,13 @@ fn go(o: &Options) -> Result<()> {
     // stacks / inits registers from stack slots), and seed it so register-pushing
     // entry stubs whose VIP static analysis leaves as `None` get a concrete start.
     if o.dynamic {
-        seed_from_detonation(&o.input, &bytes);
+        // Direct the detonation at the function being decoded: an activation-gated VM
+        // (license reply, etc.) is never reached by a generic OEP run, but its handler
+        // table is stack-relative (built in its own per-call bootstrap), so starting at
+        // the entry lets the bootstrap build the table and run the VM. Args are garbage,
+        // but VMProtect dispatch is control-flow (data-independent), so the observed
+        // dispatch edges are valid. First `--rva` seeds the directed entry.
+        seed_from_detonation(&o.input, &bytes, o.rvas.first().copied());
     }
     let mapped = crate::equiv_gate::load_pe(&bytes)?;
     let pe = PeImage::parse(&mapped).context("image failed reparse")?;
@@ -846,6 +852,9 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                 // Both are labeled/sound for the readable decompile (IR-to-IR check).
                 entry_args_disjoint: true,
                 absolute_disjoint_from_frame: true,
+                // Emit the real load for a may-alias load instead of an opaque
+                // placeholder: 0 `unmodeled_aliased_load`, runtime-faithful output.
+                plain_unprovable_load: true,
                 ..CfgOptions::PROVEN_FP
             };
             let _tm = std::env::var_os("VMPX_STAGE_TIME").is_some();
@@ -858,6 +867,24 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
                 }
             };
             let _t_cfg = _t0.elapsed();
+            if std::env::var_os("VMPX_DUMP_CFG").is_some() {
+                eprintln!("[cfg {rva:#x}] entry={:#x} blocks={}", cfg.entry, cfg.blocks.len());
+                let mut ncall = 0;
+                for (a, b) in &cfg.blocks {
+                    let t = format!("{:?}", b.terminator);
+                    if t.starts_with("Call") || t.starts_with("TailCall") {
+                        ncall += 1;
+                    }
+                    eprintln!(
+                        "[cfg {rva:#x}]  blk {a:#x}..{:#x} lifted={} refusal={:?} term={}",
+                        b.end,
+                        b.semantics.is_some(),
+                        b.body_refusal.as_deref().map(|s| s.chars().take(40).collect::<String>()),
+                        t.chars().take(70).collect::<String>()
+                    );
+                }
+                eprintln!("[cfg {rva:#x}] call-terminator blocks = {ncall}");
+            }
             let _t1 = std::time::Instant::now();
             let res = vmpx_decompile::native::lower(&cfg, &name)
                 .and_then(|f| vmpx_decompile::decompile(&f));
@@ -1131,7 +1158,7 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
 /// whose VIP static recovery leaves unresolved (register-pushing stub, stack
 /// switch) can be lifted from the concrete start. Best-effort and Observed-tier:
 /// any failure is logged and leaves static recovery unchanged.
-fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8]) {
+fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: Option<u32>) {
     let Ok(input_pe) = PeImage::parse(bytes) else {
         eprintln!("// [dynamic] input PE parse failed; skipping detonation seed");
         return;
@@ -1144,14 +1171,98 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8]) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(base.max_steps);
+    // Directed entry: start at the function under decode so its own VM bootstrap runs.
+    let image_base = input_pe.report().optional.image_base.0;
+    let entry_override = target_rva.map(|r| image_base + u64::from(r));
+    if let Some(va) = entry_override {
+        eprintln!("// [dynamic] directed detonation entry at {va:#x} (decode target)");
+    }
+    // Input reconstruction (M1): shape-infer the function's argument registers so
+    // pointer args get a mapped scratch buffer -- the function runs to its real
+    // exit instead of faulting on `[rcx+off]` with garbage inputs. (RVA-layout
+    // analysis image: file offset == RVA, so bytes[rva..] is the entry code.)
+    let mut args = base.args.clone();
+    let mut seed_regions: Vec<(u64, u64)> = Vec::new();
+    if let Some(rva) = target_rva {
+        const SCRATCH_BASE: u64 = 0x0000_4000_0000_0000;
+        let start = rva as usize;
+        if let Some(code) = bytes.get(start..(start + 1024).min(bytes.len())) {
+            let model =
+                vmpx_relations::inputs::infer_shapes(code, image_base + u64::from(rva), SCRATCH_BASE);
+            args = vmpx_relations::inputs::ARG_REGS
+                .iter()
+                .map(|&r| {
+                    vmpx_relations::evidence::gpr_index(r)
+                        .and_then(|i| model.reg_seeds[i])
+                        .unwrap_or(0)
+                })
+                .collect();
+            seed_regions = model.regions.iter().map(|r| (r.base, r.size)).collect();
+            eprintln!(
+                "// [inputs] reconstructed args={args:#x?}, {} scratch region(s)",
+                seed_regions.len()
+            );
+        }
+    }
     let opts = vmpx_emulate::DetonateOptions {
         export_reference,
         max_steps,
         vm_discover: true,
+        entry_override,
+        args,
+        seed_regions,
+        // Directed entry skips the packer's VirtualProtect of its own code, so make
+        // the image writable for this trace-generation run.
+        writable_image: entry_override.is_some(),
         ..base
     };
     match vmpx_emulate::detonate(&input_pe, &opts) {
-        Ok(result) => match result.observed.branch_targets.first().map(|bt| bt.site_vip) {
+        Ok(result) => {
+            // Install the concrete native dispatch edges so the whole-function devirt
+            // can follow a runtime-table handler chain the static walk can't resolve.
+            if !result.dispatch_edges.is_empty() {
+                let lo = result.dispatch_edges.keys().min().copied().unwrap_or(0);
+                let hi = result.dispatch_edges.keys().max().copied().unwrap_or(0);
+                let vmp2 = result
+                    .dispatch_edges
+                    .keys()
+                    .filter(|&&k| (0x377000000..0x379000000).contains(&k))
+                    .count();
+                eprintln!(
+                    "// [dynamic] dispatch oracle: {} sites observed (VA {lo:#x}..{hi:#x}; {vmp2} in .vmp2 range)",
+                    result.dispatch_edges.len()
+                );
+                vmpx_vm::symbolic_hook::set_dispatch_oracle(result.dispatch_edges.clone());
+            }
+            // Relational role discovery on the concrete snapshots: prove the
+            // method-builder recovers VIP/VSP/handler from real evidence, no
+            // protection-specific code. One trace per dispatch-register group so
+            // snapshots within a group stay in execution order.
+            if !result.dispatch_snapshots.is_empty() {
+                use std::collections::BTreeMap;
+                use vmpx_relations::evidence::{Evidence, StateSnapshot, Trace, GPR64};
+                let mut by_group: BTreeMap<usize, Vec<StateSnapshot>> = BTreeMap::new();
+                for ds in &result.dispatch_snapshots {
+                    by_group.entry(ds.dispatch_reg).or_default().push(StateSnapshot {
+                        regs: ds.regs,
+                        rip: ds.site,
+                        dispatch_reg: Some(GPR64[ds.dispatch_reg]),
+                    });
+                }
+                let traces = by_group
+                    .into_values()
+                    .map(|snapshots| Trace { snapshots, edges: Vec::new() })
+                    .collect();
+                let m = vmpx_relations::discover(&Evidence { traces });
+                eprintln!(
+                    "// [relations] discovered roles from {} snapshots: vip={:?} vsp={:?} handler={:?}",
+                    result.dispatch_snapshots.len(),
+                    m.roles.vip,
+                    m.roles.vsp,
+                    m.roles.handler,
+                );
+            }
+            match result.observed.branch_targets.first().map(|bt| bt.site_vip) {
             Some(vip) => {
                 eprintln!(
                     "// [dynamic] seeding VIP {vip:#x} ({} edges, {} discovered VMs, {} steps)",
@@ -1167,7 +1278,8 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8]) {
                 result.stop,
                 result.discovered.len(),
             ),
-        },
+            }
+        }
         Err(e) => eprintln!("// [dynamic] detonation could not start: {e:?}"),
     }
 }

@@ -28,6 +28,7 @@ const STUB_LIFT: LiftOptions = LiftOptions {
     defer_frame_alias: false,
     entry_args_disjoint_from_frame: false,
     opaque_unprovable_load: false,
+    plain_unprovable_load: false,
 };
 const PRESERVED: [Gpr; 12] = [
     Gpr::Rcx,

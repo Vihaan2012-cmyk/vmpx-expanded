@@ -27,7 +27,7 @@ use crate::iat_fill::{self, IatFill, IatFillHook};
 use crate::loader::{LoadError, LoadOptions, load};
 use crate::memory::{Access, Memory, Perm};
 use crate::observe::{ObservedFacts, SymbolOrOrdinal};
-use crate::vm_discover::{DiscoveredVm, SurveyHook};
+use crate::vm_discover::{DiscoveredVm, DispatchSnapshot, SurveyHook};
 use crate::vm_observe::{VmInstanceSpec, VmObservations, VmObserveHook};
 use crate::winapi::WinApiHook;
 use crate::xplm::{CallbackKind, GuestCall, RecordedCallback, RetKind, Xplm};
@@ -137,6 +137,15 @@ pub struct DetonateOptions {
     /// PROCESS_ATTACH arg default is skipped when this is set. Lets a caller reach
     /// code (a VM entry) through an export rather than the host-coupled init path.
     pub entry_override: Option<u64>,
+    /// Scratch memory regions `(base, size)` to map (zero-filled, RW) before the
+    /// run. Lets a reconstructed `InputModel` point an argument register at a valid
+    /// buffer so a function called in isolation doesn't fault on `[rcx+off]`.
+    pub seed_regions: Vec<(u64, u64)>,
+    /// Make the whole mapped image writable before the run. The directed-input
+    /// lane sets this so a VM reached by starting at a function (skipping the
+    /// packer init's `VirtualProtect` RWX of its own sections) can write into
+    /// `.vmp2` without faulting. Unsound for faithful execution; trace-only.
+    pub writable_image: bool,
 }
 
 /// Bounds for the in-model plugin lifecycle (all offline, step-capped).
@@ -184,6 +193,8 @@ impl Default for DetonateOptions {
             force_return_stack_mb: None,
             save_snapshot: None,
             entry_override: None,
+            seed_regions: Vec::new(),
+            writable_image: false,
         }
     }
 }
@@ -269,6 +280,14 @@ pub struct DetonationResult {
     pub xplm: Option<XplmSummary>,
     /// VMs found by the structural survey, when `opts.vm_discover` was set.
     pub discovered: Vec<DiscoveredVm>,
+    /// Concrete native dispatch edges observed (site VA -> target VAs), when
+    /// `opts.vm_discover` was set. Ground truth for a dynamic-guided static walk
+    /// through a runtime-table VM dispatch the static model cannot resolve.
+    pub dispatch_edges: BTreeMap<u64, Vec<u64>>,
+    /// Per-dispatch register snapshots (execution order within each dispatch-reg
+    /// group), when `opts.vm_discover` was set. Concrete evidence for relational
+    /// role discovery (VIP/VSP/handler).
+    pub dispatch_snapshots: Vec<DispatchSnapshot>,
     /// Import-slot fills observed in `opts.iat_region`, mapped to `module!name`
     /// only on an exact known-address match.
     pub iat_fill: IatFill,
@@ -450,6 +469,13 @@ pub fn detonate(pe: &PeImage, opts: &DetonateOptions) -> Result<DetonationResult
     let mut res =
         detonate_with(pe, &DetonateOptions { vm_instances, vm_discover: false, ..opts.clone() }, None)?;
     res.discovered = found;
+    res.dispatch_edges = survey
+        .borrow()
+        .dispatch_edges()
+        .iter()
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    res.dispatch_snapshots = survey.borrow().snapshots();
     Ok(res)
 }
 
@@ -536,6 +562,17 @@ pub fn detonate_with(
     let mut img = load(pe, &LoadOptions { stack_size: opts.stack_size })?;
     let image_base = img.image_base;
     let entry = img.entry.ok_or(DetonateError::NoEntry)?;
+
+    // Map reconstructed input scratch regions (zero-filled, RW) so a function run
+    // in isolation can dereference its pointer arguments without faulting. Ignored
+    // if a region collides with existing mapped memory.
+    for &(base, size) in &opts.seed_regions {
+        let _ = img.memory.map(base, size, Perm::RW);
+    }
+    if opts.writable_image {
+        let size = u64::from(pe.report().optional.size_of_image);
+        img.memory.make_writable(image_base, size);
+    }
 
     // A DLL's entry point is DllMain(hinstDLL, fdwReason, lpvReserved). With no
     // explicit args, default to the PROCESS_ATTACH path — the attach branch is
@@ -911,6 +948,8 @@ pub fn detonate_with(
         vm,
         xplm,
         discovered: Vec::new(),
+        dispatch_edges: BTreeMap::new(),
+        dispatch_snapshots: Vec::new(),
         iat_fill,
         iat_discovered,
         lifecycle,

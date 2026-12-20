@@ -29,6 +29,7 @@ use iced_x86::{
 use thiserror::Error;
 
 mod sse;
+mod x87;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Width {
@@ -339,6 +340,14 @@ pub struct LiftOptions {
     /// for a consumer that must prove x86 equivalence (it loses that load's value);
     /// only for the readable decompile, whose roundtrip check compares IR to IR.
     pub opaque_unprovable_load: bool,
+    /// Stronger than `opaque_unprovable_load`: a may-alias load emits the REAL load
+    /// (`*(address)`) rather than an opaque placeholder. Runtime-faithful for
+    /// recompilable output -- the emitted C reads current memory at `address`,
+    /// exactly as the original did after the same store in program order -- while
+    /// the IR-to-IR roundtrip still holds (both sides model the load identically).
+    /// For the readable/recompilable decompile only, never for an x86-equivalence
+    /// proof against ground truth.
+    pub plain_unprovable_load: bool,
 }
 
 /// Dynamic-assist: instruction VAs of loads a detonation observed to always read
@@ -620,6 +629,14 @@ struct Lifter<'a, A: Algebra> {
     info: InstructionInfoFactory,
     xmm: Vec<(A::Expr, A::Expr)>,
     xmm_written: BTreeSet<u8>,
+    /// x87 register stack: 8 physical slots holding f64 bit-patterns, with
+    /// `x87_top` the index of ST(0). `fld`/`fild` push (top -= 1 mod 8), `fstp`/`f…p`
+    /// pop (top += 1). Entry values are the symbolic `st<n>_in` inputs. The
+    /// observable effect of FP code -- its stores to real memory -- flows out
+    /// through `stores`; the stack itself is internal so FPU code lifts instead of
+    /// refusing.
+    x87: Vec<A::Expr>,
+    x87_top: usize,
 }
 
 impl<'a, A: Algebra> Lifter<'a, A> {
@@ -653,7 +670,30 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 })
                 .collect(),
             xmm_written: BTreeSet::new(),
+            x87: (0..8).map(|n| alg.input(Width::W64, &format!("st{n}_in"))).collect(),
+            x87_top: 0,
         }
+    }
+
+    /// Read ST(i) (f64 bit-pattern).
+    fn fp_st(&self, i: usize) -> A::Expr {
+        self.x87[(self.x87_top + i) % 8].clone()
+    }
+    /// Overwrite ST(i).
+    fn fp_set(&mut self, i: usize, v: A::Expr) {
+        let idx = (self.x87_top + i) % 8;
+        self.x87[idx] = v;
+    }
+    /// Push a new ST(0).
+    fn fp_push(&mut self, v: A::Expr) {
+        self.x87_top = (self.x87_top + 7) % 8;
+        self.x87[self.x87_top] = v;
+    }
+    /// Pop ST(0), returning it.
+    fn fp_pop(&mut self) -> A::Expr {
+        let v = self.x87[self.x87_top].clone();
+        self.x87_top = (self.x87_top + 1) % 8;
+        v
     }
 
     fn finish(self, instruction_count: usize) -> BlockSemantics<A::Expr> {
@@ -980,6 +1020,12 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                         && let Some(value) = self.compose_overlapping_load(&address, key, width)?
                     {
                         return Ok(value);
+                    }
+                    if self.options.plain_unprovable_load {
+                        // Emit the real load over `address`: runtime-faithful for
+                        // recompilable output (the C reads current memory, as the
+                        // original did after this store in program order).
+                        return Ok(self.alg.load(width, address));
                     }
                     if self.options.opaque_unprovable_load {
                         // Honest-opaque: this load's value is unknown, but the rest
@@ -1849,7 +1895,141 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 self.set_flag(Flag::Cf, cf);
                 Ok(())
             }
+            // BMI2 variable shifts/rotate (VEX, 32/64-bit, flags UNAFFECTED).
+            // `shlx/shrx/sarx dst, src, cnt` with cnt masked to the operand width;
+            // `rorx dst, src, imm8`.
+            Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx => {
+                Self::expect_ops(inst, 3)?;
+                let width = Self::operand_width(inst, 0)?;
+                let bits = u64::from(width.bits());
+                let src = self.read_operand(inst, 1, width)?;
+                let count = self.read_operand(inst, 2, width)?;
+                let count = self.bin(BinOp::And, count, self.k(width, bits - 1))?;
+                let op = match mnemonic {
+                    Mnemonic::Shlx => BinOp::Shl,
+                    Mnemonic::Shrx => BinOp::Shr,
+                    _ => BinOp::Sar,
+                };
+                let result = self.bin(op, src, count)?;
+                self.write_operand(inst, 0, result)
+            }
+            Mnemonic::Rorx => {
+                Self::expect_ops(inst, 3)?;
+                let width = Self::operand_width(inst, 0)?;
+                let bits = u64::from(width.bits());
+                let src = self.read_operand(inst, 1, width)?;
+                let imm = self.read_operand(inst, 2, Width::W8)?;
+                let eff = self.alg.as_const(&imm).unwrap_or(0) & (bits - 1);
+                let result = if eff == 0 {
+                    src
+                } else {
+                    self.bin(BinOp::Ror, src, self.k(width, eff))?
+                };
+                self.write_operand(inst, 0, result)
+            }
+            // BMI1 `andn dst, src1, src2` = (~src1) & src2; SF/ZF from result, CF=OF=0.
+            Mnemonic::Andn => {
+                Self::expect_ops(inst, 3)?;
+                let width = Self::operand_width(inst, 0)?;
+                let s1 = self.read_operand(inst, 1, width)?;
+                let s2 = self.read_operand(inst, 2, width)?;
+                let notn = self.un(UnOp::Not, s1)?;
+                let result = self.bin(BinOp::And, notn, s2.clone())?;
+                self.set_flags(Arith::Logic, &result, &s2, &result, false);
+                self.write_operand(inst, 0, result)
+            }
+            // Bit-count ops as defined intrinsics. tzcnt/lzcnt: CF=(src==0),
+            // ZF=(result==0); popcnt: ZF=(src==0), CF=0; others undefined (clobbered).
+            Mnemonic::Tzcnt | Mnemonic::Lzcnt | Mnemonic::Popcnt => {
+                Self::expect_ops(inst, 2)?;
+                let width = Self::operand_width(inst, 0)?;
+                let src = self.read_operand(inst, 1, width)?;
+                let name = match mnemonic {
+                    Mnemonic::Tzcnt => "tzcnt",
+                    Mnemonic::Lzcnt => "lzcnt",
+                    _ => "popcnt",
+                };
+                let result = self.alg.intrinsic(width, name, vec![src.clone()]);
+                let src_zero = self.alg.intrinsic(Width::W8, "zf", vec![src]);
+                let res_zero = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+                self.clobber(&[Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
+                if mnemonic == Mnemonic::Popcnt {
+                    self.clobber(&[Flag::Cf]);
+                    self.set_flag(Flag::Zf, src_zero);
+                } else {
+                    self.set_flag(Flag::Cf, src_zero);
+                    self.set_flag(Flag::Zf, res_zero);
+                }
+                self.write_operand(inst, 0, result)
+            }
+            // BMI1 lowest-set-bit ops. blsi = src & -src; blsr = src & (src-1);
+            // blsmsk = src ^ (src-1). SF/ZF/CF defined, OF=0, AF/PF undefined.
+            Mnemonic::Blsi | Mnemonic::Blsr | Mnemonic::Blsmsk => {
+                Self::expect_ops(inst, 2)?;
+                let width = Self::operand_width(inst, 0)?;
+                let bits = u64::from(width.bits());
+                let src = self.read_operand(inst, 1, width)?;
+                let result = match mnemonic {
+                    Mnemonic::Blsi => {
+                        let neg = self.un(UnOp::Neg, src.clone())?;
+                        self.bin(BinOp::And, src.clone(), neg)?
+                    }
+                    Mnemonic::Blsr => {
+                        let one = self.k(width, 1);
+                        let m1 = self.bin(BinOp::Sub, src.clone(), one)?;
+                        self.bin(BinOp::And, src.clone(), m1)?
+                    }
+                    _ => {
+                        let one = self.k(width, 1);
+                        let m1 = self.bin(BinOp::Sub, src.clone(), one)?;
+                        self.bin(BinOp::Xor, src.clone(), m1)?
+                    }
+                };
+                let src_zero = self.alg.intrinsic(Width::W8, "zf", vec![src]);
+                let res_zero = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+                let sf = self.flag_bit(&result, bits - 1, width)?;
+                let zero_of = self.k(Width::W8, 0);
+                self.clobber(&[Flag::Pf, Flag::Af]);
+                self.set_flag(Flag::Of, zero_of);
+                self.set_flag(Flag::Sf, sf);
+                self.set_flag(Flag::Zf, res_zero);
+                let cf = if mnemonic == Mnemonic::Blsi {
+                    let one = self.k(Width::W8, 1);
+                    self.bin(BinOp::Xor, src_zero, one)? // CF = src != 0
+                } else {
+                    src_zero // CF = src == 0
+                };
+                self.set_flag(Flag::Cf, cf);
+                self.write_operand(inst, 0, result)
+            }
+            // BMI2 mulx dst_hi, dst_lo, src = {rdx * src}; flags UNAFFECTED.
+            Mnemonic::Mulx => {
+                Self::expect_ops(inst, 3)?;
+                let width = Self::operand_width(inst, 0)?;
+                let dreg = if width == Width::W64 { Register::RDX } else { Register::EDX };
+                let a = self.read_reg(dreg)?;
+                let b = self.read_operand(inst, 2, width)?;
+                let (lo, hi) = if width == Width::W64 {
+                    let hi = self.alg.intrinsic(width, "mulhi_u", vec![a.clone(), b.clone()]);
+                    (self.bin(BinOp::Mul, a, b)?, hi)
+                } else {
+                    let aa = self.resize(Resize::ZeroExtend, Width::W64, a)?;
+                    let bb = self.resize(Resize::ZeroExtend, Width::W64, b)?;
+                    let p = self.bin(BinOp::Mul, aa, bb)?;
+                    let sh = self.k(Width::W64, u64::from(width.bits()));
+                    let high = self.bin(BinOp::Shr, p.clone(), sh)?;
+                    (
+                        self.resize(Resize::Truncate, width, p)?,
+                        self.resize(Resize::Truncate, width, high)?,
+                    )
+                };
+                // op0=hi, op1=lo; write lo first so hi wins when the two name the
+                // same register (spec: only the high half is kept then).
+                self.write_operand(inst, 1, lo)?;
+                self.write_operand(inst, 0, hi)
+            }
             m if self.options.model_xmm && sse::handles(inst, m) => self.exec_sse(inst, m),
+            m if x87::handles(inst, m) => self.exec_x87(inst, m),
             _ if self.options.opaque_unprovable_load => self.degrade_unmodeled(inst),
             other => unsupported(format!("mnemonic {other:?} is not modeled")),
         }
@@ -2066,7 +2246,13 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         // ROR: MSB of the result. Other flags stay clobbered (OF is defined only at
         // count 1; PF/AF/ZF/SF are value-derived and not needed by the carry-chain).
         let cf = match mnemonic {
-            Mnemonic::Shl | Mnemonic::Sal => Some(self.flag_bit(&value0, bits - masked, width)?),
+            // SHL CF is bit (bits-masked) of the source -- but a masked count can exceed
+            // the operand width (small operand, count masked to 31), where the result
+            // and CF are architecturally undefined, so clobber CF rather than underflow.
+            Mnemonic::Shl | Mnemonic::Sal if masked < bits => {
+                Some(self.flag_bit(&value0, bits - masked, width)?)
+            }
+            Mnemonic::Shl | Mnemonic::Sal => None,
             Mnemonic::Shr | Mnemonic::Sar => Some(self.flag_bit(&value0, masked - 1, width)?),
             Mnemonic::Rol => Some(self.flag_bit(&result, 0, width)?),
             Mnemonic::Ror => Some(self.flag_bit(&result, bits - 1, width)?),

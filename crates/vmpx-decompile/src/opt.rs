@@ -50,6 +50,206 @@ fn term_reads(t: &Term) -> BTreeSet<String> {
     s
 }
 
+/// Every variable READ anywhere in a structured statement list (assignment RHS,
+/// store address/value, conditions, returns), recursing into nested bodies.
+pub fn stmt_reads(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign(_, rhs) => regs_of(rhs, out),
+            Stmt::Store(st) => {
+                regs_of(&st.address, out);
+                regs_of(&st.value, out);
+            }
+            Stmt::If { cond, then, els } => {
+                cond.exprs().into_iter().for_each(|e| regs_of(e, out));
+                stmt_reads(then, out);
+                stmt_reads(els, out);
+            }
+            Stmt::Loop(b) => stmt_reads(b, out),
+            Stmt::While { cond, body } => {
+                cond.exprs().into_iter().for_each(|e| regs_of(e, out));
+                stmt_reads(body, out);
+            }
+            Stmt::DoWhile { body, cond } => {
+                stmt_reads(body, out);
+                cond.exprs().into_iter().for_each(|e| regs_of(e, out));
+            }
+            Stmt::Return(v) => v.iter().for_each(|(_, e)| regs_of(e, out)),
+            Stmt::IfGoto { cond, .. } => cond.exprs().into_iter().for_each(|e| regs_of(e, out)),
+            Stmt::Break | Stmt::Continue | Stmt::Label(_) | Stmt::Goto(_) | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// True if evaluating `e` has an observable side effect and therefore must not be
+/// eliminated even when its result is unused. A lowered `call` is `rax = sub_X(..)`
+/// / `import_at_X(..)` / `call_indirect(..)`; a trap is `trap_*()`. Dropping any of
+/// these would silently delete the call (the exact bug that made structured output
+/// lose every function call).
+fn expr_has_side_effect(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Intrinsic { name, arguments } => {
+            name.starts_with("sub_")
+                || name.starts_with("import_at_")
+                || name.starts_with("call_")
+                || name.starts_with("tailcall")
+                || name.starts_with("trap_")
+                || arguments.iter().any(expr_has_side_effect)
+        }
+        ExprKind::Unary { value, .. }
+        | ExprKind::Extract { value, .. }
+        | ExprKind::Resize { value, .. } => expr_has_side_effect(value),
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_side_effect(left) || expr_has_side_effect(right)
+        }
+        ExprKind::Concat { high, low } => {
+            expr_has_side_effect(high) || expr_has_side_effect(low)
+        }
+        ExprKind::Load { address } => expr_has_side_effect(address),
+        ExprKind::Const { .. } | ExprKind::Register { .. } => false,
+    }
+}
+
+fn remove_dead_assigns(stmts: &mut Vec<Stmt>, read: &BTreeSet<String>) -> bool {
+    let mut changed = false;
+    stmts.retain(|s| match s {
+        // An assignment to a variable nothing reads is dead (RHS is a pure
+        // expression here -- stores are separate statements and are never dropped).
+        Stmt::Assign(target, rhs) if !read.contains(target) && !expr_has_side_effect(rhs) => {
+            changed = true;
+            false
+        }
+        _ => true,
+    });
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If { then, els, .. } => {
+                changed |= remove_dead_assigns(then, read);
+                changed |= remove_dead_assigns(els, read);
+            }
+            Stmt::Loop(b) | Stmt::While { body: b, .. } | Stmt::DoWhile { body: b, .. } => {
+                changed |= remove_dead_assigns(b, read);
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Dead-code elimination over a structured body: iteratively drop assignments
+/// whose target no variable reads (to a fixpoint, since removing one assignment
+/// can make its inputs dead). The global read set is conservative across loops --
+/// a value read on any path, including a later iteration, is kept -- so this only
+/// removes genuinely dead writes.
+pub fn dce_body(stmts: &mut Vec<Stmt>) {
+    loop {
+        let mut read = BTreeSet::new();
+        stmt_reads(stmts, &mut read);
+        if !remove_dead_assigns(stmts, &read) {
+            break;
+        }
+    }
+}
+
+fn cond_reads(c: &Cond, out: &mut BTreeSet<String>) {
+    c.exprs().into_iter().for_each(|e| regs_of(e, out));
+}
+
+/// True if the body contains any unstructured jump (label / goto / if-goto).
+/// Precise backward liveness is only sound over reducible structured control
+/// flow, so such functions skip dead-store elimination.
+fn has_unstructured(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Label(_) | Stmt::Goto(_) | Stmt::IfGoto { .. } => true,
+        Stmt::If { then, els, .. } => has_unstructured(then) || has_unstructured(els),
+        Stmt::Loop(b) | Stmt::While { body: b, .. } | Stmt::DoWhile { body: b, .. } => {
+            has_unstructured(b)
+        }
+        _ => false,
+    })
+}
+
+/// Backward dead-store elimination over a straight-line / if-else / loop body.
+/// `live_out` is the set live immediately after `stmts`; returns the live-in set.
+/// Assignments whose target is not live at their program point are dropped (their
+/// RHS is a pure expression -- stores keep their side effect and are never cut).
+/// Loops are treated as opaque liveness barriers: every variable the loop reads is
+/// considered live across it, and its interior is left untouched (DCE already
+/// pruned globally-dead writes there). This keeps the pass sound without a loop
+/// fixpoint while still cleaning the dominant straight-line redundancy.
+fn dse_seq(stmts: &mut Vec<Stmt>, live_out: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut live = live_out.clone();
+    for s in stmts.iter_mut().rev() {
+        match s {
+            Stmt::Assign(target, rhs) => {
+                if live.contains(target) {
+                    live.remove(target);
+                    regs_of(rhs, &mut live);
+                } else if expr_has_side_effect(rhs) {
+                    // Result unused, but the RHS is a call/trap: keep it and make its
+                    // arguments live (never drop a side effect).
+                    regs_of(rhs, &mut live);
+                } else {
+                    // Dead store: mark for removal by blanking to a no-op comment,
+                    // dropped in the retain pass below.
+                    *s = Stmt::Comment(String::from("\x00dead"));
+                }
+            }
+            Stmt::Store(st) => {
+                regs_of(&st.address, &mut live);
+                regs_of(&st.value, &mut live);
+            }
+            Stmt::If { cond, then, els } => {
+                let mut lt = dse_seq(then, &live);
+                let le = dse_seq(els, &live);
+                lt.extend(le);
+                cond_reads(cond, &mut lt);
+                live = lt;
+            }
+            Stmt::Loop(body) => {
+                let mut r = BTreeSet::new();
+                stmt_reads(body, &mut r);
+                live.extend(r);
+            }
+            Stmt::While { cond, body } => {
+                let mut r = BTreeSet::new();
+                stmt_reads(body, &mut r);
+                cond_reads(cond, &mut r);
+                live.extend(r);
+            }
+            Stmt::DoWhile { body, cond } => {
+                let mut r = BTreeSet::new();
+                stmt_reads(body, &mut r);
+                cond_reads(cond, &mut r);
+                live.extend(r);
+            }
+            Stmt::Return(v) => {
+                // A return exits: nothing after it is live, only its own reads.
+                live.clear();
+                v.iter().for_each(|(_, e)| regs_of(e, &mut live));
+            }
+            // Break/Continue only occur inside loops, which we never recurse into;
+            // reaching one here would be malformed, so be conservative and keep all.
+            Stmt::Break | Stmt::Continue => {}
+            Stmt::Comment(_) => {}
+            // Unstructured forms are filtered out before this pass runs.
+            Stmt::Label(_) | Stmt::Goto(_) | Stmt::IfGoto { .. } => {}
+        }
+    }
+    stmts.retain(|s| !matches!(s, Stmt::Comment(c) if c == "\x00dead"));
+    live
+}
+
+/// Dead-store elimination entry point: removes assignments whose value is never
+/// read before being overwritten (not just globally-dead values -- cf.
+/// [`dce_body`]). Skipped for functions with unstructured control flow.
+pub fn dead_store_elim(stmts: &mut Vec<Stmt>) {
+    if has_unstructured(stmts) {
+        return;
+    }
+    dse_seq(stmts, &BTreeSet::new());
+}
+
 /// Live-in variable sets per block, with assignments dead at their block's exit
 /// dropped. Returns the live-in set of the entry.
 pub fn dce(func: &mut Func) -> BTreeSet<String> {
@@ -72,7 +272,9 @@ pub fn dce(func: &mut Func) -> BTreeSet<String> {
             let mut defs = BTreeSet::new();
             for (v, d) in &b.assigns {
                 defs.insert(v.clone());
-                if live_out.contains(v) {
+                // A side-effecting RHS (a call/trap) runs even when its result is
+                // unused, so its argument registers are live regardless of `v`.
+                if live_out.contains(v) || expr_has_side_effect(d) {
                     regs_of(d, &mut uses);
                 }
             }
@@ -94,7 +296,11 @@ pub fn dce(func: &mut Func) -> BTreeSet<String> {
         }
         let b = func.blocks.get_mut(id).expect("block");
         b.assigns.retain(|(v, d)| {
-            live_out.contains(v) && !matches!(&d.kind, ExprKind::Register { name } if name == v)
+            // Keep a store whose result is live, OR whose evaluation has an
+            // observable side effect (a call must never be dropped just because
+            // its return value is unused -- that silently deletes the call).
+            (live_out.contains(v) || expr_has_side_effect(d))
+                && !matches!(&d.kind, ExprKind::Register { name } if name == v)
         });
     }
     live_in[&func.entry].clone()
@@ -764,4 +970,71 @@ pub fn sequentialize(b: &Block) -> Result<LBlock, String> {
         stmts,
         term,
     })
+}
+
+#[cfg(test)]
+mod dce_side_effect_tests {
+    use super::*;
+
+    fn reg(n: &str) -> Expr {
+        Expr::register(BitWidth::W64, n)
+    }
+
+    /// Regression: a call whose result is unused must NOT be dropped by the
+    /// block-liveness DCE (it has side effects), and its argument registers must
+    /// stay live-in. This is the bug that silently deleted every function call
+    /// whose return value happened to be overwritten before use.
+    #[test]
+    fn dce_keeps_a_call_with_a_dead_result_and_its_args() {
+        // block 0:  rax = sub_1234(rcx);  goto 1
+        // block 1:  rax = 7;  return rax      (rax from the call is dead)
+        let call = Expr::intrinsic(BitWidth::W64, "sub_1234", vec![reg("rcx")]);
+        let b0 = Block {
+            id: 0,
+            assigns: vec![("rax".to_owned(), call)],
+            stores: vec![],
+            term: Term::Goto(1),
+        };
+        let b1 = Block {
+            id: 1,
+            assigns: vec![("rax".to_owned(), Expr::constant(BitWidth::W64, 7))],
+            stores: vec![],
+            term: Term::Return(vec![("rax".to_owned(), reg("rax"))]),
+        };
+        let mut f = Func {
+            name: "t".to_owned(),
+            entry: 0,
+            blocks: [(0, b0), (1, b1)].into_iter().collect(),
+            params: vec![],
+            notes: vec![],
+        };
+        let live_in = dce(&mut f);
+        let b0 = &f.blocks[&0];
+        assert_eq!(b0.assigns.len(), 1, "the dead-result call must be kept");
+        assert!(
+            expr_has_side_effect(&b0.assigns[0].1),
+            "kept assign is the call"
+        );
+        assert!(live_in.contains("rcx"), "the call's argument stays live-in");
+    }
+
+    /// A genuinely dead pure assignment is still removed (no over-retention).
+    #[test]
+    fn dce_still_drops_a_dead_pure_assign() {
+        let b0 = Block {
+            id: 0,
+            assigns: vec![("rbx".to_owned(), Expr::constant(BitWidth::W64, 9))],
+            stores: vec![],
+            term: Term::Return(vec![("rax".to_owned(), reg("rax"))]),
+        };
+        let mut f = Func {
+            name: "t".to_owned(),
+            entry: 0,
+            blocks: [(0, b0)].into_iter().collect(),
+            params: vec![],
+            notes: vec![],
+        };
+        dce(&mut f);
+        assert!(f.blocks[&0].assigns.is_empty(), "dead pure store removed");
+    }
 }

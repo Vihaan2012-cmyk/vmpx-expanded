@@ -56,6 +56,11 @@ struct Ctx<'a> {
     // import-protected call; we emit a direct GetProcAddress'd API call instead of
     // the (unrunnable) VM thunk.
     imports: BTreeMap<u32, (String, String)>,
+    // Normal PE import table: IAT slot RVA -> (dll, func). A `call`/`jmp` through
+    // `[rip+disp]` naming one of these slots is an ordinary (unprotected) import
+    // reference; we bind it to the real host API so the recompiled image actually
+    // calls printf/etc. instead of a dangling, loader-unresolved slot.
+    iat_imports: BTreeMap<u32, (String, String)>,
     // CFG __guard_dispatch_icall_fptr SLOT rva (from the load config). A
     // `call [that slot]` is a CFG-guarded indirect call with the target in rax;
     // emit a direct `call rax` (the dispatch is just `jmp rax`).
@@ -81,6 +86,18 @@ impl<'a> Ctx<'a> {
     /// `push rax`, junk) and never looks like a clean prologue, while a wrapper
     /// function that merely *reaches* an import does. An undecodable target is
     /// treated as a stub (inline), since we can't run it anyway.
+    /// If `inst`'s first operand is a rip-relative memory reference to a normal
+    /// import-table IAT slot, return that import. Covers `call [rip+disp]` and
+    /// `jmp [rip+disp]` (tail-call thunk) in an ordinary unprotected PE.
+    fn iat_ref(&self, inst: &iced_x86::Instruction) -> Option<&(String, String)> {
+        if inst.op0_kind() == OpKind::Memory && inst.is_ip_rel_memory_operand() {
+            let rva = inst.ip_rel_memory_address().wrapping_sub(self.image_base) as u32;
+            self.iat_imports.get(&rva)
+        } else {
+            None
+        }
+    }
+
     fn target_is_clean_fn(&self, target_va: u64) -> bool {
         let rva = target_va.wrapping_sub(self.image_base) as u32;
         let inst = match decode_one(self.pe, Rva(rva)) {
@@ -588,7 +605,34 @@ fn addr_in_other_fn(ext: &BTreeMap<u32, u32>, r: u32, this_rva: u32) -> bool {
 }
 
 /// Translate one function at `rva`; returns (body, Fx, block-leader rvas).
+/// Full-PE mode (default): emit genuine C -- each function is a plain
+/// `void fn_X(void)`, calls are real nested `fn_T()` calls, control returns via a
+/// real `return`, and there is no `vmpx_run` interpreter loop or per-function
+/// `switch(_e)` dispatcher. Indirect calls go through a normal function-pointer
+/// resolver (`vmpx_icall`). Set `VMPX_EMULATOR=1` to fall back to the threaded-code
+/// interpreter model (needed for VMProtect computed-ret dispatch on protected PEs).
+fn full_pe_mode() -> bool {
+    std::env::var_os("VMPX_EMULATOR").is_none()
+}
+
+/// Branch destination for `loop`/`jrcxz`: an in-function `goto`, else a full-PE
+/// nested-call-and-return (or an emulator `return <addr>`).
+fn loop_dest(t: u64, in_own: bool, full_pe: bool, image_base: u64, fx: &mut Fx) -> String {
+    if in_own {
+        format!("goto L_{:x};", t - image_base)
+    } else {
+        let r = (t.wrapping_sub(image_base)) as u32;
+        fx.called.insert(r);
+        if full_pe {
+            format!("{{ fn_{r:x}(); return 0; }}")
+        } else {
+            format!("return 0x{t:x}ULL;")
+        }
+    }
+}
+
 fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<u32>) {
+    let full_pe = full_pe_mode();
     let mut fx = Fx { called: BTreeSet::new(), dataref: BTreeSet::new(), unhandled: BTreeSet::new(), imports_used: BTreeSet::new() };
     let image_base = ctx.image_base;
     // executable code spans .text AND the VMProtect code sections (.;CG/.O$0) up
@@ -775,8 +819,11 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
         let inst = &decoded[&va];
         let mn = inst.mnemonic();
         let next_ip = va + u64::from(inst.len() as u32);
-        if mn == Mnemonic::Call && own.contains(&next_ip) {
-            leaders.insert(next_ip); // return address is an entry
+        if !full_pe && mn == Mnemonic::Call && own.contains(&next_ip) {
+            // Emulator model: the dispatcher re-enters at the return address, so it is
+            // a leader. Full-PE model issues a real nested call and falls straight
+            // through, so the return address is NOT a dispatch entry.
+            leaders.insert(next_ip);
         }
         if !no_fallthrough(mn) && sorted.get(i + 1).copied() != Some(next_ip) && own.contains(&next_ip) {
             leaders.insert(next_ip);
@@ -816,7 +863,19 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
             _ => true, // indirect call we cannot run natively: trust the binding
         });
         let line = if mn == Mnemonic::Call {
-            if let Some((dll, func)) = import_binding {
+            if let Some((dll, func)) = ctx.iat_ref(&inst) {
+                // Ordinary `call [__imp_func]`: call the real host API directly.
+                // Win64 args are already in rcx/rdx/r8/r9 + the stack shadow slots;
+                // a normal call pushes/pops its own return address (net-zero rsp), so
+                // no cleanup is needed here.
+                fx.imports_used.insert((dll.clone(), func.clone()));
+                let func = func.clone();
+                flag = None;
+                format!(
+                    "rax = IMP_{func} ? ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t))IMP_{func})\
+                     (rcx,rdx,r8,r9,read_u64(rsp+0x20),read_u64(rsp+0x28),read_u64(rsp+0x30),read_u64(rsp+0x38)) : 0;"
+                )
+            } else if let Some((dll, func)) = import_binding {
                 // Import-protected thunk, inlined: skip the obfuscated resolver and call
                 // the real API directly. The engine pushes the thunk's stack args right
                 // before the `call`, and the obfuscated thunk cleans them (callee-cleanup)
@@ -851,17 +910,36 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
                 && inst.is_ip_rel_memory_operand()
                 && (inst.ip_rel_memory_address().wrapping_sub(image_base) as u32) == ctx.cfg_dispatch_rva
             {
-                format!("pushq({}); return rax;", vlit(next_va))
+                // CFG-guarded indirect call: the dispatch is `jmp rax`.
+                if full_pe {
+                    format!("pushq({}); vmpx_icall(rax);", vlit(next_va))
+                } else {
+                    format!("pushq({}); return rax;", vlit(next_va))
+                }
             } else {
                 match inst.op0_kind() {
                     OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
                         let t = inst.near_branch_target();
                         fx.called.insert((t.wrapping_sub(image_base)) as u32);
-                        format!("pushq({}); return {};", vlit(next_va), vlit(t))
+                        if full_pe {
+                            // Real nested call: push the return address (callee's `ret`
+                            // pops it) and invoke the function directly, then fall through.
+                            let t_rva = (t.wrapping_sub(image_base)) as u32;
+                            format!("pushq({}); fn_{t_rva:x}();", vlit(next_va))
+                        } else {
+                            format!("pushq({}); return {};", vlit(next_va), vlit(t))
+                        }
                     }
                     _ => {
                         let tgt = ctx.oval(&mut fx, &inst, 0, 8);
-                        format!("pushq({}); return (uint64_t)VMPX_INDIRECT({tgt});", vlit(next_va))
+                        if full_pe {
+                            // Indirect call through a function pointer: resolve the target
+                            // VA to its function and call it (a normal indirect call, not
+                            // an interpreter dispatch).
+                            format!("pushq({}); vmpx_icall((uint64_t)VMPX_INDIRECT({tgt}));", vlit(next_va))
+                        } else {
+                            format!("pushq({}); return (uint64_t)VMPX_INDIRECT({tgt});", vlit(next_va))
+                        }
                     }
                 }
             }
@@ -878,17 +956,44 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
         } else if matches!(mn, Mnemonic::Iret | Mnemonic::Iretd | Mnemonic::Iretq | Mnemonic::Ud2) {
             "return 0;".to_owned()
         } else if mn == Mnemonic::Jmp {
-            if is_nb_inst(&inst) {
+            if let Some((dll, func)) = ctx.iat_ref(&inst) {
+                // Tail-call import thunk `jmp [__imp_func]`: invoke the real API, then
+                // return to our caller (the API's `ret` would have popped our frame).
+                fx.imports_used.insert((dll.clone(), func.clone()));
+                let func = func.clone();
+                // Tail-call thunk: the thunk was entered via `call`, so a return address
+                // sits at [rsp]; stack args 5-8 are therefore at rsp+0x28..+0x40 (above
+                // the pushed return address + 32-byte shadow space), not rsp+0x20.
+                format!(
+                    "rax = IMP_{func} ? ((uint64_t(*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t))IMP_{func})\
+                     (rcx,rdx,r8,r9,read_u64(rsp+0x28),read_u64(rsp+0x30),read_u64(rsp+0x38),read_u64(rsp+0x40)) : 0; \
+                     {{ uint64_t _t=read_u64(rsp); rsp += 8; return _t; }}"
+                )
+            } else if is_nb_inst(&inst) {
                 let t = inst.near_branch_target();
                 if own.contains(&t) {
                     format!("goto L_{:x};", t - image_base)
                 } else {
-                    fx.called.insert((t.wrapping_sub(image_base)) as u32);
-                    format!("return {};", vlit(t))
+                    let r = (t.wrapping_sub(image_base)) as u32;
+                    fx.called.insert(r);
+                    if full_pe {
+                        // Cross-function tail jump: run the target, then return (its
+                        // `ret` already popped our frame's return address).
+                        format!("fn_{r:x}(); return 0;")
+                    } else {
+                        format!("return {};", vlit(t))
+                    }
                 }
             } else {
                 let tgt = ctx.oval(&mut fx, &inst, 0, 8);
-                format!("return (uint64_t)VMPX_INDIRECT({tgt});")
+                if full_pe {
+                    // Computed/indirect jump: resolve and run the target function, then
+                    // return. (In-function jump-table targets that are not themselves
+                    // function entries are a known gap -- see vmpx_icall.)
+                    format!("{{ uint64_t _t=(uint64_t)VMPX_INDIRECT({tgt}); vmpx_icall(_t); return 0; }}")
+                } else {
+                    format!("return (uint64_t)VMPX_INDIRECT({tgt});")
+                }
             }
         } else if let Some(c) = jcc_condition(&m, &flag) {
             // conditional branch: take target or fall through
@@ -896,8 +1001,13 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
             if own.contains(&t) {
                 format!("if ({c}) goto L_{:x};", t - image_base)
             } else {
-                fx.called.insert((t.wrapping_sub(image_base)) as u32);
-                format!("if ({c}) return {};", vlit(t))
+                let r = (t.wrapping_sub(image_base)) as u32;
+                fx.called.insert(r);
+                if full_pe {
+                    format!("if ({c}) {{ fn_{r:x}(); return 0; }}")
+                } else {
+                    format!("if ({c}) return {};", vlit(t))
+                }
             }
         } else if matches!(mn, Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne) {
             let t = inst.near_branch_target();
@@ -906,12 +1016,12 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
                 (Mnemonic::Loopne, Some(f)) => format!(" && ({})", cond("ne", f)),
                 _ => String::new(),
             };
-            let dest = if own.contains(&t) { format!("goto L_{:x};", t - image_base) } else { format!("return {};", vlit(t)) };
+            let dest = loop_dest(t, own.contains(&t), full_pe, image_base, &mut fx);
             format!("rcx--; if (rcx{extra}) {dest}")
         } else if matches!(mn, Mnemonic::Jrcxz | Mnemonic::Jecxz) {
             let t = inst.near_branch_target();
             let reg = if mn == Mnemonic::Jrcxz { "rcx" } else { "(uint32_t)rcx" };
-            let dest = if own.contains(&t) { format!("goto L_{:x};", t - image_base) } else { format!("return {};", vlit(t)) };
+            let dest = loop_dest(t, own.contains(&t), full_pe, image_base, &mut fx);
             format!("if (({reg})==0) {dest}")
         } else {
             translate_insn(ctx, &mut fx, &inst, &m, w, &own, image_base, &mut flag)
@@ -925,6 +1035,10 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
             if sorted.get(i + 1).copied() != Some(next_va) {
                 if own.contains(&next_va) {
                     out.push(format!("    goto L_{:x};", next_va - image_base));
+                } else if full_pe {
+                    let r = (next_va.wrapping_sub(image_base)) as u32;
+                    fx.called.insert(r);
+                    out.push(format!("    fn_{r:x}(); return 0;"));
                 } else {
                     out.push(format!("    return {};", vlit(next_va)));
                 }
@@ -935,17 +1049,23 @@ fn translate_fn(ctx: &Ctx, rva: u32, owned: &BTreeSet<u32>) -> (String, Fx, Vec<
     // Local dead-flag elimination: within a straight-line run (no label, branch,
     // call or return between), a flag write that is overwritten before any read is
     // dead. Sound regardless of external block entry because the run carries no
-    // control-flow edge. Opt-in (VMPX_FLAG_DCE) so the faithful default is unchanged.
-    if std::env::var_os("VMPX_FLAG_DCE").is_some() {
+    // control-flow edge. On by default in full-PE mode (and via VMPX_FLAG_DCE in the
+    // emulator model, where the faithful byte-stable default is otherwise kept).
+    if full_pe || std::env::var_os("VMPX_FLAG_DCE").is_some() {
         strip_dead_flags(&mut out);
     }
 
-    // entry dispatch: the trampoline calls fn_<rva>(rip) with any of its leaders.
-    // Dispatch coalescing: when the function has a single leader (its own entry),
-    // the trampoline can only ever call it with _e == entry, so the switch is dead
-    // scaffolding -- fall straight into the body. Sound (semantics-preserving) and
-    // gated with the rest of the optimizer so the faithful default is byte-stable.
-    let body = if std::env::var_os("VMPX_FLAG_DCE").is_some() && leaders.len() == 1 {
+    // Full-PE function: a plain `uint64_t fn_X(void)` (return value is the popped
+    // return address, which callers ignore). No `switch(_e)` dispatcher -- execution
+    // simply enters at the top and flows through real nested calls.
+    let body = if full_pe {
+        format!(
+            "uint64_t fn_{rva:x}(void) {{\n{}\n    return 0;\n}}",
+            out.join("\n")
+        )
+    } else if std::env::var_os("VMPX_FLAG_DCE").is_some() && leaders.len() == 1 {
+        // Emulator model, dispatch coalescing: a single-leader function can only be
+        // entered at its own entry, so the switch is dead scaffolding.
         format!(
             "uint64_t fn_{rva:x}(uint64_t _e) {{\n    (void)_e;\n{}\n    return 0;\n}}",
             out.join("\n")
@@ -2827,6 +2947,7 @@ fn runtime_preamble() -> String {
 /// Entry point: direct-recompile the call-closure rooted at `seed_rva`.
 pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOptions) -> Result<DirectUnit, String> {
     let report = pe.report();
+    let full_pe = full_pe_mode();
     let image_base = report.optional.image_base.0;
     // highest mapped RVA, as the image-span ceiling for symbolization
     let image_size = pe
@@ -2875,7 +2996,22 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
         .map(|s| u64::from(s.virtual_address.0) + u64::from(s.virtual_size))
         .max()
         .unwrap_or(0x363000);
-    let ctx = Ctx { pe, img, image_base, image_size, ext, imports, cfg_dispatch_rva, exec_ceiling };
+    // Normal import table -> IAT-slot bindings. For a plain (unprotected) PE this
+    // is where printf/CreateFile/... live; wiring them is what makes the recompiled
+    // image genuinely runnable instead of silently no-op'ing every API call.
+    let mut iat_imports: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    for module in &report.imports {
+        let dll = module.name.clone();
+        for sym in &module.entries {
+            let func = match (&sym.name, sym.ordinal) {
+                (Some(n), _) => n.clone(),
+                (None, Some(ord)) => format!("ordinal_{ord}"),
+                _ => continue,
+            };
+            iat_imports.insert(sym.iat_rva.0, (dll.clone(), func));
+        }
+    }
+    let ctx = Ctx { pe, img, image_base, image_size, ext, imports, iat_imports, cfg_dispatch_rva, exec_ceiling };
 
     // bounded call closure
     let mut bodies: BTreeMap<u32, String> = BTreeMap::new();
@@ -2950,10 +3086,14 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
     // the VMProtect code sections .;CG/.O$0), which hold native mutated code and
     // the VM interpreter -- all faithfully runnable.
     {
+        // Whole-image mode wants maximal coverage (every indirect-call target becomes
+        // real code); a bounded `--rva` closure must honor `--closure-limit` instead, or
+        // the code-pointer fixpoint transitively drags in the whole image (indirect
+        // targets past the limit fall back to boundary stubs). VMPX_FIXPOINT_CAP overrides.
         let fxcap: usize = std::env::var("VMPX_FIXPOINT_CAP")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or(40_000);
+            .unwrap_or(if opts.all { 40_000 } else { opts.closure_limit.saturating_sub(bodies.len()) });
         let exec_end = ctx.exec_ceiling as u32;
         let is_text_code = |t: u32| t < exec_end && ctx.classify_code(t);
         let mut work: Vec<u32> = all_called.iter().copied().filter(|t| !bodies.contains_key(t) && is_text_code(*t)).collect();
@@ -2983,52 +3123,86 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
         }
     }
 
+    let runnable = std::env::var_os("VMPX_RUNNABLE").is_some();
     // resolve data objects + recursive pointer fix-ups
     let mut data_objs: BTreeMap<u32, DataObj> = BTreeMap::new();
     let mut fixups: Vec<(u32, usize, bool, u32)> = Vec::new(); // (data, off, is_code, target)
-    let mut dq: Vec<u32> = all_dataref.iter().copied().collect();
-    while let Some(rva) = dq.pop() {
-        if data_objs.contains_key(&rva) {
-            continue;
-        }
-        // string?
-        if let Some(win) = ctx.read_at(rva, 200) {
-            if let Some(len) = c_string_len(win) {
-                let bytes = &win[..len];
-                data_objs.insert(rva, DataObj::Str(escape_c(bytes)));
-                continue;
-            }
-        }
-        let sz = 64usize;
-        let bytes = ctx.read_at(rva, sz).map(<[u8]>::to_vec).unwrap_or_default();
-        // scan 8-byte slots for image pointers -> symbolize recursively
-        let mut off = 0usize;
-        while off + 8 <= bytes.len() {
-            let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-            if p >= image_base && p < image_base + image_size {
-                let t = (p.wrapping_sub(image_base)) as u32;
-                if ctx.ext.contains_key(&t) || ctx.classify_code(t) {
-                    // pointer into executable memory -> code (&fn_), not a copy
-                    fixups.push((rva, off, true, t));
-                    all_called.insert(t);
-                } else {
-                    fixups.push((rva, off, false, t));
-                    if !data_objs.contains_key(&t) {
-                        dq.push(t);
+    if runnable {
+        // Runnable mode: every DATA_x is just an alias into the live g_image, so there is
+        // no reason to embed any bytes or chase the data pointer graph (that crawl can
+        // balloon the output to 100s of MB on a large image). We only need to discover
+        // *code* pointers sitting in directly-referenced data -- vtables / callback tables
+        // -- so those functions join the emitted closure and vmpx_icall can resolve them.
+        // One level, no recursion into data, no byte storage, no fix-ups.
+        for &rva in &all_dataref {
+            if let Some(bytes) = ctx.read_at(rva, 64) {
+                let mut off = 0usize;
+                while off + 8 <= bytes.len() {
+                    let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    if p >= image_base && p < image_base + image_size {
+                        let t = (p.wrapping_sub(image_base)) as u32;
+                        if ctx.ext.contains_key(&t) || ctx.classify_code(t) {
+                            all_called.insert(t);
+                        }
                     }
+                    off += 8;
                 }
             }
-            off += 8;
+            data_objs.insert(rva, DataObj::Bytes(Vec::new()));
         }
-        data_objs.insert(rva, DataObj::Bytes(bytes));
+    } else {
+        let mut dq: Vec<u32> = all_dataref.iter().copied().collect();
+        while let Some(rva) = dq.pop() {
+            if data_objs.contains_key(&rva) {
+                continue;
+            }
+            // string?
+            if let Some(win) = ctx.read_at(rva, 200) {
+                if let Some(len) = c_string_len(win) {
+                    let bytes = &win[..len];
+                    data_objs.insert(rva, DataObj::Str(escape_c(bytes)));
+                    continue;
+                }
+            }
+            let sz = 64usize;
+            let bytes = ctx.read_at(rva, sz).map(<[u8]>::to_vec).unwrap_or_default();
+            // scan 8-byte slots for image pointers -> symbolize recursively
+            let mut off = 0usize;
+            while off + 8 <= bytes.len() {
+                let p = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                if p >= image_base && p < image_base + image_size {
+                    let t = (p.wrapping_sub(image_base)) as u32;
+                    if ctx.ext.contains_key(&t) || ctx.classify_code(t) {
+                        // pointer into executable memory -> code (&fn_), not a copy
+                        fixups.push((rva, off, true, t));
+                        all_called.insert(t);
+                    } else {
+                        fixups.push((rva, off, false, t));
+                        if !data_objs.contains_key(&t) {
+                            dq.push(t);
+                        }
+                    }
+                }
+                off += 8;
+            }
+            data_objs.insert(rva, DataObj::Bytes(bytes));
+        }
     }
 
     // ---- emit ----
     let mut p = runtime_preamble();
     let all_fns: BTreeSet<u32> = bodies.keys().copied().chain(all_called.iter().copied()).collect();
-    p.push_str("// ---- forward declarations ----\nvoid vmpx_run(uint64_t);\n");
-    for r in &all_fns {
-        p.push_str(&format!("uint64_t fn_{r:x}(uint64_t);\n"));
+    p.push_str("// ---- forward declarations ----\n");
+    if full_pe {
+        p.push_str("static void vmpx_icall(uint64_t);\n");
+        for r in &all_fns {
+            p.push_str(&format!("uint64_t fn_{r:x}(void);\n"));
+        }
+    } else {
+        p.push_str("void vmpx_run(uint64_t);\n");
+        for r in &all_fns {
+            p.push_str(&format!("uint64_t fn_{r:x}(uint64_t);\n"));
+        }
     }
     // ---- recovered imports (bound at runtime via interception) ----
     if !imports_used.is_empty() {
@@ -3064,7 +3238,6 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
     } else {
         p.push_str("#include <windows.h>\n// ---- recovered imports (none inlined; thunks run via trampoline) ----\nstatic void init_imports(){}\n");
     }
-    let runnable = std::env::var_os("VMPX_RUNNABLE").is_some();
     p.push_str("// ---- recovered data (sized; pointers patched at init) ----\n");
     if runnable {
         // Runnable mode: every DATA object is an ALIAS into the live g_image (mapped
@@ -3156,8 +3329,10 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
         // reached at runtime, a bogus `ret` here jumps to a stale stack value (wild
         // jump). Instead record it as a coverage gap (same format as the dispatcher's
         // no-fn path) and STOP, so the coverage loop seeds+expands it next round.
+        let sig = if full_pe { "void" } else { "uint64_t _e" };
+        let voidcast = if full_pe { "" } else { "(void)_e; " };
         p.push_str(&format!(
-            "uint64_t fn_{r:x}(uint64_t _e){{ (void)_e; FILE* gf=fopen(\"gaps.txt\",\"w\"); if(gf){{ fprintf(gf,\"{r:x}\\n\"); fclose(gf); }} fprintf(stderr,\"BOUNDARY-STUB reached rva={r:x} -> gap\\n\"); return 0; }} // boundary stub\n"
+            "uint64_t fn_{r:x}({sig}){{ {voidcast}FILE* gf=fopen(\"gaps.txt\",\"w\"); if(gf){{ fprintf(gf,\"{r:x}\\n\"); fclose(gf); }} fprintf(stderr,\"BOUNDARY-STUB reached rva={r:x} -> gap\\n\"); return 0; }} // boundary stub\n"
         ));
         block_owner.entry(*r).or_insert(*r);
     }
@@ -3167,7 +3342,8 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
     // rip to this loop, which binary-searches the owning block function and calls it;
     // the guest stack (rsp) is the sole control authority, so VMProtect's shared-frame
     // push/computed-ret style is reproduced exactly.
-    p.push_str("// ---- block-dispatch trampoline ----\ntypedef uint64_t (*blkfn)(uint64_t);\n");
+    let blkfn_ty = if full_pe { "typedef uint64_t (*blkfn)(void);\n" } else { "typedef uint64_t (*blkfn)(uint64_t);\n" };
+    p.push_str(&format!("// ---- block/indirect-call dispatch table ----\n{blkfn_ty}"));
     p.push_str(&format!("static const uint64_t g_rvas[{}] = {{\n", block_owner.len().max(1)));
     let mut owners: Vec<String> = Vec::with_capacity(block_owner.len());
     {
@@ -3205,6 +3381,17 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
     p.push_str(
         "static blkfn blk_lookup(uint64_t va){ int lo=0, hi=g_nblk-1; while(lo<=hi){ int mid=(lo+hi)>>1; uint64_t v=g_rvas[mid]; if(v==va) return g_fns[mid]; if(v<va) lo=mid+1; else hi=mid-1; } return 0; }\n",
     );
+    if full_pe {
+        // Full-PE indirect call: resolve the computed target to its C function and
+        // call it directly (a normal function-pointer call). An out-of-image target
+        // is a real DLL export -- invoke it natively with the Win64 ABI pulled from
+        // the global register state, then pop the return address the call site pushed.
+        p.push_str(
+            "static void vmpx_icall(uint64_t va){ blkfn f=blk_lookup(va); if(f){ f(); return; }\n\
+             ApiIO _io={va,rcx,rdx,r8,r9,read_u64(rsp+0x28),read_u64(rsp+0x30),read_u64(rsp+0x38),read_u64(rsp+0x40),0,0,0,0,0,0,0};\n\
+             vmpx_apicall(&_io); rax=_io.o_rax; rcx=_io.o_rcx; rdx=_io.o_rdx; r8=_io.o_r8; r9=_io.o_r9; r10=_io.o_r10; r11=_io.o_r11; rsp+=8; }\n",
+        );
+    }
     // An rip outside the image is an external (DLL) target reached by a computed
     // call/jmp the import table didn't bind: call it natively with the Win64 ABI
     // from the global registers, then pop the pushed return address and continue.
@@ -3378,17 +3565,74 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
              }}\n\
              FILE* ff=fopen(\"fault.txt\",\"w\"); if(ff){{ fprintf(ff,\"code=%lx acc_type=%llu acc_addr=%llx hostrip=%llx curblk=%llx lazymaps=%llu\\n\", c, (unsigned long long)ep->ExceptionRecord->ExceptionInformation[0], addr, (unsigned long long)ep->ContextRecord->Rip, (unsigned long long)g_curblk, (unsigned long long)g_lazymaps); fclose(ff); }}\n\
            }}\n\
-           return 0; /* EXCEPTION_CONTINUE_SEARCH */ }}\n\
-         void vmpx_run(uint64_t rip){{ unsigned long long guard=0,n=0,api=0; uint64_t last=0; AddVectoredExceptionHandler(1,(PVECTORED_EXCEPTION_HANDLER)vmpx_veh); vmpx_watch_init(); vmpx_seed_iat(); FILE* tr=getenv(\"VMPX_NOTRACE\")?0:fopen(\"ourtrace.txt\",\"w\"); if(tr) setvbuf(tr,0,_IONBF,0);\n\
+           return 0; /* EXCEPTION_CONTINUE_SEARCH */ }}\n",
+    ));
+    if !full_pe {
+        p.push_str(&format!(
+            "         void vmpx_run(uint64_t rip){{ unsigned long long guard=0,n=0,api=0; uint64_t last=0; AddVectoredExceptionHandler(1,(PVECTORED_EXCEPTION_HANDLER)vmpx_veh); vmpx_watch_init(); vmpx_seed_iat(); FILE* tr=getenv(\"VMPX_NOTRACE\")?0:fopen(\"ourtrace.txt\",\"w\"); if(tr) setvbuf(tr,0,_IONBF,0);\n\
          while(rip){{ if(++guard>4000000000ULL) break; blkfn f=blk_lookup(rip); if(f){{ guard=0; last=rip; g_curblk=rip-0x{image_base:x}ULL; vmpx_cap(); if(tr&&n<2000000) fprintf(tr,\"%llx rsp=%llx rax=%llx rbx=%llx rsi=%llx r8=%llx r9=%llx\\n\",(unsigned long long)(rip-0x{image_base:x}ULL),(unsigned long long)rsp,(unsigned long long)rax,(unsigned long long)rbx,(unsigned long long)rsi,(unsigned long long)r8,(unsigned long long)r9); n++; rip=f(rip); continue; }}\n\
          if(rip < 0x{image_base:x}ULL || rip >= 0x{hi:x}ULL){{ api++; if(tr) fprintf(tr,\"API %llx\\n\",(unsigned long long)rip); if(rip >= (uint64_t)(uintptr_t)g_stack && rip < (uint64_t)(uintptr_t)g_stack+g_stack_size){{ unsigned char* _sp=(unsigned char*)(uintptr_t)rip; if(tr){{ fprintf(tr,\"STACKJMP %llx bytes:\",(unsigned long long)rip); for(int _i=0;_i<32;_i++) fprintf(tr,\" %02x\",_sp[_i]); fprintf(tr,\"\\n\"); }} break; }} {{ uint64_t _co=0; if(vmpx_critsec_call(rip,rcx,&_co)){{ rax=_co; rip=read_u64(rsp); rsp+=8; continue; }} }} {{ uint64_t _ho=0; if(vmpx_heap_call(rip,rdx,r8,r9,&_ho)){{ rax=_ho; rip=read_u64(rsp); rsp+=8; continue; }} }} {{ ApiIO _io={{rip,rcx,rdx,r8,r9,read_u64(rsp+0x28),read_u64(rsp+0x30),read_u64(rsp+0x38),read_u64(rsp+0x40),0,0,0,0,0,0,0}}; vmpx_apicall(&_io); rax=_io.o_rax; if(!g_poison){{ rcx=_io.o_rcx; rdx=_io.o_rdx; r8=_io.o_r8; r9=_io.o_r9; r10=_io.o_r10; r11=_io.o_r11; }} else {{ rcx=rdx=r8=r9=r10=r11=0xDEADBEEFDEADBEEFULL; }} }} rip=read_u64(rsp); rsp+=8; continue; }}\n\
          /* first in-image coverage gap: record it, then STOP (no cascade unwind). */\n\
          {{ FILE* gf=fopen(\"gaps.txt\",\"w\"); if(gf){{ fprintf(gf,\"%llx\\n\",(unsigned long long)(rip-0x{image_base:x}ULL)); fclose(gf); }} if(tr) fprintf(tr,\"GAP %llx\\n\",(unsigned long long)(rip-0x{image_base:x}ULL)); }} break; }}\n\
          if(tr) fclose(tr); fprintf(stderr,\"vmpx_run: %llu blocks, %llu api, stop rip=%llx (prev block rva=%llx)\\n\",n,api,(unsigned long long)rip,(unsigned long long)(last-0x{image_base:x}ULL)); }}\n",
-        hi = image_base + image_size
-    ));
+            hi = image_base + image_size
+        ));
+    }
     if std::env::var_os("VMPX_RUNNABLE").is_some() {
         let entry_rva = u64::from(report.optional.address_of_entry_point.0);
+        // Launch: full-PE calls the recompiled entry function directly (installing the
+        // lazy-map VEH first); the emulator model hands the entry rip to vmpx_run.
+        let launch = if full_pe {
+            // vmpx_seed_iat is a VMProtect-specific IAT-cookie hack; a plain PE's imports
+            // are already bound (init_imports + vmpx_bind_imports), so skip it.
+            format!(
+                "AddVectoredExceptionHandler(1,(PVECTORED_EXCEPTION_HANDLER)vmpx_veh); vmpx_watch_init(); vmpx_cs_override(); pushq(0); fn_{entry_rva:x}();"
+            )
+        } else {
+            format!("vmpx_run(0x{image_base:x}ULL + 0x{entry_rva:x}ULL);")
+        };
+        // Critical-section shim: the recompiled image runs single-threaded, and faithful
+        // CRT lock *initialization* (InitializeCriticalSectionEx via the initializer
+        // table) does not always take effect, leaving a zeroed RTL_CRITICAL_SECTION whose
+        // null DebugInfo makes ntdll's RtlEnterCriticalSection fault. Point the lock APIs
+        // the image actually imports at a no-op so acquisition is safe regardless of init
+        // state. (Full-PE runnable only; single-threaded, so lock semantics are moot.)
+        let cs_override = if full_pe {
+            const CS_FNS: &[&str] = &[
+                "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
+                "InitializeCriticalSection", "InitializeCriticalSectionEx",
+                "InitializeCriticalSectionAndSpinCount", "TryEnterCriticalSection",
+            ];
+            // Heap APIs: the CRT stashes its heap handle (GetProcessHeap/HeapCreate) in a
+            // global during startup; when that init path doesn't take effect the handle is
+            // 0 and ntdll's RtlFreeHeap/RtlAllocateHeap faults. Route every heap call at
+            // the host process heap, ignoring the guest handle -- all allocations then come
+            // from one consistent heap, so alloc/free/realloc/size stay coherent.
+            let mut body = String::from(
+                "static int vmpx_ptr_ok(void* p){ MEMORY_BASIC_INFORMATION _m; if(!p) return 0; if(VirtualQuery(p,&_m,sizeof(_m))!=sizeof(_m)) return 0; if(_m.State!=MEM_COMMIT) return 0; DWORD pr=_m.Protect & 0xFF; if(pr==PAGE_NOACCESS||pr==0||pr==PAGE_GUARD) return 0; return 1; }\n\
+                 static uint64_t vmpx_cs_noop(uint64_t a1,uint64_t a2,uint64_t a3,uint64_t a4,uint64_t a5,uint64_t a6,uint64_t a7,uint64_t a8){ (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; return 1; }\n\
+                 static uint64_t vmpx_HeapAlloc(uint64_t h,uint64_t fl,uint64_t sz,uint64_t a4,uint64_t a5,uint64_t a6,uint64_t a7,uint64_t a8){ (void)h;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; return (uint64_t)(uintptr_t)HeapAlloc(GetProcessHeap(),(DWORD)(fl & 0x8),(SIZE_T)sz); }\n\
+                 static uint64_t vmpx_HeapReAlloc(uint64_t h,uint64_t fl,uint64_t p,uint64_t sz,uint64_t a5,uint64_t a6,uint64_t a7,uint64_t a8){ (void)h;(void)a5;(void)a6;(void)a7;(void)a8; if(p && (!vmpx_ptr_ok((LPVOID)(uintptr_t)p) || !HeapValidate(GetProcessHeap(),0,(LPVOID)(uintptr_t)p))){ void* q=HeapAlloc(GetProcessHeap(),(DWORD)(fl&0x8),(SIZE_T)sz); return (uint64_t)(uintptr_t)q; } return (uint64_t)(uintptr_t)HeapReAlloc(GetProcessHeap(),(DWORD)(fl & 0x8),(LPVOID)(uintptr_t)p,(SIZE_T)sz); }\n\
+                 static uint64_t vmpx_HeapFree(uint64_t h,uint64_t fl,uint64_t p,uint64_t a4,uint64_t a5,uint64_t a6,uint64_t a7,uint64_t a8){ (void)h;(void)fl;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; if(!p) return 1; if(!vmpx_ptr_ok((LPVOID)(uintptr_t)p)) return 1; if(!HeapValidate(GetProcessHeap(),0,(LPVOID)(uintptr_t)p)) return 1; /* wild/foreign/static pointer: skip (leak) rather than fault or corrupt */ return (uint64_t)HeapFree(GetProcessHeap(),0,(LPVOID)(uintptr_t)p); }\n\
+                 static uint64_t vmpx_HeapSize(uint64_t h,uint64_t fl,uint64_t p,uint64_t a4,uint64_t a5,uint64_t a6,uint64_t a7,uint64_t a8){ (void)h;(void)fl;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8; if(p && (!vmpx_ptr_ok((LPVOID)(uintptr_t)p) || !HeapValidate(GetProcessHeap(),0,(LPVOID)(uintptr_t)p))) return (uint64_t)-1; return (uint64_t)HeapSize(GetProcessHeap(),0,(LPVOID)(uintptr_t)p); }\n\
+                 static void vmpx_cs_override(){ ",
+            );
+            for f in CS_FNS {
+                if imports_used.iter().any(|(_, fun)| fun == f) {
+                    body.push_str(&format!("IMP_{f} = (void*)vmpx_cs_noop; "));
+                }
+            }
+            for f in ["HeapAlloc", "HeapReAlloc", "HeapFree", "HeapSize"] {
+                if imports_used.iter().any(|(_, fun)| fun == f) {
+                    body.push_str(&format!("IMP_{f} = (void*)vmpx_{f}; "));
+                }
+            }
+            body.push_str("}\n");
+            body
+        } else {
+            String::new()
+        };
+        p.push_str(&cs_override);
         p.push_str(&format!(
             "// ---- runnable bootstrap: map the image at its base, bind imports, call the entry ----\n\
              static void vmpx_bind_imports(uint8_t* img){{\n\
@@ -3430,7 +3674,7 @@ pub fn emit_direct(pe: &PeImage<'_>, img: &[u8], seed_rva: u32, opts: DirectOpti
                /* bind imports LAST so the resolved IAT addresses win over any\n\
                   init_data fixup that touches an .idata slot. */\n\
                if(g_image) vmpx_bind_imports(g_image);\n\
-               vmpx_run(0x{image_base:x}ULL + 0x{entry_rva:x}ULL);\n\
+               {launch}\n\
                return 0;\n\
              }}\n",
         ));

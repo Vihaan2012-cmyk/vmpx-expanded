@@ -472,6 +472,17 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
         Vec::new()
     };
 
+    // Post-structuring DCE: drop assignments nothing reads (e.g. the stale
+    // `rsp = a1` copy once stack-var recovery folded the frame, or a dead `rax`
+    // scratch). Then drop any parameter the body no longer references -- the stack
+    // pointer is never a real argument, so this removes the `(…, u64 a1)` noise and
+    // leaves a signature of the arguments the function actually uses.
+    opt::dead_store_elim(&mut body);
+    opt::dce_body(&mut body);
+    let mut referenced: BTreeSet<String> = BTreeSet::new();
+    opt::stmt_reads(&body, &mut referenced);
+    params.retain(|p| referenced.contains(p));
+
     // variable widths for declarations
     let mut decl: BTreeMap<String, BitWidth> = BTreeMap::new();
     collect_decls(&body, &mut decl);
@@ -479,6 +490,8 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     for (name, w) in &frame_slots {
         decl.entry(name.clone()).or_insert(*w);
     }
+    // Drop declarations for locals nothing reads (dead after DCE / unused slots).
+    decl.retain(|k, _| referenced.contains(k) || params.contains(k));
     let mut assigned: BTreeSet<String> = decl.keys().cloned().collect();
     // flat form: assignments live in label sections; collect from them
     let _ = &mut assigned;

@@ -764,6 +764,76 @@ pub fn nested_entry_stub(pe: &PeImage<'_>, target: Rva) -> Option<(Rva, VmEntryC
 /// # Errors
 ///
 /// Returns a note describing the first thing the stub does that is not modelled.
+/// Linearize the bootstrap stub for the frame walk, inlining real `call`s to shared
+/// VM helpers (bounded depth + instruction budget) so a VSP capture performed inside
+/// a helper is reached. The `call`/`ret` instructions are kept in the stream; the
+/// walker models the return-address push at the call and pops it at the matching
+/// `ret`. Only inlines when the symbolic codec is enabled, so the sound default path
+/// (which refuses a bootstrap with a real call) is unchanged.
+fn build_frame_stream(
+    pe: &PeImage<'_>,
+    entry: Rva,
+    limits: DirectJumpTraceLimits,
+    depth: u32,
+    budget: &mut usize,
+    out: &mut Vec<vmpx_disasm::DecodedInstruction>,
+) {
+    const MAX_DEPTH: u32 = 3;
+    let Ok(trace) = trace_direct_jump_fragments(pe, entry, limits) else {
+        return;
+    };
+    let follow = crate::symbolic_hook::multi_stage_codec_enabled();
+    for decoded in trace.instructions() {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        out.push(decoded.clone());
+        let ins = &decoded.instruction;
+        let real_call = ins.is_call_near() && ins.near_branch64() != ins.next_ip();
+        if real_call && follow && depth < MAX_DEPTH {
+            if let Some(target) = decoded.direct_target_rva(pe) {
+                build_frame_stream(pe, target, limits, depth + 1, budget, out);
+            }
+        }
+    }
+}
+
+/// Detect the VSP register from the bootstrap stream when the role-assigned one has
+/// no capture (the dispatch-ambiguous case). The VSP cursor is the register loaded
+/// from RSP (`mov reg,rsp` / `lea reg,[rsp+disp]`); RBP is deprioritized because it
+/// is usually the frame pointer, not the VM stack pointer. Keeps the role's VSP when
+/// it does capture, and is inert unless the symbolic codec is enabled.
+fn detect_vsp_register(stream: &[vmpx_disasm::DecodedInstruction], role_vsp: Register) -> Register {
+    if !crate::symbolic_hook::multi_stage_codec_enabled()
+        || stream
+            .iter()
+            .any(|d| vsp_capture_top_offset(&d.instruction, role_vsp).is_some())
+    {
+        return role_vsp;
+    }
+    let mut rbp_fallback: Option<Register> = None;
+    for d in stream {
+        let ins = &d.instruction;
+        let cap = crate::native_context::is_cursor_capture(ins).or_else(|| {
+            (ins.mnemonic() == Mnemonic::Lea
+                && ins.op0_kind() == OpKind::Register
+                && ins.op0_register().size() == 8
+                && ins.op0_register() != Register::RSP
+                && ins.memory_base() == Register::RSP
+                && ins.memory_index() == Register::None)
+                .then(|| canonical(ins.op0_register()))
+        });
+        if let Some(reg) = cap {
+            if reg != Register::RBP {
+                return reg;
+            }
+            rbp_fallback.get_or_insert(reg);
+        }
+    }
+    rbp_fallback.unwrap_or(role_vsp)
+}
+
 pub fn recover_entry_frame(
     pe: &PeImage<'_>,
     entry: Rva,
@@ -815,7 +885,17 @@ pub fn recover_entry_frame(
         continuation: call.next_rva().ok_or("call continuation overflows")?,
     });
 
-    let target = trace_direct_jump_fragments(pe, call_target, limits).map_err(|e| e.to_string())?;
+    // The bootstrap stub, with real calls to shared VM helpers inlined so a VSP
+    // capture inside a helper is reached (not just the linear fall-through).
+    let mut stream: Vec<vmpx_disasm::DecodedInstruction> = Vec::new();
+    let mut budget = 200_000usize;
+    build_frame_stream(pe, call_target, limits, 0, &mut budget, &mut stream);
+    // The role-assigned VSP can be unresolved on a heavily-protected bootstrap (the
+    // dispatch-ambiguous case), leaving `no VSP capture reached`. The VSP capture is
+    // structurally `mov/lea <reg>, rsp[+disp]`, so detect it directly from the stream:
+    // keep the role's VSP if it has a capture here, else take the register actually
+    // loaded from RSP. Only fires with the symbolic codec, so the sound path is intact.
+    let vsp = detect_vsp_register(&stream, vsp);
     let relocations = relocation_slots(pe);
     let mut state = StubState {
         stack,
@@ -824,13 +904,14 @@ pub fn recover_entry_frame(
         factory: InstructionInfoFactory::new(),
         popped: BTreeMap::new(),
     };
-    let mut remaining = target.instructions();
     let mut capture = None;
-    for decoded in remaining.by_ref() {
+    let mut cap_idx = stream.len();
+    for (i, decoded) in stream.iter().enumerate() {
         let instruction = &decoded.instruction;
         if let Some(top_offset) = vsp_capture_top_offset(instruction, vsp) {
             capture = Some(top_offset);
             update_provenance(&mut state.factory, instruction, &mut state.provenance);
+            cap_idx = i;
             break;
         }
         exposed |= exposes_stack_pointer(instruction);
@@ -843,9 +924,14 @@ pub fn recover_entry_frame(
     // The stub keeps pushing below the captured VSP before the VM starts, so
     // those cells hold stub-written values. Any failure to model them keeps the
     // captured-frame result unchanged.
-    let (cells, top_offset) =
-        extend_below_capture(&mut state, remaining, relocations.as_ref(), vsp, top_offset)
-            .unwrap_or((captured, top_offset));
+    let (cells, top_offset) = extend_below_capture(
+        &mut state,
+        stream.get(cap_idx + 1..).unwrap_or(&[]).iter(),
+        relocations.as_ref(),
+        vsp,
+        top_offset,
+    )
+    .unwrap_or((captured, top_offset));
     Ok((cells, top_offset, exposed))
 }
 
@@ -888,6 +974,27 @@ impl StubState {
                 call_site: decoded.rva,
                 continuation,
             });
+            return Ok(());
+        }
+        // A real (non push-idiom) near call: model the 8-byte return-address push and
+        // continue. The frame walk follows the callee inline (see `recover_entry_frame`),
+        // so the callee's own pushes / VSP capture are modeled on top of this cell, and
+        // the callee's `ret` (below) pops it back off. Gated with the symbolic codec so
+        // the sound default path is unchanged.
+        if instruction.is_call_near() && crate::symbolic_hook::multi_stage_codec_enabled() {
+            let continuation = decoded
+                .next_rva()
+                .ok_or_else(|| format!("call continuation overflows at {}", decoded.rva))?;
+            self.stack.push(NativeFrameSource::ReturnAddress { call_site: decoded.rva, continuation });
+            update_provenance(&mut self.factory, instruction, &mut self.provenance);
+            return Ok(());
+        }
+        // `ret` ending an inlined callee: pop the return address the matching call pushed
+        // (the callee balanced its own pushes), restoring the caller's frame.
+        if instruction.flow_control() == FlowControl::Return
+            && crate::symbolic_hook::multi_stage_codec_enabled()
+        {
+            self.stack.pop();
             return Ok(());
         }
         match instruction.flow_control() {

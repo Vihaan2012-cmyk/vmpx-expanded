@@ -1783,3 +1783,87 @@ fn lift_default(build: impl FnOnce(&mut CodeAssembler)) -> Result<Sem, LiftError
     let bytes = asm.assemble(0x1000).expect("assemble");
     lift_bytes_with(&NativeAlgebra, &bytes, 0x1000, LiftOptions::default())
 }
+
+#[test]
+fn bmi2_variable_shift_and_rorx() {
+    use iced_x86::code_asm::ebp;
+    for seed in 0..12u64 {
+        let c = input_value(seed, "rcx_in") as u32;
+        let d = input_value(seed, "rdx_in") as u32;
+        // shlx eax, ecx, edx  => eax = ecx << (edx & 31)
+        let sem = ok(|a| a.shlx(eax, ecx, edx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c << (d & 31), "shlx");
+        // shrx
+        let sem = ok(|a| a.shrx(eax, ecx, edx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c >> (d & 31), "shrx");
+        // sarx
+        let sem = ok(|a| a.sarx(eax, ecx, edx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, ((c as i32) >> (d & 31)) as u32, "sarx");
+        // rorx eax, ecx, 5 => eax = ror(ecx, 5)
+        let sem = ok(|a| a.rorx(eax, ecx, 5u32).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c.rotate_right(5), "rorx");
+        // 64-bit shlx rax, rcx, rdx
+        let c64 = input_value(seed, "rcx_in");
+        let d64 = input_value(seed, "rdx_in");
+        let sem = ok(|a| a.shlx(rax, rcx, rdx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed), c64 << (d64 & 63), "shlx64");
+        let _ = ebp;
+    }
+}
+
+#[test]
+fn bmi1_andn() {
+    for seed in 0..12u64 {
+        let c = input_value(seed, "rcx_in") as u32;
+        let d = input_value(seed, "rdx_in") as u32;
+        // andn eax, ecx, edx => eax = (~ecx) & edx
+        let sem = ok(|a| a.andn(eax, ecx, edx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, (!c) & d, "andn");
+    }
+}
+
+#[test]
+fn bmi_count_and_bls_and_mulx() {
+    for seed in 1..14u64 {
+        let c = input_value(seed, "rcx_in") as u32;
+        // tzcnt/lzcnt/popcnt are intrinsics -> just assert they lift and the value
+        // node is present (semantics checked by the intrinsic evaluator elsewhere).
+        assert!(lift(|a| a.tzcnt(eax, ecx).unwrap()).is_ok(), "tzcnt");
+        assert!(lift(|a| a.lzcnt(eax, ecx).unwrap()).is_ok(), "lzcnt");
+        assert!(lift(|a| a.popcnt(eax, ecx).unwrap()).is_ok(), "popcnt");
+        // blsi/blsr/blsmsk have closed-form values -> differential check.
+        let sem = ok(|a| a.blsi(eax, ecx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c & c.wrapping_neg(), "blsi");
+        let sem = ok(|a| a.blsr(eax, ecx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c & c.wrapping_sub(1), "blsr");
+        let sem = ok(|a| a.blsmsk(eax, ecx).unwrap());
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, c ^ c.wrapping_sub(1), "blsmsk");
+        // mulx: {edx:eax grouping} -- rdx*src. mulx ebx, eax, ecx => edx*ecx, hi->ebx lo->eax
+        let sem = ok(|a| a.mulx(ebx, eax, ecx).unwrap());
+        let d = input_value(seed, "rdx_in") as u32;
+        let prod = u64::from(d) * u64::from(c);
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rax], seed) as u32, prod as u32, "mulx lo");
+        assert_eq!(eval_expr(&sem.regs[&Gpr::Rbx], seed) as u32, (prod >> 32) as u32, "mulx hi");
+    }
+}
+
+#[test]
+fn x87_fpu_lifts_not_refused() {
+    use iced_x86::code_asm::qword_ptr;
+    // int load (push) / float load / arith on memory / store+pop
+    assert!(lift(|a| {
+        a.fild(dword_ptr(rcx)).unwrap();      // push (int->f64)
+        a.fadd(qword_ptr(rdx)).unwrap();      // st0 += *rdx
+        a.fistp(dword_ptr(rax)).unwrap();     // store int, pop
+    }).is_ok(), "fild/fadd/fistp");
+    // ficomp -- the exact mnemonic that refused in NinjaRipper CFG recovery
+    assert!(lift(|a| { a.fld1().unwrap(); a.ficomp(dword_ptr(rcx)).unwrap(); }).is_ok(), "ficomp");
+    // fisub -- the other refused one
+    assert!(lift(|a| { a.fld(qword_ptr(rcx)).unwrap(); a.fisub(dword_ptr(rdx)).unwrap(); }).is_ok(), "fisub");
+    // float load / mul-by-memory / store+pop -> the store flows to real memory
+    assert!(lift(|a| {
+        a.fld(qword_ptr(rcx)).unwrap();
+        a.fmul(qword_ptr(rdx)).unwrap();
+        a.fstp(qword_ptr(rax)).unwrap();
+    }).is_ok(), "fld/fmul/fstp");
+}

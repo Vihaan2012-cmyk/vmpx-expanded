@@ -47,6 +47,44 @@ pub fn multi_stage_codec_enabled() -> bool {
         || std::env::var_os("MULTI_STAGE_CODEC_RECOVERY").is_some()
 }
 
+/// Concrete native dispatch edges (dispatch-site VA -> observed target VAs) captured
+/// by a `--dynamic` detonation. A VMProtect VM with a runtime/stack-relative handler
+/// table defeats static dispatch resolution (the table index is clobbered before the
+/// load); this oracle lets the whole-function walk follow the handler chain the real
+/// run actually took. Installed by the top-level binary; read by the mutation crate's
+/// whole-function devirt. None when no dynamic run fed it.
+static DISPATCH_ORACLE: std::sync::RwLock<Option<std::collections::BTreeMap<u64, Vec<u64>>>> =
+    std::sync::RwLock::new(None);
+
+/// Install the concrete dispatch edges observed by a detonation.
+pub fn set_dispatch_oracle(edges: std::collections::BTreeMap<u64, Vec<u64>>) {
+    if let Ok(mut g) = DISPATCH_ORACLE.write() {
+        *g = Some(edges);
+    }
+}
+
+/// Clear the dispatch oracle (end of a run).
+pub fn clear_dispatch_oracle() {
+    if let Ok(mut g) = DISPATCH_ORACLE.write() {
+        *g = None;
+    }
+}
+
+/// Concrete target VAs observed at dispatch site `site_va`, if an oracle is installed.
+#[must_use]
+pub fn dispatch_targets(site_va: u64) -> Option<Vec<u64>> {
+    DISPATCH_ORACLE
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|m| m.get(&site_va).cloned()))
+}
+
+/// Whether a dispatch oracle is installed for this run.
+#[must_use]
+pub fn has_dispatch_oracle() -> bool {
+    DISPATCH_ORACLE.read().ok().is_some_and(|g| g.is_some())
+}
+
 /// Programmatic override for the aggressive, coverage-maximal recovery preset
 /// (the `--bf` flag). When set, the completeness levers that are off by default
 /// because they trade soundness or speed for coverage -- stalled-block-exit

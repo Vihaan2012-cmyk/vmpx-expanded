@@ -2906,6 +2906,7 @@ dependencies = [
  "vmpx-pe",
  "vmpx-rebuild",
  "vmpx-recompile",
+ "vmpx-relations",
  "vmpx-unpack",
  "vmpx-verify",
  "vmpx-vm",
@@ -3058,6 +3059,13 @@ version = "0.1.0"
 dependencies = [
  "iced-x86",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "vmpx-relations"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
 ]
 
 [[package]]

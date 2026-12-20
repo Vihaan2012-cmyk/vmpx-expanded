@@ -462,7 +462,34 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
                     };
                     Term::Return(vec![("rax".to_owned(), rax)])
                 }
-                Terminator::Call { next, .. } => Term::Goto(*next),
+                Terminator::Call { target, next } => {
+                    // A call is NOT a no-op: it sets rax (the result) and clobbers the
+                    // caller-saved volatiles. Emitting only `goto next` (the old behaviour)
+                    // dropped every call and left later branches reading a stale pre-call
+                    // rax. Model it as `rax = callee(rcx,rdx,r8,r9)` plus volatile clobbers,
+                    // then fall through to `next`.
+                    let callee = match target {
+                        CallTarget::Direct(a) => format!("sub_{a:x}"),
+                        CallTarget::Import(a) => format!("import_at_{a:x}"),
+                        CallTarget::Indirect(_) => "call_indirect".to_owned(),
+                    };
+                    let args = [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9]
+                        .into_iter()
+                        .map(|g| {
+                            let v = if sem.written.contains(&g) { sem.regs[&g].clone() } else { reg(g) };
+                            subst(&v)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    assigns.push(("rax".to_owned(), Expr::intrinsic(BitWidth::W64, callee, args)));
+                    // Caller-saved volatiles hold unknown values after the call.
+                    for g in [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9, Gpr::R10, Gpr::R11] {
+                        assigns.push((
+                            g.name().to_owned(),
+                            Expr::intrinsic(BitWidth::W64, format!("clobber_{}", g.name()), Vec::new()),
+                        ));
+                    }
+                    Term::Goto(*next)
+                }
                 Terminator::TailCall { target } => {
                     let callee = match target {
                         CallTarget::Direct(a) => format!("sub_{a:x}"),
@@ -490,17 +517,11 @@ pub fn lower(cfg: &NativeCfg, name: &str) -> Result<Func, String> {
                     )])
                 }
             };
-            // Store/load mix (may-alias): instead of refusing the whole block, keep the
-            // stores and register math and make only the possibly-aliased LOADS opaque
-            // (`unmodeled_aliased_load`) -- sound, and recovers far more than full opaque.
-            if !stores.is_empty() && assigns.iter().any(|(_, e)| has_load(e)) {
-                for (_, e) in &mut assigns {
-                    if has_load(e) { *e = opaque_aliased_loads(e); }
-                }
-                for s in &mut stores {
-                    if has_load(&s.value) { s.value = opaque_aliased_loads(&s.value); }
-                }
-            }
+            // May-aliasing loads are already resolved by the lifter per-load (a
+            // disjoint load stays clean, a genuinely unknown one is the lifter's own
+            // `unmodeled_aliased_load(ip)`, an exact overlap is forwarded). The old
+            // block-level degradation here re-opaqued loads the lifter had already
+            // proven clean, so it is gone -- we trust the lifter's analysis.
             Ok(Block { id: *addr, assigns, stores, term })
         })();
         match built {
@@ -567,6 +588,115 @@ fn opaque_aliased_loads(e: &Expr) -> Expr {
         if let ExprKind::Load { address } = &n.kind {
             let addr = opaque_aliased_loads(address);
             Some(Expr::intrinsic(n.width, "unmodeled_aliased_load", vec![addr]))
+        } else {
+            None
+        }
+    })
+}
+
+/// Base classification of an address expression: a constant, or a register plus a
+/// constant byte offset. Anything else is opaque.
+enum AddrBase {
+    Const(u64),
+    Reg(String),
+    Other,
+}
+
+fn addr_fold(base: AddrBase, off: i64, add: i64) -> (AddrBase, i64) {
+    match base {
+        AddrBase::Const(c) => (AddrBase::Const(c.wrapping_add(add as u64)), 0),
+        AddrBase::Reg(r) => (AddrBase::Reg(r), off.wrapping_add(add)),
+        AddrBase::Other => (AddrBase::Other, 0),
+    }
+}
+
+/// Recursively peel `reg ± const ± const ...` so nested offset arithmetic
+/// (`[rsp_in - 8 - 4]`) folds to a single `(base, total_offset)`.
+fn addr_base(e: &Expr) -> (AddrBase, i64) {
+    use vmpx_vm::BinaryOp as B;
+    match &e.kind {
+        ExprKind::Const { value } => (AddrBase::Const(*value), 0),
+        ExprKind::Register { name } => (AddrBase::Reg(name.clone()), 0),
+        ExprKind::Binary { op: B::Add, left, right } => {
+            if let ExprKind::Const { value } = &right.kind {
+                let (b, o) = addr_base(left);
+                addr_fold(b, o, *value as i64)
+            } else if let ExprKind::Const { value } = &left.kind {
+                let (b, o) = addr_base(right);
+                addr_fold(b, o, *value as i64)
+            } else {
+                (AddrBase::Other, 0)
+            }
+        }
+        ExprKind::Binary { op: B::Sub, left, right } => {
+            if let ExprKind::Const { value } = &right.kind {
+                let (b, o) = addr_base(left);
+                addr_fold(b, o, (*value as i64).wrapping_neg())
+            } else {
+                (AddrBase::Other, 0)
+            }
+        }
+        _ => (AddrBase::Other, 0),
+    }
+}
+
+/// An incoming-argument-pointer register at function entry (Win64 + the SysV
+/// extras a mutated stub may use). None of these point into the callee's own
+/// fresh frame below entry `rsp`.
+fn is_arg_reg(n: &str) -> bool {
+    matches!(n, "rcx_in" | "rdx_in" | "r8_in" | "r9_in" | "rdi_in" | "rsi_in")
+}
+
+/// A frame-base register at function entry: the stack pointer, or `rbp` used as
+/// the standard frame pointer (`push rbp; mov rbp,rsp`). Both address the
+/// callee's own frame, which an absolute/image constant and an incoming-arg
+/// pointer cannot alias.
+fn is_frame(n: &str) -> bool {
+    n == "rsp_in" || n == "rbp_in"
+}
+
+/// Sound disjointness between a load and a store address, matching exactly the
+/// facts the lifter's relaxations already treat as sound for the readable
+/// decompile: distinct constants, an absolute/image constant vs an `rsp`-relative
+/// frame slot, an incoming-arg pointer vs the fresh frame, and two `rsp`-relative
+/// slots whose byte ranges do not overlap.
+fn addr_disjoint(a: &Expr, aw: u32, b: &Expr, bw: u32) -> bool {
+    let (wa, wb) = (i64::from(aw / 8), i64::from(bw / 8));
+    let (ba, oa) = addr_base(a);
+    let (bb, ob) = addr_base(b);
+    match (&ba, &bb) {
+        (AddrBase::Const(ca), AddrBase::Const(cb)) => {
+            let sa = ca.wrapping_add(oa as u64);
+            let sb = cb.wrapping_add(ob as u64);
+            sa.wrapping_add(wa as u64) <= sb || sb.wrapping_add(wb as u64) <= sa
+        }
+        (AddrBase::Const(_), AddrBase::Reg(r)) | (AddrBase::Reg(r), AddrBase::Const(_)) => is_frame(r),
+        (AddrBase::Reg(ra), AddrBase::Reg(rb)) => {
+            if ra == rb {
+                oa + wa <= ob || ob + wb <= oa
+            } else {
+                (is_frame(ra) && is_arg_reg(rb)) || (is_frame(rb) && is_arg_reg(ra))
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Like [`opaque_aliased_loads`], but a load whose address is provably disjoint
+/// from EVERY store in `stores` stays a clean load; only a genuinely may-aliasing
+/// load degrades to `unmodeled_aliased_load`.
+fn opaque_aliased_loads_sel(e: &Expr, stores: &[(Expr, u32)]) -> Expr {
+    crate::xu::rewrite(e, &mut |n| {
+        if let ExprKind::Load { address } = &n.kind {
+            let inner = opaque_aliased_loads_sel(address, stores);
+            let disjoint_all = stores
+                .iter()
+                .all(|(sa, sw)| addr_disjoint(&inner, n.width.bits(), sa, *sw));
+            if disjoint_all {
+                Some(Expr::load(n.width, inner))
+            } else {
+                Some(Expr::intrinsic(n.width, "unmodeled_aliased_load", vec![inner]))
+            }
         } else {
             None
         }

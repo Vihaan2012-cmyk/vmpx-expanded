@@ -406,12 +406,17 @@ impl<'a> Exec<'a> {
                 let bits = sz * 8;
                 let n = u32::try_from(self.src(ins, 1) & if bits == 64 { 63u64 } else { 31u64 })
                     .unwrap_or(0);
-                let v = if n == 0 {
+                // x86 masks the count to 5/6 bits, but the operand may be 8/16/32-bit,
+                // so the masked count can exceed the width -- reduce modulo `bits` to
+                // get the effective rotation and keep `bits - eff` in range (0 would
+                // make `a << bits` a full-width shift / UB, so guard it as identity).
+                let eff = n % bits;
+                let v = if eff == 0 {
                     a
                 } else if m == Mnemonic::Rol {
-                    ((a << n) | (a >> (bits - n))) & mask(sz)
+                    ((a << eff) | (a >> (bits - eff))) & mask(sz)
                 } else {
-                    ((a >> n) | (a << (bits - n))) & mask(sz)
+                    ((a >> eff) | (a << (bits - eff))) & mask(sz)
                 };
                 if n > 0 {
                     self.cf = if m == Mnemonic::Rol { v & 1 != 0 } else { v & msb(sz) != 0 };

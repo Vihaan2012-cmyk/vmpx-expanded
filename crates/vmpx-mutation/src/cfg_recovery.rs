@@ -135,6 +135,10 @@ pub struct CfgOptions {
     /// lifter forward/resolve such loads instead of degrading them to an opaque
     /// `unmodeled_aliased_load`. Sound for the readable decompile.
     pub absolute_disjoint_from_frame: bool,
+    /// Emit the REAL load for a may-alias load (see
+    /// [`vmpx_disasm::LiftOptions::plain_unprovable_load`]) -- runtime-faithful for
+    /// recompilable output, zero `unmodeled_aliased_load`. Readable decompile only.
+    pub plain_unprovable_load: bool,
 }
 
 impl CfgOptions {
@@ -147,6 +151,7 @@ impl CfgOptions {
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
         absolute_disjoint_from_frame: false,
+        plain_unprovable_load: false,
     };
     /// [`Self::PROVEN`] plus the SSE scalar floating-point slice and call terminators.
     pub const PROVEN_FP: Self = Self {
@@ -157,6 +162,7 @@ impl CfgOptions {
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
         absolute_disjoint_from_frame: false,
+        plain_unprovable_load: false,
     };
     /// [`Self::PROVEN_FP`] plus deferred frame-alias obligations; the consumer must
     /// discharge `BlockSemantics::deferred_alias` for every block it executes.
@@ -178,6 +184,7 @@ impl CfgOptions {
         entry_args_disjoint: false,
         opaque_unprovable_load: false,
         absolute_disjoint_from_frame: false,
+        plain_unprovable_load: false,
     };
 }
 
@@ -195,6 +202,7 @@ impl From<CfgOptions> for LiftOptions {
             defer_frame_alias: o.defer_frame_alias,
             opaque_unprovable_load: o.opaque_unprovable_load,
             absolute_disjoint_from_frame: o.absolute_disjoint_from_frame,
+            plain_unprovable_load: o.plain_unprovable_load,
             ..Self::default()
         }
     }

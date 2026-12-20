@@ -11,6 +11,10 @@ struct LoopCtx {
     header: NodeId,
     exit: Option<NodeId>,
     body: BTreeSet<NodeId>,
+    /// The loop has several exit edges and `exit` is their common post-dominator;
+    /// blocks on the exit regions between the body and that point are emitted
+    /// inline rather than refused as an out-of-loop jump.
+    multi_exit: bool,
 }
 
 pub struct Structurer<'a> {
@@ -20,6 +24,13 @@ pub struct Structurer<'a> {
     headers: BTreeMap<NodeId, BTreeSet<NodeId>>,
     done: HashSet<NodeId>,
     entered: HashSet<NodeId>,
+    /// Blocks currently on the emission call-stack. A target that lands back on
+    /// one is a cycle not reducible to a loop (irreducible) -- goto fallback.
+    on_path: HashSet<NodeId>,
+    /// Remaining tail-duplications. A block reached a second time off the current
+    /// path (a DAG reconvergence that is not the structured merge) is re-emitted
+    /// into this path instead of forcing a goto; the budget bounds code growth.
+    dup_budget: usize,
     loops: Vec<LoopCtx>,
     start: std::time::Instant,
 }
@@ -94,6 +105,8 @@ impl<'a> Structurer<'a> {
             headers,
             done: HashSet::new(),
             entered: HashSet::new(),
+            on_path: HashSet::new(),
+            dup_budget: 512,
             loops: Vec::new(),
             start: std::time::Instant::now(),
         }
@@ -120,6 +133,62 @@ impl<'a> Structurer<'a> {
             }
         }
         seen
+    }
+
+    /// The single structured exit of a multi-exit loop: the nearest node OUTSIDE
+    /// the loop body that post-dominates the header (every path leaving the loop
+    /// reconverges there). `None` if the exits never reconverge (all paths return
+    /// through different sinks), which the caller treats as unstructurable.
+    fn loop_exit_pdom(&self, header: NodeId, body: &BTreeSet<NodeId>) -> Option<NodeId> {
+        const EXIT: NodeId = u64::MAX;
+        // Region = everything reachable from the header (through and past the loop).
+        let mut region: BTreeSet<NodeId> = BTreeSet::new();
+        let mut st = vec![header];
+        while let Some(x) = st.pop() {
+            if region.insert(x) {
+                st.extend(succs(&self.blocks[&x]));
+            }
+        }
+        let nodes: Vec<NodeId> = region.iter().copied().collect();
+        let succ_of = |x: NodeId| -> Vec<NodeId> {
+            let s = succs(&self.blocks[&x]);
+            if s.is_empty() { vec![EXIT] } else { s }
+        };
+        let mut all: BTreeSet<NodeId> = region.clone();
+        all.insert(EXIT);
+        let mut pdom: BTreeMap<NodeId, BTreeSet<NodeId>> =
+            all.iter().map(|x| (*x, all.clone())).collect();
+        pdom.insert(EXIT, BTreeSet::from([EXIT]));
+        loop {
+            if self.start.elapsed().as_secs() >= 12 {
+                return None;
+            }
+            let mut changed = false;
+            for x in &nodes {
+                let mut it = succ_of(*x).into_iter().map(|s| pdom[&s].clone());
+                let mut new = it.next().unwrap_or_default();
+                for s in it {
+                    new = new.intersection(&s).copied().collect();
+                }
+                new.insert(*x);
+                if new != pdom[x] {
+                    pdom.insert(*x, new);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // The immediate post-dominator of the header that lies OUTSIDE the loop
+        // body: among the header's strict post-dominators that are not loop-body
+        // nodes and not the function exit, the one closest to the header (largest
+        // post-dominator set).
+        pdom[&header]
+            .iter()
+            .filter(|p| **p != header && **p != EXIT && !body.contains(p))
+            .max_by_key(|p| pdom[p].len())
+            .copied()
     }
 
     /// First node where `then` and `els` re-join, computed on the region graph in
@@ -199,7 +268,24 @@ impl<'a> Structurer<'a> {
         self.blocks[&id].stmts.clone()
     }
 
+    /// Structure the path starting at `start`, cleaning up the on-path set this
+    /// frame added when it returns (so a sibling arm sees a reconvergence as a
+    /// DAG join to duplicate, not as an on-stack cycle).
     fn chain(&mut self, start: NodeId, merge: Option<NodeId>) -> Result<Vec<Stmt>, String> {
+        let mut pushed = Vec::new();
+        let r = self.chain_inner(start, merge, &mut pushed);
+        for n in &pushed {
+            self.on_path.remove(n);
+        }
+        r
+    }
+
+    fn chain_inner(
+        &mut self,
+        start: NodeId,
+        merge: Option<NodeId>,
+        pushed: &mut Vec<NodeId>,
+    ) -> Result<Vec<Stmt>, String> {
         // Budget: pathological control flow can make the recursive structuring
         // (each level recomputing post-dominators) blow up. When the work exceeds
         // this bound, bail to the honest goto-form fallback instead of hanging.
@@ -221,15 +307,40 @@ impl<'a> Structurer<'a> {
                     out.push(Stmt::Break);
                     return Ok(out);
                 }
-                if !top.body.contains(&n) {
+                if !top.body.contains(&n) && !top.multi_exit {
                     return Err(format!(
                         "jump from loop to {n:#x}, which is not its single exit"
                     ));
                 }
+                // A multi-exit loop falls through here for an exit-region block:
+                // it is emitted inline below and breaks when it reaches `exit`.
+            }
+            if self.on_path.contains(&n) {
+                return Err(format!("block {n:#x} on a cycle not reducible to a loop"));
             }
             if self.done.contains(&n) {
-                return Err(format!("block {n:#x} reached twice (needs a goto)"));
+                // A second arrival off the current path: a DAG reconvergence. Emit
+                // the tail again (tail duplication) rather than a goto; the budget
+                // bounds code growth and falls back to goto when exhausted.
+                if self.dup_budget == 0 {
+                    return Err(format!(
+                        "block {n:#x} reached twice (duplication budget exhausted)"
+                    ));
+                }
+                self.dup_budget -= 1;
+                // If the reconvergence point is itself a loop header, clone the
+                // whole loop: reset its body's emission state so the loop machinery
+                // re-runs for this copy. Duplicating a loop is sound (each path runs
+                // the loop exactly as the CFG would); the budget bounds the growth.
+                if let Some(body) = self.headers.get(&n).cloned() {
+                    for b in &body {
+                        self.done.remove(b);
+                        self.entered.remove(b);
+                    }
+                }
             }
+            self.on_path.insert(n);
+            pushed.push(n);
             if self.headers.contains_key(&n) && !self.entered.contains(&n) {
                 self.entered.insert(n);
                 let body_set = self.headers[&n].clone();
@@ -241,14 +352,45 @@ impl<'a> Structurer<'a> {
                         }
                     }
                 }
-                if exits.len() > 1 {
-                    return Err(format!("loop at {n:#x} has {} exits", exits.len()));
+                if exits.len() > 1 && std::env::var_os("VMPX_DUMP_EXITS").is_some() {
+                    for e in &exits {
+                        let t = format!("{:?}", self.blocks[e].term);
+                        let preds_in_body = body_set
+                            .iter()
+                            .filter(|b| succs(&self.blocks[b]).contains(e))
+                            .count();
+                        eprintln!(
+                            "[exits {n:#x}] exit {e:#x} stmts={} edges_from_body={preds_in_body} term={}",
+                            self.blocks[e].stmts.len(),
+                            t.chars().take(60).collect::<String>()
+                        );
+                    }
                 }
-                let exit = exits.iter().next().copied();
+                // A single-exit loop uses that exit directly. A multi-exit loop
+                // (several edges leaving the body to different targets) is given
+                // the loop's common post-dominator as its single structured exit;
+                // the small exit-region blocks between the body and that point are
+                // emitted inline (tail-duplicated) until they reach it. If the
+                // exits never reconverge (all return), there is no post-dominator
+                // and we fall back to the goto form.
+                let exit = if exits.len() > 1 {
+                    match self.loop_exit_pdom(n, &body_set) {
+                        Some(pd) => Some(pd),
+                        None => {
+                            return Err(format!(
+                                "loop at {n:#x} has {} exits with no common post-dominator",
+                                exits.len()
+                            ));
+                        }
+                    }
+                } else {
+                    exits.iter().next().copied()
+                };
                 self.loops.push(LoopCtx {
                     header: n,
                     exit,
                     body: body_set,
+                    multi_exit: exits.len() > 1,
                 });
                 let body = self.loop_body(n)?;
                 self.loops.pop();
@@ -392,5 +534,68 @@ fn simplify_one(s: Stmt) -> Stmt {
             Stmt::Loop(body)
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod dup_tests {
+    use super::*;
+    use crate::ir::Cond;
+    use vmpx_vm::{BitWidth, Expr};
+
+    fn cond() -> Cond {
+        Cond::Cmp {
+            op: crate::ir::Cmp::Eq,
+            a: Expr::register(BitWidth::W64, "rax"),
+            b: Expr::constant(BitWidth::W64, 0),
+        }
+    }
+    fn br(id: NodeId, then: NodeId, els: NodeId) -> LBlock {
+        LBlock { id, stmts: vec![], term: Term::Branch { cond: cond(), then, els } }
+    }
+    fn go(id: NodeId, t: NodeId) -> LBlock {
+        LBlock { id, stmts: vec![], term: Term::Goto(t) }
+    }
+    fn ret(id: NodeId) -> LBlock {
+        LBlock { id, stmts: vec![], term: Term::Return(vec![("rax".into(), Expr::register(BitWidth::W64, "rax"))]) }
+    }
+    fn run(blocks: Vec<LBlock>, entry: NodeId) -> Result<Vec<Stmt>, String> {
+        let m: BTreeMap<NodeId, LBlock> = blocks.into_iter().map(|b| (b.id, b)).collect();
+        Structurer::new(&m, entry).run()
+    }
+
+    /// A cross-join (shared tail reached by two paths that is NOT the fork's
+    /// post-dominator) used to force a goto. Tail duplication now structures it.
+    #[test]
+    fn tail_duplication_structures_a_cross_join() {
+        // 0 -> {1, 2};  1 -> 3;  2 -> {3, 4};  3 -> 4(join);  4 -> ret
+        // Node 3 is reached from 1 and from 2 -> reconvergence off the 0-fork path.
+        let blocks = vec![
+            br(0, 1, 2),
+            go(1, 3),
+            br(2, 3, 4),
+            go(3, 4),
+            ret(4),
+        ];
+        let r = run(blocks, 0);
+        assert!(r.is_ok(), "cross-join should structure via duplication, got {r:?}");
+    }
+
+    /// A loop with two exit edges to different targets that reconverge used to
+    /// force a goto ("has 2 exits"). The common-post-dominator exit structures it.
+    #[test]
+    fn multi_exit_loop_structures_via_postdominator() {
+        // 0: loop header -> {1(body), 2(exitA)}
+        // 1: body -> {0(back-edge), 3(exitB)}
+        // 2 -> 4;  3 -> 4;  4 -> ret    (exits A and B reconverge at 4)
+        let blocks = vec![
+            br(0, 1, 2),
+            br(1, 0, 3),
+            go(2, 4),
+            go(3, 4),
+            ret(4),
+        ];
+        let r = run(blocks, 0);
+        assert!(r.is_ok(), "multi-exit loop should structure, got {r:?}");
     }
 }

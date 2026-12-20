@@ -1867,9 +1867,25 @@ fn relocate_natives(
         // dangles and is caught, fail-closed, by the dangling-ref check before
         // any image is written -- never silently relocated as garbage.
         if !cfg.is_complete() {
+            // Surface the first unresolved terminator reason(s) so the blocker
+            // distribution is visible (indirect dispatch vs bad decode vs
+            // out-of-range target), not just "incomplete".
+            let reasons: Vec<&str> = cfg
+                .blocks
+                .values()
+                .filter_map(|b| match &b.terminator {
+                    vmpx_mutation::cfg_recovery::Terminator::Unsupported(why) => Some(why.as_str()),
+                    _ => None,
+                })
+                .take(3)
+                .collect();
             log.trace(
                 &format!("  skip {rva:#x}"),
-                &format!("{} block(s), incomplete CFG -- not relocated", cfg.blocks.len()),
+                &format!(
+                    "{} block(s), incomplete CFG -- not relocated [{}]",
+                    cfg.blocks.len(),
+                    reasons.join(" | ")
+                ),
             );
             skipped += 1;
             continue;

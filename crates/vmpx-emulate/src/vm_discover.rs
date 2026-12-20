@@ -84,12 +84,26 @@ pub struct DispatchSite {
     pub push_ret: bool,
 }
 
+/// One per-dispatch register snapshot: the GP registers at a dispatch point, the
+/// dispatch-site VA, and the GPR index (0..16) the dispatch transfers through.
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchSnapshot {
+    pub regs: [u64; 16],
+    pub site: u64,
+    pub dispatch_reg: usize,
+}
+
 /// Raw survey tallies; read through [`Survey::discover`].
 pub struct Survey {
     sites: HashMap<u64, Site>,
     totals: [u64; 16],
     samples: Vec<Vec<Sample>>,
     overflow: bool,
+    /// Concrete native dispatch edges observed: dispatch-site VA -> the target VAs
+    /// the indirect transfer actually went to. This is the ground truth a static
+    /// walk cannot recover when the VM's handler table is runtime/stack-relative
+    /// (the index is clobbered before the dispatch load). Capped per site.
+    edges: HashMap<u64, Vec<u64>>,
 }
 
 /// One VM found behind a handler-pointer register.
@@ -135,6 +149,7 @@ impl Survey {
     fn new() -> Self {
         Self {
             sites: HashMap::new(),
+            edges: HashMap::new(),
             totals: [0; 16],
             samples: vec![Vec::new(); 16],
             overflow: false,
@@ -145,6 +160,29 @@ impl Survey {
     #[must_use]
     pub fn overflowed(&self) -> bool {
         self.overflow
+    }
+
+    /// Concrete native dispatch edges observed during the run: dispatch-site VA ->
+    /// the target VAs it transferred to. Feeds a dynamic-guided static walk through
+    /// a runtime-table dispatch the static analysis cannot resolve.
+    #[must_use]
+    pub fn dispatch_edges(&self) -> &HashMap<u64, Vec<u64>> {
+        &self.edges
+    }
+
+    /// Per-dispatch register snapshots, in capture (execution) order within each
+    /// dispatch-register group. `regs` are in emulator/x86 encoding order
+    /// (RAX=0..RSP=4..R15=15), with RSP normalized to the pre-push value. Feeds
+    /// relational role discovery (VIP/VSP/handler) from concrete evidence.
+    #[must_use]
+    pub fn snapshots(&self) -> Vec<DispatchSnapshot> {
+        let mut out = Vec::new();
+        for (group, samples) in self.samples.iter().enumerate() {
+            for s in samples {
+                out.push(DispatchSnapshot { regs: s.regs, site: s.site, dispatch_reg: group });
+            }
+        }
+        out
     }
 
     /// The VMs found, hottest first: one per (handler-pointer register, VIP
@@ -326,6 +364,13 @@ impl Hook for SurveyHook {
             return HookAction::Stop;
         }
         s.sites.entry(entry).or_insert(Site { reg: r as u8, push_ret, count: 0 }).count += 1;
+        // Record the concrete native target this dispatch went to (deduped, capped).
+        if s.edges.len() < MAX_SITES {
+            let targets = s.edges.entry(entry).or_default();
+            if targets.len() < 64 && !targets.contains(&ev.to) {
+                targets.push(ev.to);
+            }
+        }
         let n = s.totals[r];
         s.totals[r] += 1;
         let take = n < DENSE || n % BURST_EVERY < WINDOW;
