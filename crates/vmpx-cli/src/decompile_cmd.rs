@@ -653,6 +653,42 @@ fn build_thunk_map(
     m
 }
 
+/// Classify the handler source of a VM dispatch site from its terminal transfer
+/// (mapped image: file offset == RVA, so `site - image_base` indexes `bytes`).
+/// A memory-operand indirect transfer is a table load -- stack/VM-frame-relative
+/// (the runtime-table wall) when based on RSP/RBP, else a keyed/static table. A
+/// register-indirect transfer's provenance is not statically decidable from the
+/// site alone, so it stays `Unknown` rather than being mislabelled `Direct`.
+fn dispatch_source_at(
+    bytes: &[u8],
+    image_base: u64,
+    site: u64,
+) -> vmpx_relations::dispatch::HandlerSource {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind, Register};
+    use vmpx_relations::dispatch::HandlerSource;
+    let Some(off) = site.checked_sub(image_base) else {
+        return HandlerSource::Unknown;
+    };
+    let off = off as usize;
+    let Some(code) = bytes.get(off..(off + 16).min(bytes.len())) else {
+        return HandlerSource::Unknown;
+    };
+    let mut dec = Decoder::with_ip(64, code, site, DecoderOptions::NONE);
+    if !dec.can_decode() {
+        return HandlerSource::Unknown;
+    }
+    let inst = dec.decode();
+    if !matches!(inst.flow_control(), FlowControl::IndirectBranch | FlowControl::IndirectCall) {
+        return HandlerSource::Unknown;
+    }
+    if inst.op0_kind() == OpKind::Memory {
+        let stack_relative = matches!(inst.memory_base(), Register::RSP | Register::RBP);
+        HandlerSource::TableLoad { stack_relative }
+    } else {
+        HandlerSource::Unknown
+    }
+}
+
 /// Classify a function by the bound imports it calls: disassemble its `.pdata`
 /// extent, and vote each rip-relative reference that lands on an IAT slot AND
 /// each `call`/`jmp rel32` whose target is an import thunk.
@@ -1274,17 +1310,55 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
                         dispatch_reg: Some(GPR64[ds.dispatch_reg]),
                     });
                 }
-                let traces = by_group
+                let mut traces: Vec<Trace> = by_group
                     .into_values()
                     .map(|snapshots| Trace { snapshots, edges: Vec::new(), dispatch: Vec::new() })
                     .collect();
-                let m = vmpx_relations::discover(&Evidence { traces });
+                // Dispatch-model evidence (M2): flatten the observed dispatch edges
+                // and classify each site's handler source from its terminal transfer
+                // -- a `jmp [rsp/rbp+..]` is the runtime-table wall, a `jmp [static]`
+                // is a keyed table, anything we can't statically prove stays Unknown
+                // (never guessed). Fed onto the first trace so `classify` sees it.
+                {
+                    use vmpx_relations::dispatch::DispatchObservation;
+                    let mut obs = Vec::new();
+                    let mut edges = Vec::new();
+                    for (&site, targets) in &result.dispatch_edges {
+                        let source = dispatch_source_at(&bytes, image_base, site);
+                        for &t in targets {
+                            edges.push((site, t));
+                            obs.push(DispatchObservation { site, target: t, source });
+                        }
+                    }
+                    if let Some(first) = traces.first_mut() {
+                        first.edges = edges;
+                        first.dispatch = obs;
+                    } else if !obs.is_empty() {
+                        traces.push(Trace { snapshots: Vec::new(), edges, dispatch: obs });
+                    }
+                }
+                // Static-fact fusion (M1): mine role signals from the function's
+                // own code so cold static priors vote into the same relation graph
+                // as the hot traces -- the "static facts + concrete traces" thesis.
+                let static_facts = target_rva.and_then(|rva| {
+                    let start = rva as usize;
+                    bytes.get(start..(start + 1024).min(bytes.len())).map(|code| {
+                        vmpx_relations::statik::extract(code, image_base + u64::from(rva), 512)
+                    })
+                });
+                let m = vmpx_relations::discover(&Evidence { traces, static_facts });
                 eprintln!(
                     "// [relations] discovered roles from {} snapshots: vip={:?} vsp={:?} handler={:?}",
                     result.dispatch_snapshots.len(),
                     m.roles.vip,
                     m.roles.vsp,
                     m.roles.handler,
+                );
+                // Dispatch model + static-recoverability routing hint (M2/M3).
+                eprintln!(
+                    "// [relations] dispatch model: {:?} (statically recoverable: {})",
+                    m.dispatch,
+                    vmpx_relations::dispatch::is_statically_recoverable(m.dispatch),
                 );
                 // Transform synthesis (M2) from DECODE-POINT evidence. The handler
                 // delta is decoded from a VIP-indexed load; the codec is

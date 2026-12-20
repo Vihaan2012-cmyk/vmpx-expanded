@@ -36,6 +36,52 @@ pub fn load(path: &Path) -> std::io::Result<(Cpu, Memory)> {
     Ok((cpu, mem))
 }
 
+/// The register-level difference between two CPU states: which GPRs changed
+/// (index into `Cpu::regs`, with old/new values), whether `rip`/`rflags`
+/// changed, and which XMM lanes differ. The building block for a differential
+/// oracle -- run a recovered function and the native original from the same
+/// entry snapshot, then `diff_cpu` the two exit states.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CpuDiff {
+    pub regs: Vec<(usize, u64, u64)>,
+    pub rip: Option<(u64, u64)>,
+    pub rflags: Option<(u64, u64)>,
+    pub xmm: Vec<(usize, u128, u128)>,
+}
+
+impl CpuDiff {
+    /// `true` when the two CPU states are register-identical.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.regs.is_empty() && self.rip.is_none() && self.rflags.is_none() && self.xmm.is_empty()
+    }
+}
+
+/// Diff two CPU states. `rflags` comparison masks out `undef_flags` bits (an
+/// instruction that leaves a flag undefined must not count as a difference).
+#[must_use]
+pub fn diff_cpu(a: &Cpu, b: &Cpu) -> CpuDiff {
+    let mut d = CpuDiff::default();
+    for i in 0..a.regs.len() {
+        if a.regs[i] != b.regs[i] {
+            d.regs.push((i, a.regs[i], b.regs[i]));
+        }
+    }
+    for i in 0..a.xmm.len() {
+        if a.xmm[i] != b.xmm[i] {
+            d.xmm.push((i, a.xmm[i], b.xmm[i]));
+        }
+    }
+    if a.rip != b.rip {
+        d.rip = Some((a.rip, b.rip));
+    }
+    let defined = !(a.undef_flags | b.undef_flags);
+    if (a.rflags & defined) != (b.rflags & defined) {
+        d.rflags = Some((a.rflags, b.rflags));
+    }
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +123,36 @@ mod tests {
         assert!(mem2.write_uint(a + PAGE_SIZE * 4, 8, 1).is_err());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn diff_cpu_reports_reg_rip_and_masks_undef_flags() {
+        let base = Cpu {
+            regs: [0; 16],
+            rip: 0x1000,
+            rflags: 0x202,
+            undef_flags: 0,
+            gs_base: 0,
+            xmm: [0; 16],
+            mxcsr: 0x1f80,
+        };
+        let mut other = base.clone();
+        other.regs[3] = 0x42;
+        other.rip = 0x1005;
+        other.xmm[1] = 0xdead;
+        let d = diff_cpu(&base, &other);
+        assert_eq!(d.regs, vec![(3, 0, 0x42)]);
+        assert_eq!(d.rip, Some((0x1000, 0x1005)));
+        assert_eq!(d.xmm, vec![(1, 0, 0xdead)]);
+        assert!(!d.is_empty());
+
+        // A flag that both sides leave undefined is not a difference.
+        let mut a = base.clone();
+        let mut b = base.clone();
+        a.rflags |= 0x800; // OF set on one side only…
+        a.undef_flags |= 0x800; // …but declared undefined on a
+        b.undef_flags |= 0x800;
+        assert!(diff_cpu(&a, &b).rflags.is_none(), "undefined flag bits must be masked out");
+        assert!(diff_cpu(&base, &base).is_empty());
     }
 }

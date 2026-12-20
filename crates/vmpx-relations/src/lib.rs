@@ -8,10 +8,16 @@
 //! becomes discovered data, not hand-written code, so a new family is a new
 //! detector rather than a new subsystem.
 //!
-//! M0 (this milestone): the data contract + three detectors (`Monotonic`,
-//! `TracksStackPointer`, `FeedsIndirectBranch`) + greedy role synthesis, which
-//! recovers VIP / VSP / handler from a trace set -- the relational equivalent of
-//! the hand-coded `pick_vip` / `detect_vsp_register` / handler recovery.
+//! Milestones (all complete):
+//! * **M0** -- data contract + the three dynamic detectors (`Monotonic`,
+//!   `TracksStackPointer`, `FeedsIndirectBranch`) recovering VIP / VSP / handler.
+//! * **M1** -- input reconstruction ([`inputs`]) and static-fact fusion
+//!   ([`statik`] + [`detectors::StaticHints`]): cold code and hot traces vote
+//!   into one relation graph.
+//! * **M2** -- decode-[`transform`] synthesis (affine over GF(2)) and
+//!   [`dispatch`]-model classification.
+//! * **M3** -- [`role`] synthesis as an exact weighted constraint solve over the
+//!   whole graph, with global mutual exclusion.
 
 pub mod detectors;
 pub mod dispatch;
@@ -19,9 +25,10 @@ pub mod evidence;
 pub mod inputs;
 pub mod relation;
 pub mod role;
+pub mod statik;
 pub mod transform;
 
-use detectors::{FeedsIndirectBranch, Monotonic, TracksStackPointer};
+use detectors::{FeedsIndirectBranch, Monotonic, StaticHints, TracksStackPointer};
 use dispatch::DispatchModel;
 use evidence::Evidence;
 use relation::{Detector, Relation};
@@ -38,13 +45,15 @@ pub struct DiscoveredMethod {
     pub dispatch: DispatchModel,
 }
 
-/// The default M0 detector set.
+/// The default detector set: the three dynamic primitives plus the static-fact
+/// hinter (a no-op unless [`Evidence::static_facts`] is present).
 #[must_use]
 pub fn default_detectors() -> Vec<Box<dyn Detector>> {
     vec![
         Box::new(Monotonic),
         Box::new(TracksStackPointer),
         Box::new(FeedsIndirectBranch),
+        Box::new(StaticHints),
     ]
 }
 
@@ -93,7 +102,7 @@ mod tests {
 
     #[test]
     fn recovers_vip_vsp_handler_with_no_handcoding() {
-        let ev = Evidence { traces: vec![synthetic_trace()] };
+        let ev = Evidence { traces: vec![synthetic_trace()], static_facts: None };
         let m = discover(&ev);
         assert_eq!(m.roles.vip, Some(Register::RBX), "VIP should be the stepping, off-stack register");
         assert_eq!(m.roles.vsp, Some(Register::R9), "VSP should be the stack-tracking register");
@@ -104,7 +113,7 @@ mod tests {
     fn vip_is_not_the_vsp_even_though_both_step() {
         // The whole point of the cross-constraint: R9 steps too, but it is pinned
         // as VSP by its stack relationship, so the VIP must be RBX, not R9.
-        let ev = Evidence { traces: vec![synthetic_trace()] };
+        let ev = Evidence { traces: vec![synthetic_trace()], static_facts: None };
         let m = discover(&ev);
         assert_ne!(m.roles.vip, m.roles.vsp);
         assert_ne!(m.roles.vip, Some(Register::R9));

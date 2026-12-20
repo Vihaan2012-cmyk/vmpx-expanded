@@ -155,3 +155,48 @@ impl Detector for FeedsIndirectBranch {
             .collect()
     }
 }
+
+/// Mines relations from the *static* facts in [`Evidence::static_facts`], so a
+/// cold-code signal votes into the same graph as the dynamic detectors. A no-op
+/// when no static facts are present. Static confidences are deliberately modest
+/// priors (0.5) -- strong enough to break a dynamic tie or seed a role a trace
+/// never exercised, never strong enough to override agreeing dynamic evidence.
+pub struct StaticHints;
+
+/// The prior weight of a single static fact, below any confident dynamic
+/// relation (which approach 1.0) but able to decide an otherwise-even graph.
+const STATIC_PRIOR: f64 = 0.5;
+
+impl Detector for StaticHints {
+    fn detect(&self, evidence: &Evidence) -> Vec<Relation> {
+        let Some(facts) = &evidence.static_facts else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &(reg, delta) in &facts.advance_sites {
+            out.push(Relation {
+                kind: RelationKind::Monotonic,
+                actor: reg,
+                confidence: STATIC_PRIOR,
+                evidence: format!("static: advanced by small immediate {delta:#x}"),
+            });
+        }
+        if let Some(reg) = facts.dispatch_reg {
+            out.push(Relation {
+                kind: RelationKind::FeedsIndirectBranch,
+                actor: reg,
+                confidence: STATIC_PRIOR,
+                evidence: "static: terminal indirect branch transfers through it".to_owned(),
+            });
+        }
+        for &reg in &facts.stack_trackers {
+            out.push(Relation {
+                kind: RelationKind::TracksStackPointer,
+                actor: reg,
+                confidence: STATIC_PRIOR,
+                evidence: "static: seeded from RSP (mov/lea) -- VM-stack-pointer init".to_owned(),
+            });
+        }
+        out
+    }
+}

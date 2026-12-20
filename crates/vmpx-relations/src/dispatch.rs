@@ -104,7 +104,7 @@ mod tests {
             .enumerate()
             .map(|(i, &source)| DispatchObservation { site: i as u64, target: 0x1000 + i as u64, source })
             .collect();
-        Evidence { traces: vec![Trace { dispatch, ..Trace::default() }] }
+        Evidence { traces: vec![Trace { dispatch, ..Trace::default() }], static_facts: None }
     }
 
     #[test]

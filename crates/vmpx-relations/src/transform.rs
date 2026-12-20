@@ -42,6 +42,71 @@ impl AffineGf2 {
     pub fn is_permutation_plus_constant(&self) -> bool {
         self.matrix.iter().take(self.width as usize).all(|&row| row.is_power_of_two())
     }
+
+    /// The inverse transform, when this one is a bijection (`M` is invertible
+    /// over GF(2)). `x = M⁻¹·y ⊕ M⁻¹·c`, recovered by Gauss-Jordan on `[M | I]`.
+    /// `None` if `M` is singular (not a bijection -- info was lost). This is the
+    /// decode→encode direction the re-virtualizer needs: a recovered decode
+    /// codec inverted gives the re-encode for free.
+    #[must_use]
+    pub fn invert(&self) -> Option<AffineGf2> {
+        let w = self.width as usize;
+        let mut a: Vec<u64> = self.matrix.iter().take(w).copied().collect();
+        a.resize(w, 0);
+        let mut inv: Vec<u64> = (0..w).map(|i| 1u64 << i).collect();
+        for col in 0..w {
+            let sel = (col..w).find(|&r| (a[r] >> col) & 1 == 1)?; // singular → None
+            a.swap(col, sel);
+            inv.swap(col, sel);
+            for r in 0..w {
+                if r != col && (a[r] >> col) & 1 == 1 {
+                    a[r] ^= a[col];
+                    inv[r] ^= inv[col];
+                }
+            }
+        }
+        // `inv` now holds M⁻¹ (row j = which y-bits feed x_j). The inverse
+        // constant is M⁻¹·c.
+        let mut constant = 0u64;
+        for (j, &row) in inv.iter().enumerate() {
+            if (row & self.constant).count_ones() & 1 == 1 {
+                constant |= 1u64 << j;
+            }
+        }
+        Some(AffineGf2 { width: self.width, matrix: inv, constant })
+    }
+
+    /// Compose: the single affine map equal to applying `self` then `next`
+    /// (`z = next(self(x))`), folding a decode *chain* into one matrix. `None`
+    /// if the widths differ. `(B·A)·x ⊕ (B·a ⊕ b)`.
+    #[must_use]
+    #[allow(clippy::needless_range_loop, clippy::similar_names)]
+    pub fn then(&self, next: &AffineGf2) -> Option<AffineGf2> {
+        if self.width != next.width {
+            return None;
+        }
+        let w = self.width as usize;
+        let mut matrix = vec![0u64; w];
+        let mut constant = 0u64;
+        for out_bit in 0..w {
+            let brow = next.matrix.get(out_bit).copied().unwrap_or(0);
+            // (B·A) row = XOR of A's rows k where B[out_bit][k] = 1.
+            let mut row = 0u64;
+            for k in 0..w {
+                if (brow >> k) & 1 == 1 {
+                    row ^= self.matrix.get(k).copied().unwrap_or(0);
+                }
+            }
+            matrix[out_bit] = row;
+            // (B·a ⊕ b) at this bit.
+            let from_a = (brow & self.constant).count_ones() & 1;
+            let from_b = (next.constant >> out_bit) & 1;
+            if u64::from(from_a) ^ from_b == 1 {
+                constant |= 1u64 << out_bit;
+            }
+        }
+        Some(AffineGf2 { width: self.width, matrix, constant })
+    }
 }
 
 fn width_mask(w: u8) -> u64 {
@@ -205,6 +270,42 @@ mod tests {
         // Integer add has carries -> not GF(2)-affine -> no fit.
         let f = |x: u64| (x.wrapping_add(0x1000_0001)) & 0xffff_ffff;
         assert!(recover_affine_gf2(&samples(f, 80), 32).is_none());
+    }
+
+    #[test]
+    fn invert_round_trips_a_recovered_codec() {
+        let t = recover_affine_gf2(&samples(ground_truth, 80), 32).unwrap();
+        let inv = t.invert().expect("the decode chain is a bijection");
+        for raw in [0u64, 1, 0xffff_ffff, 0xdead_beef, 0x0badf00d, 0x1357_9bdf] {
+            let y = t.apply(raw);
+            assert_eq!(inv.apply(y), raw & 0xffff_ffff, "invert∘apply must be identity, raw={raw:#x}");
+        }
+    }
+
+    #[test]
+    fn singular_matrix_has_no_inverse() {
+        // Every output bit = input bit 0: rank 1, not a bijection.
+        let t = AffineGf2 { width: 8, matrix: vec![1; 8], constant: 0 };
+        assert!(t.invert().is_none());
+    }
+
+    #[test]
+    fn then_composes_two_rotates() {
+        let a = recover_affine_gf2(&samples(|x| rol32(x, 3), 80), 32).unwrap();
+        let b = recover_affine_gf2(&samples(|x| rol32(x, 5), 80), 32).unwrap();
+        let ab = a.then(&b).expect("same width");
+        for raw in [0u64, 1, 0x8000_0001, 0xdead_beef, 0x0f0f_f0f0] {
+            assert_eq!(ab.apply(raw), rol32(rol32(raw, 3), 5), "raw={raw:#x}");
+        }
+    }
+
+    #[test]
+    fn then_inverse_is_identity() {
+        let t = recover_affine_gf2(&samples(ground_truth, 80), 32).unwrap();
+        let id = t.then(&t.invert().unwrap()).unwrap();
+        for raw in [0u64, 1, 0xffff_ffff, 0xcafe_babe] {
+            assert_eq!(id.apply(raw), raw & 0xffff_ffff);
+        }
     }
 
     #[test]

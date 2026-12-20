@@ -71,9 +71,34 @@ pub struct Trace {
 /// is what separates invariant (key/structure) from data-dependent (operands).
 pub type TraceSet = Vec<Trace>;
 
-/// Everything a method is discovered from. (M0: dynamic traces only; static
-/// facts join at M1.)
+/// Facts recovered from the function's *static* code, with no run. They encode
+/// the same role signals the dynamic detectors look for -- a register advanced
+/// by a small immediate (VIP step / add-delta dispatch), the register a terminal
+/// indirect branch transfers through (handler), and registers used as a memory
+/// base (pointer candidates) -- so static and dynamic evidence fuse in one
+/// relation graph. Produced by [`crate::statik::extract`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticFacts {
+    /// `(register, |delta|)` for each `add/sub reg, small-imm` found in the body:
+    /// a statically-visible monotonic advance.
+    pub advance_sites: Vec<(Register, u64)>,
+    /// The register the function's terminal indirect `jmp`/`call` dispatches
+    /// through, when the code ends in one.
+    pub dispatch_reg: Option<Register>,
+    /// Registers used as a memory base `[reg + ...]` anywhere in the body.
+    pub deref_bases: Vec<Register>,
+    /// Registers seeded from RSP (`mov reg, rsp` / `lea reg, [rsp±N]`): the
+    /// static signature of a VM-stack-pointer being initialised.
+    pub stack_trackers: Vec<Register>,
+}
+
+/// Everything a method is discovered from: dynamic traces, and (optionally) the
+/// static facts mined from the function's own code. Fusing both is the crate's
+/// thesis -- a cold static fact and a hot trace vote into the same graph.
 #[derive(Clone, Debug, Default)]
 pub struct Evidence {
     pub traces: TraceSet,
+    /// Static facts from the function body, when available. `None` is a pure
+    /// dynamic run; both channels feed the same detectors.
+    pub static_facts: Option<StaticFacts>,
 }
