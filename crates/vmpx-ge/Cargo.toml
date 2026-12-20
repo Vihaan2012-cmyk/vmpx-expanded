@@ -1,0 +1,33 @@
+[package]
+name = "vmpx-ge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The general static-recovery engine core. Dependency-free on purpose: the
+# interned IR + simplifier + provenance lattice are the foundation the rest of
+# the engine (transfer functions, whole-program fixpoint, CFG fusion) builds on.
+
+[dependencies]
+vmpx-disasm = { path = "../vmpx-disasm" }
+vmpx-pe = { path = "../vmpx-pe" }
+iced-x86 = { workspace = true }
+z3 = { version = "0.22", features = ["bundled"], optional = true }
+
+[features]
+# The SMT gate (z3). Off by default so ordinary builds stay fast; enable with
+# `--features smt` (bundled z3 compiles once, then is cached).
+smt = ["dep:z3"]
+
+[lints.clippy]
+all = "warn"
+
+[[example]]
+name = "real"
+
+[[example]]
+name = "devirt"
+
+[[example]]
+name = "devirt_snap"

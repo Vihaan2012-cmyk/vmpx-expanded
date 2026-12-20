@@ -27,6 +27,7 @@ members = [
     "crates/vmpx-instrument-rt",
     "crates/vmpx-instrument",
     "crates/vmpx-relations",
+    "crates/vmpx-ge",
 ]
 
 [workspace.package]
