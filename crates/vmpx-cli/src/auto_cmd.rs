@@ -554,6 +554,122 @@ fn discover(log: &Log, pe: &PeImage<'_>, bytes: &[u8]) -> Targets {
     Targets { guards, natives }
 }
 
+/// Run the relation engine and the `vmpx-ge` static recovery engine over every
+/// discovered protector target, as an additive analysis pass: it informs and
+/// reports but does not change the strip/neutralize/lift behaviour below.
+///
+/// For each target it mines the static facts from the target's own code and
+/// runs `vmpx_relations::discover` (role synthesis + dispatch classification --
+/// the static-seeded bootstrap, no run needed), then attempts a bounded
+/// `vmpx_ge` symbolic recovery. Aggregates are logged so auto surfaces what the
+/// method-builder and the greenfield engine recover on this binary.
+fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets, output: &std::path::Path) {
+    use std::fmt::Write as _;
+
+    use vmpx_ge::engine::{Engine, Stop};
+    use vmpx_ge::mem::Image;
+    use vmpx_relations::evidence::Evidence;
+
+    /// Cap analysed targets so a pathological binary can't make this pass
+    /// dominate auto's runtime; the first N are representative.
+    const MAX_TARGETS: usize = 256;
+    /// Per-target symbolic-execution step budget for the greenfield engine.
+    const GE_BUDGET: usize = 6_000;
+    /// How much of each target's code to shape-analyse for static facts.
+    const STATIC_WINDOW: usize = 1024;
+
+    let base = pe.optional.image_base.0;
+    let all: Vec<(u32, &str)> = targets
+        .guards
+        .iter()
+        .map(|&r| (r, "guard"))
+        .chain(targets.natives.iter().map(|&r| (r, "native")))
+        .collect();
+    if all.is_empty() {
+        return;
+    }
+    log.start("Relation engine + vmpx-ge over discovered targets");
+
+    // One mapped image / engine, reused across targets (reset between runs).
+    let mut eng = Engine::new(Image::from_mapped(bytes.to_vec(), base));
+
+    let (mut roles_full, mut roles_any, mut recoverable) = (0usize, 0usize, 0usize);
+    let (mut ge_resolved, mut ge_attempted) = (0usize, 0usize);
+    let analysed = all.len().min(MAX_TARGETS);
+
+    // Emitted artifacts: the relation-engine findings, and vmpx-ge's recovered C
+    // for every target it resolves -- auto's concrete *use* of the engines.
+    let mut roles_report = String::from(
+        "# vmpx-relations: static-seeded role discovery + dispatch model per target\n\
+         # rva  kind  vip  vsp  handler  dispatch  statically_recoverable\n",
+    );
+    let mut recovered_c = String::from("// vmpx-ge: statically recovered targets (auto)\n\n");
+
+    for &(rva, kind) in all.iter().take(MAX_TARGETS) {
+        // Static-fact-seeded role discovery (no run).
+        let facts = pe.rva_to_file_offset(Rva(rva)).ok().and_then(|off| {
+            let from = off.0 as usize;
+            bytes
+                .get(from..(from + STATIC_WINDOW).min(bytes.len()))
+                .map(|code| vmpx_relations::statik::extract(code, base + u64::from(rva), 512))
+        });
+        let m = vmpx_relations::discover(&Evidence { traces: Vec::new(), static_facts: facts });
+        let n_roles = usize::from(m.roles.vip.is_some())
+            + usize::from(m.roles.vsp.is_some())
+            + usize::from(m.roles.handler.is_some());
+        if n_roles == 3 {
+            roles_full += 1;
+        }
+        if n_roles > 0 {
+            roles_any += 1;
+        }
+        let static_ok = vmpx_relations::dispatch::is_statically_recoverable(m.dispatch);
+        if static_ok {
+            recoverable += 1;
+        }
+        let _ = writeln!(
+            roles_report,
+            "{rva:#010x}  {kind:<6}  {:?}  {:?}  {:?}  {:?}  {static_ok}",
+            m.roles.vip, m.roles.vsp, m.roles.handler, m.dispatch
+        );
+
+        // Bounded greenfield symbolic recovery; emit the C for resolved targets.
+        eng.reset();
+        let trace = eng.run(base + u64::from(rva), GE_BUDGET);
+        ge_attempted += 1;
+        let resolved =
+            trace.frontier.is_empty() && trace.stops.iter().all(|s| matches!(s, Stop::Returned));
+        if resolved {
+            ge_resolved += 1;
+            let _ = writeln!(
+                recovered_c,
+                "// {kind} @ {rva:#x}\n{}",
+                eng.render(&trace, &format!("fn_{rva:x}"))
+            );
+        }
+    }
+
+    log.info(&format!(
+        "relation engine: {analysed} target(s) analysed -- {roles_full} with all three roles, \
+         {roles_any} with at least one, {recoverable} statically-recoverable dispatch"
+    ));
+    log.info(&format!(
+        "vmpx-ge: {ge_resolved}/{ge_attempted} target(s) fully recovered statically"
+    ));
+
+    // Write the artifacts next to the output image.
+    let roles_path = output.with_extension("roles.txt");
+    if std::fs::write(&roles_path, roles_report).is_ok() {
+        log.step("relation roles", &format!("written to {}", roles_path.display()));
+    }
+    if ge_resolved > 0 {
+        let c_path = output.with_extension("recovered.c");
+        if std::fs::write(&c_path, recovered_c).is_ok() {
+            log.step("vmpx-ge recovery", &format!("{ge_resolved} fn(s) -> {}", c_path.display()));
+        }
+    }
+}
+
 /// `xor eax,eax; inc eax; ret` for a `jmp rel32` tail into removed space.
 const RETURN_TRUE: [u8; 5] = [0x31, 0xC0, 0xFF, 0xC0, 0xC3];
 
@@ -1201,6 +1317,12 @@ pub fn run(o: Options) -> Result<(), String> {
     // --- discover ---
     log.start("Analysing the application's protector references");
     let targets = discover(&log, &pe, &bytes);
+
+    // Additive analysis: run the relation engine (static-seeded role discovery +
+    // dispatch classification) and the vmpx-ge static recovery engine over the
+    // discovered targets, and report what they recover. Does not alter the
+    // strip/neutralize/lift pipeline below.
+    engine_analysis(&log, &pe, &bytes, &targets, &output);
 
     // --- conventional layout + directory rebuild + strip ---
     log.start("Rebuilding directories and stripping the protector");

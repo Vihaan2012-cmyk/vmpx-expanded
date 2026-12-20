@@ -2900,6 +2900,7 @@ dependencies = [
  "vmpx-detect",
  "vmpx-disasm",
  "vmpx-emulate",
+ "vmpx-ge",
  "vmpx-instrument",
  "vmpx-instrument-config",
  "vmpx-mutation",

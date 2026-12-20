@@ -22,6 +22,7 @@ vmpx-pe = { path = "../vmpx-pe" }
 vmpx-capalloc = { path = "../vmpx-capalloc" }
 vmpx-emulate = { path = "../vmpx-emulate" }
 vmpx-relations = { path = "../vmpx-relations" }
+vmpx-ge = { path = "../vmpx-ge" }
 vmpx-unpack = { path = "../vmpx-unpack" }
 vmpx-detect = { path = "../vmpx-detect" }
 vmpx-disasm = { path = "../vmpx-disasm" }
