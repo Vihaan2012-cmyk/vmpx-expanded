@@ -105,6 +105,10 @@ pub(crate) struct Options {
     /// VIP after VM_ENTER and seed it for entries whose VIP static recovery can't
     /// resolve (the VMP3 stack-switch / register-init case).
     pub dynamic: bool,
+    /// With `dynamic`: resume the detonation from this post-init snapshot and drive
+    /// the XPLM plugin lifecycle (instead of a from-scratch directed run), so an
+    /// XPLM-plugin VM whose bootstrap needs a real environment is reached.
+    pub snapshot: Option<PathBuf>,
     /// Whole-function devirt: recover each VM entry by whole-function abstract
     /// interpretation (vmpx_mutation::wholefn) -- trace-free VPC-sensitive symbolic
     /// emulation that bypasses the VM-IR, emitting the devirtualized return value(s)
@@ -185,7 +189,7 @@ fn go(o: &Options) -> Result<()> {
         // the entry lets the bootstrap build the table and run the VM. Args are garbage,
         // but VMProtect dispatch is control-flow (data-independent), so the observed
         // dispatch edges are valid. First `--rva` seeds the directed entry.
-        seed_from_detonation(&o.input, &bytes, o.rvas.first().copied());
+        seed_from_detonation(&o.input, &bytes, o.rvas.first().copied(), o.snapshot.as_deref());
     }
     let mapped = crate::equiv_gate::load_pe(&bytes)?;
     let pe = PeImage::parse(&mapped).context("image failed reparse")?;
@@ -1194,7 +1198,12 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
 /// whose VIP static recovery leaves unresolved (register-pushing stub, stack
 /// switch) can be lifted from the concrete start. Best-effort and Observed-tier:
 /// any failure is logged and leaves static recovery unchanged.
-fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: Option<u32>) {
+fn seed_from_detonation(
+    input_path: &std::path::Path,
+    bytes: &[u8],
+    target_rva: Option<u32>,
+    snapshot: Option<&std::path::Path>,
+) {
     let Ok(input_pe) = PeImage::parse(bytes) else {
         eprintln!("// [dynamic] input PE parse failed; skipping detonation seed");
         return;
@@ -1207,11 +1216,24 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(base.max_steps);
-    // Directed entry: start at the function under decode so its own VM bootstrap runs.
+    // Directed entry: start at (or, with a snapshot, restore-then-CALL) the
+    // function under decode so its own VM bootstrap runs. A snapshot restores the
+    // post-init environment first, so an XPLM-plugin VM whose bootstrap builds a
+    // stack-relative table (e.g. voices38) runs with real state instead of
+    // faulting. `detonate`'s restore-then-call path needs `entry_override`, so a
+    // snapshot run REQUIRES an `--rva` target.
     let image_base = input_pe.report().optional.image_base.0;
     let entry_override = target_rva.map(|r| image_base + u64::from(r));
-    if let Some(va) = entry_override {
-        eprintln!("// [dynamic] directed detonation entry at {va:#x} (decode target)");
+    if snapshot.is_some() && entry_override.is_none() {
+        eprintln!("// [dynamic] --snapshot needs an --rva target to restore-then-call; skipping");
+        return;
+    }
+    match (snapshot, entry_override) {
+        (Some(snap), Some(va)) => {
+            eprintln!("// [dynamic] restore {} then call {va:#x} (decode target)", snap.display());
+        }
+        (None, Some(va)) => eprintln!("// [dynamic] directed detonation entry at {va:#x} (decode target)"),
+        _ => {}
     }
     // Input reconstruction (M1): shape-infer the function's argument registers so
     // pointer args get a mapped scratch buffer -- the function runs to its real
@@ -1243,10 +1265,7 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
                 vmpx_relations::inputs::recover_args_from_callsite(bytes, &layout, u64::from(rva))
             {
                 model.apply_recovered(&rec);
-                eprintln!(
-                    "// [inputs] recovered concrete args from call site {:#x}",
-                    rec.site_va
-                );
+                eprintln!("// [inputs] recovered concrete args from call site {:#x}", rec.site_va);
             }
             args = vmpx_relations::inputs::ARG_REGS
                 .iter()
@@ -1263,6 +1282,7 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
             );
         }
     }
+    let entry_set = entry_override.is_some();
     let opts = vmpx_emulate::DetonateOptions {
         export_reference,
         max_steps,
@@ -1270,11 +1290,13 @@ fn seed_from_detonation(input_path: &std::path::Path, bytes: &[u8], target_rva: 
         entry_override,
         args,
         seed_regions,
+        // Restore the post-init environment, then call the target from it.
+        start_from_snapshot: snapshot.map(std::path::Path::to_path_buf),
         // Directed entry skips the packer's VirtualProtect of its own code, so make
         // the image writable for this trace-generation run.
-        writable_image: entry_override.is_some(),
+        writable_image: entry_set,
         // Decode-point evidence for transform synthesis (bounded directed run).
-        capture_image_loads: entry_override.is_some(),
+        capture_image_loads: entry_set,
         ..base
     };
     match vmpx_emulate::detonate(&input_pe, &opts) {

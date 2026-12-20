@@ -325,6 +325,14 @@ enum Command {
         /// recovery can't resolve (VMP3 stack-switch / register init) still lifts.
         #[arg(long)]
         dynamic: bool,
+        /// With --dynamic: resume the contained emulator from this post-init
+        /// snapshot (VMPXSNP1) and drive the XPLM plugin lifecycle, instead of a
+        /// from-scratch directed run. For an XPLM plugin whose VM bootstrap builds
+        /// a stack-relative table and faults without a real environment (e.g.
+        /// voices38), this reaches the virtualized functions and captures their
+        /// concrete dispatch.
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
         /// Whole-function devirt: recover each VM entry by whole-function abstract
         /// interpretation (trace-free, VPC-sensitive symbolic emulation that bypasses
         /// the VM-IR), emitting the devirtualized return value(s) f(inputs). Runs
@@ -1611,6 +1619,7 @@ fn main() -> Result<()> {
             emit_direct,
             closure_limit,
             dynamic,
+            snapshot,
             wf,
         } => decompile_cmd::run(decompile_cmd::Options {
             input,
@@ -1632,6 +1641,7 @@ fn main() -> Result<()> {
             emit_direct,
             closure_limit,
             dynamic,
+            snapshot,
             wf,
         })?,
         Command::Auto {
