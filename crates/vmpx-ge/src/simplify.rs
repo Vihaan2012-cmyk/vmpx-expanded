@@ -184,6 +184,15 @@ impl Simplifier<'_> {
                 if a == b {
                     return Some(zero);
                 }
+                // Normalise constant subtraction to addition so mixed Add/Sub
+                // offset chains reassociate into `base + c` -- essential for
+                // memory-address canonicalisation (a VM stack slot written via
+                // one offset chain and read via another must alias).
+                // `a - c  ->  a + (-c)`.
+                if let Some(c) = self.dag.as_const(b) {
+                    let neg = self.dag.konst(w, c.wrapping_neg() & w.mask());
+                    return Some(self.dag.bin(BinOp::Add, a, neg));
+                }
                 // (x | y) - (x & y) -> x ^ y
                 if let (Some((p, q, BinOp::Or)), Some((r, s, BinOp::And))) =
                     (self.as_bin(a), self.as_bin(b))

@@ -40,6 +40,14 @@ impl State {
         for (i, name) in REG_NAMES.iter().enumerate() {
             regs[i] = dag.input(Width::W64, &format!("{name}_in"));
         }
+        // Concrete, page-aligned entry RSP. A VM addresses its own stack frame
+        // RELATIVE to the entry RSP (translation-invariant), and some protectors
+        // mask it (`(rsp-k) & ~0xff | ...`) -- a symbolic base never folds, so the
+        // VIP/operand reads stay opaque and dispatch can't resolve. A concrete
+        // aligned base makes the VM's self-writes and reads fold self-consistently
+        // (sound: the recovered semantics don't depend on the absolute value), far
+        // above the image so caller/arg slots above entry stay distinct.
+        regs[RSP] = dag.konst(Width::W64, 0x0000_7fff_0000_0000);
         let mut flags = [0u32; 6];
         for (i, name) in FLAG_NAMES.iter().enumerate() {
             flags[i] = dag.input(Width::W8, &format!("{name}_in"));

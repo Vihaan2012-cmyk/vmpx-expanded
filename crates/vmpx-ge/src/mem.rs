@@ -6,7 +6,7 @@
 //! and fold image-closed values. A symbolic store list over it provides
 //! store-to-load forwarding for the stack and heap.
 
-use crate::ir::{BinOp, Dag, Node, Ref, Width};
+use crate::ir::{BinOp, Dag, Node, Ref, ResizeOp, Width};
 use crate::simplify::simplify;
 
 /// A flat virtual image: `va -> byte`, mutable so unpacker/JIT writes take
@@ -133,8 +133,17 @@ impl AbstractMem {
         for s in self.stores.iter().rev() {
             let (sbase, sd) = decompose(dag, s.addr);
             if lbase == sbase {
-                if ld == sd && s.width == width {
-                    return s.value; // exact forward
+                if ld == sd {
+                    if s.width == width {
+                        return s.value; // exact forward
+                    }
+                    // Narrower load at the same address: forward the low bytes of
+                    // the wider store (little-endian truncation). A VM pushes a
+                    // qword VIP/operand and reads it back as a dword/word/byte.
+                    if width.0 < s.width.0 {
+                        return dag.resize(ResizeOp::Truncate, width, s.value);
+                    }
+                    break; // wider load than the store -> can't forward exactly
                 }
                 if disjoint(ld, width, sd, s.width) {
                     continue; // provably no alias; keep scanning
