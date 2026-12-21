@@ -48,7 +48,11 @@ pub struct Engine {
 #[derive(Clone)]
 struct Summary {
     writes: Vec<(Ref, Ref)>,
-    ret: Ref,
+    /// The callee's final register vector, as functions of its symbolic input
+    /// registers. `apply_summary` substitutes the caller's state in -- precise
+    /// (equivalent to inlining), not a clobber. RSP is excluded on apply (a
+    /// balanced call is rsp-neutral from the caller).
+    regs: [Ref; 16],
 }
 
 #[derive(Debug)]
@@ -117,6 +121,8 @@ pub struct PathResult {
     pub guards: Vec<(Ref, bool)>,
     pub writes: Vec<(Ref, Ref)>,
     pub ret: Ref,
+    /// Final register vector on this returning path (for callee summaries).
+    pub regs: [Ref; 16],
 }
 
 impl Engine {
@@ -255,15 +261,19 @@ impl Engine {
                     FlowControl::Call => {
                         let target = inst.near_branch_target();
                         if self.image.contains(target) {
-                            if let Some(s) = self.summary_of(target) {
-                                // apply the memoised summary instead of re-walking
-                                let mut dag = self.ge.dag.borrow_mut();
-                                st.apply_summary(&mut dag, &self.image, &s.writes, s.ret);
-                                st.rip = rip + len as u64;
-                            } else if st.depth < MAX_CALL_DEPTH {
+                            // Inline when depth allows: executing the callee with the
+                            // caller's concrete state folds far better than substituting
+                            // into a pre-built summary expression (a VM decode subroutine
+                            // only resolves its dispatch target under concrete inlining).
+                            // Summaries are the memoised fallback past the depth bound.
+                            if st.depth < MAX_CALL_DEPTH {
                                 self.model_call(&mut st, rip + len as u64);
                                 st.depth += 1;
                                 st.rip = target; // follow in-image callee
+                            } else if let Some(s) = self.summary_of(target) {
+                                let mut dag = self.ge.dag.borrow_mut();
+                                st.apply_summary(&mut dag, &self.image, &s.writes, &s.regs);
+                                st.rip = rip + len as u64;
                             } else {
                                 let t = self.ge.dag.borrow_mut().konst(Width::W64, target);
                                 self.opaque_call(&mut st, rip, t);
@@ -560,7 +570,7 @@ impl Engine {
             && trace.stops.iter().all(|s| matches!(s, Stop::Returned))
         {
             let p = &trace.results[0];
-            Some(Summary { writes: p.writes.clone(), ret: p.ret })
+            Some(Summary { writes: p.writes.clone(), regs: p.regs })
         } else {
             None
         };
@@ -688,16 +698,24 @@ impl Engine {
             }
         }
         let ret = simplify(&mut dag, st.regs[0]);
+        let mut regs = st.regs;
+        for r in &mut regs {
+            *r = simplify(&mut dag, *r);
+        }
         let guards: Vec<(Ref, bool)> =
             st.guards.iter().map(|(c, t)| (simplify(&mut dag, *c), *t)).collect();
-        trace.results.push(PathResult { guards, writes: coalesced, ret });
+        trace.results.push(PathResult { guards, writes: coalesced, ret, regs });
     }
 
     fn dump_target(&self, st: &mut State, inst: &Instruction, rip: u64, len: usize) -> String {
         let v = self.operand_value(st, inst, rip, len);
         let mut dag = self.ge.dag.borrow_mut();
         let v = simplify(&mut dag, v);
-        dag.dump(v, 8)
+        let depth = std::env::var("VMPX_GE_DUMPDEPTH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8);
+        dag.dump(v, depth)
     }
 
     fn eval_cc(&self, st: &State, cc: ConditionCode) -> Option<bool> {

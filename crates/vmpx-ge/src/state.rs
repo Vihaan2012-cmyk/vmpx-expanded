@@ -165,22 +165,27 @@ impl State {
         dag: &mut Dag,
         image: &Image,
         writes: &[(Ref, Ref)],
-        ret: Ref,
+        regs: &[Ref; 16],
     ) {
         let mut memo = HashMap::new();
         let subbed: Vec<(Ref, Ref)> = writes
             .iter()
             .map(|(a, v)| (self.subst(dag, image, *a, &mut memo), self.subst(dag, image, *v, &mut memo)))
             .collect();
-        let r = self.subst(dag, image, ret, &mut memo);
+        // Substitute the callee's final registers (functions of its input
+        // registers) with the caller's current state: precise, not a clobber.
+        // RSP is left as the caller's -- a balanced call is rsp-neutral.
+        let new_regs: [Ref; 16] = std::array::from_fn(|i| {
+            if i == RSP {
+                self.regs[RSP]
+            } else {
+                self.subst(dag, image, regs[i], &mut memo)
+            }
+        });
         for (a, v) in subbed {
             self.mem.store(a, v, Width::W64);
         }
-        for i in [1usize, 2, 8, 9, 10, 11] {
-            let idx = dag.konst(Width::W64, i as u64);
-            self.regs[i] = dag.intrinsic(Width::W64, "clobber_call", vec![idx]);
-        }
-        self.regs[0] = r;
+        self.regs = new_regs;
     }
 
     /// Compose a lifted single-instruction block into this state. Returns the
