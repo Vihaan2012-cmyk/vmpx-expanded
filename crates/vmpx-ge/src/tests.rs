@@ -293,6 +293,33 @@ fn cfg_mode_emits_goto_form() {
 }
 
 #[test]
+fn enumerate_recovers_a_byte_indexed_jump_table() {
+    use crate::ir::ResizeOp;
+    // target = base + zext64(load8[table]) * 8 -- a classic byte-indexed jump
+    // table. The load8 is the only free leaf (domain 256), so enumeration
+    // recovers all 256 case targets, concrete.
+    let mut d = Dag::new();
+    let base = d.konst(Width::W64, 0x0014_0000);
+    let slot = d.konst(Width::W64, 0x5000);
+    let idx8 = d.load(Width::W8, slot);
+    let idx = d.resize(ResizeOp::ZeroExtend, Width::W64, idx8);
+    let eight = d.konst(Width::W64, 8);
+    let scaled = d.bin(BinOp::Mul, idx, eight);
+    let target = d.bin(BinOp::Add, base, scaled);
+
+    let targets = crate::engine::enumerate_targets(&d, target).expect("bounded byte table");
+    assert_eq!(targets.len(), 256, "a byte selector has 256 cases");
+    assert_eq!(targets[0], 0x0014_0000);
+    assert_eq!(targets[1], 0x0014_0008);
+    assert_eq!(*targets.last().unwrap(), 0x0014_0000 + 255 * 8);
+
+    // A wide free input (a full 64-bit load) is NOT a bounded table -> declined.
+    let wide = d.load(Width::W64, slot);
+    let wide_target = d.bin(BinOp::Add, base, wide);
+    assert!(crate::engine::enumerate_targets(&d, wide_target).is_none());
+}
+
+#[test]
 fn provenance_closed_and_frontier() {
     assert!(Prov::Concrete(5).is_closed());
     assert!(Prov::Frame(-8).is_closed());

@@ -312,6 +312,14 @@ impl Engine {
                                 work.push(st.fork(b));
                                 st.rip = a;
                             }
+                            Resolved::Multi(targets) => {
+                                // Recovered jump table: explore every case.
+                                trace.forks += targets.len().saturating_sub(1);
+                                for &t in &targets[1..] {
+                                    work.push(st.fork(t));
+                                }
+                                st.rip = targets[0];
+                            }
                             Resolved::No => {
                                 let d = self.dump_target(&mut st, &inst, rip, len);
                                 trace.frontier.push(format!("indirect jmp @ {rip:#x}: target = {d}"));
@@ -430,6 +438,7 @@ impl Engine {
                         break match self.resolve_indirect(&mut st, &inst, rip, len) {
                             Resolved::One(t) => vec![t],
                             Resolved::Fork(a, b) => vec![a, b],
+                            Resolved::Multi(targets) => targets,
                             Resolved::No => vec![],
                         };
                     }
@@ -614,6 +623,17 @@ impl Engine {
         {
             return Resolved::Fork(a, b);
         }
+        // Jump table / switch: the target is symbolic but a function of a few
+        // small free inputs (a VM opcode byte, a bounded index). Enumerate them
+        // and recover every concrete case -- the static jump table.
+        if let Some(targets) = enumerate_targets(&dag, v) {
+            return match targets.len() {
+                0 => Resolved::No,
+                1 => Resolved::One(targets[0]),
+                2 => Resolved::Fork(targets[0], targets[1]),
+                _ => Resolved::Multi(targets),
+            };
+        }
         Resolved::No
     }
 
@@ -784,7 +804,120 @@ impl Engine {
 enum Resolved {
     One(u64),
     Fork(u64, u64),
+    /// A jump table / switch: every concrete target the dispatch can take,
+    /// recovered by bounded enumeration of its small free inputs.
+    Multi(Vec<u64>),
     No,
+}
+
+/// Recover a jump table: if `target` is symbolic but a function of a small set
+/// of small-width free inputs (unresolved `Load`s / `Input`s), enumerate them
+/// and return every distinct concrete target. `None` if the free domain is too
+/// large or the expression doesn't evaluate concretely (e.g. an opaque
+/// intrinsic). Sound: a VM switch/opcode dispatch is a pure function of a
+/// bounded selector, so enumerating it recovers exactly its cases.
+pub(crate) fn enumerate_targets(dag: &Dag, target: Ref) -> Option<Vec<u64>> {
+    /// Largest product of free-input domains we will enumerate.
+    const MAX_DOMAIN: u64 = 1 << 16;
+    /// Most distinct targets we accept as a jump table.
+    const MAX_TARGETS: usize = 256;
+
+    // Collect distinct free leaves (Load / Input) reachable from the target.
+    let mut leaves: Vec<Ref> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![target];
+    while let Some(r) = stack.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        match dag.node(r) {
+            Node::Const { .. } => {}
+            Node::Input { .. } | Node::Load { .. } => {
+                if !leaves.contains(&r) {
+                    leaves.push(r);
+                }
+            }
+            Node::Unary { a, .. } | Node::Resize { a, .. } => stack.push(*a),
+            Node::Bin { a, b, .. } => {
+                stack.push(*a);
+                stack.push(*b);
+            }
+            Node::Select { cond, t, f, .. } => {
+                stack.push(*cond);
+                stack.push(*t);
+                stack.push(*f);
+            }
+            // An opaque intrinsic can't be enumerated -> give up.
+            Node::Intrinsic { .. } => return None,
+        }
+    }
+    if leaves.is_empty() {
+        return None; // pure-const should have folded already
+    }
+    // Each leaf's domain is 2^(8*width); bound the total product.
+    let mut domain: u64 = 1;
+    for &l in &leaves {
+        let bits = u32::from(dag.width(l).0) * 8;
+        let d = 1u64.checked_shl(bits)?;
+        domain = domain.checked_mul(d)?;
+        if domain > MAX_DOMAIN {
+            return None;
+        }
+    }
+    // Enumerate the cartesian product of leaf values and collect distinct targets.
+    let mut out: Vec<u64> = Vec::new();
+    let widths: Vec<u32> = leaves.iter().map(|&l| u32::from(dag.width(l).0) * 8).collect();
+    let mut assign: std::collections::HashMap<Ref, u64> = std::collections::HashMap::new();
+    for combo in 0..domain {
+        let mut rem = combo;
+        for (i, &l) in leaves.iter().enumerate() {
+            let bits = widths[i];
+            let span = 1u64.checked_shl(bits).unwrap_or(0);
+            let v = if span == 0 { rem } else { rem % span };
+            rem = if span == 0 { 0 } else { rem / span };
+            assign.insert(l, v);
+        }
+        let t = eval_concrete(dag, target, &assign)?;
+        if !out.contains(&t) {
+            out.push(t);
+            if out.len() > MAX_TARGETS {
+                return None;
+            }
+        }
+    }
+    out.sort_unstable();
+    Some(out)
+}
+
+/// Concretely evaluate `r` with the free leaves fixed by `assign`. `None` if a
+/// node can't be evaluated (an opaque intrinsic, or a leaf not in `assign`).
+fn eval_concrete(dag: &Dag, r: Ref, assign: &std::collections::HashMap<Ref, u64>) -> Option<u64> {
+    if let Some(&v) = assign.get(&r) {
+        return Some(v & dag.width(r).mask());
+    }
+    match dag.node(r) {
+        Node::Const { val, w } => Some(val & w.mask()),
+        Node::Input { .. } | Node::Load { .. } => None, // free, but not assigned
+        Node::Unary { op, w, a } => Some(crate::simplify::eval_un(*op, *w, eval_concrete(dag, *a, assign)?)),
+        Node::Bin { op, w, a, b } => Some(crate::simplify::eval_bin(
+            *op,
+            *w,
+            eval_concrete(dag, *a, assign)?,
+            eval_concrete(dag, *b, assign)?,
+        )),
+        Node::Resize { op, w, a } => {
+            let from = dag.width(*a);
+            Some(crate::simplify::eval_resize(*op, *w, from, eval_concrete(dag, *a, assign)?))
+        }
+        Node::Select { cond, t, f, .. } => {
+            if eval_concrete(dag, *cond, assign)? & 1 == 1 {
+                eval_concrete(dag, *t, assign)
+            } else {
+                eval_concrete(dag, *f, assign)
+            }
+        }
+        Node::Intrinsic { .. } => None,
+    }
 }
 
 /// Whether `addr` is a pure stack-frame slot (`rsp_in +/- constants`).
