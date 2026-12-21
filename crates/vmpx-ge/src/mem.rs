@@ -133,22 +133,31 @@ impl AbstractMem {
         for s in self.stores.iter().rev() {
             let (sbase, sd) = decompose(dag, s.addr);
             if lbase == sbase {
-                if ld == sd {
-                    if s.width == width {
-                        return s.value; // exact forward
-                    }
-                    // Narrower load at the same address: forward the low bytes of
-                    // the wider store (little-endian truncation). A VM pushes a
-                    // qword VIP/operand and reads it back as a dword/word/byte.
-                    if width.0 < s.width.0 {
-                        return dag.resize(ResizeOp::Truncate, width, s.value);
-                    }
-                    break; // wider load than the store -> can't forward exactly
+                // Load fully contained in this store (same base): forward the
+                // extracted bytes -- `(value >> 8*(ld-sd))` truncated to the load
+                // width (little-endian). Covers exact, sub-width, and unaligned
+                // offset reads (a VM pushes a qword and reads a word/byte out of
+                // it, often at an obfuscated offset).
+                let shi = sd.wrapping_add(i64::from(s.width.0));
+                let lhi = ld.wrapping_add(i64::from(width.0));
+                if ld >= sd && lhi <= shi {
+                    let shift = (ld - sd) as u64 * 8;
+                    let v = if shift == 0 {
+                        s.value
+                    } else {
+                        let k = dag.konst(s.width, shift);
+                        dag.bin(BinOp::Shr, s.value, k)
+                    };
+                    return if shift == 0 && width.0 == s.width.0 {
+                        v
+                    } else {
+                        dag.resize(ResizeOp::Truncate, width, v)
+                    };
                 }
                 if disjoint(ld, width, sd, s.width) {
                     continue; // provably no alias; keep scanning
                 }
-                break; // overlap we cannot forward exactly -> opaque
+                break; // partial overlap we cannot forward exactly -> opaque
             }
             // Different bases: if either is a concrete address we can still
             // reason; two unknown different bases cannot be proven disjoint.
