@@ -822,7 +822,15 @@ pub(crate) fn enumerate_targets(dag: &Dag, target: Ref) -> Option<Vec<u64>> {
     /// Most distinct targets we accept as a jump table.
     const MAX_TARGETS: usize = 256;
 
-    // Collect distinct free leaves (Load / Input) reachable from the target.
+    /// A value this many bytes wide or narrower is a "cut": a bounded selector we
+    /// enumerate (a VM opcode byte, a masked index, a word read). A wider free
+    /// value reaching the target directly means it is not a bounded dispatch.
+    const CUT_BYTES: u8 = 2;
+
+    // Collect distinct bounded "cut" leaves, cutting the walk at each narrow
+    // Load / Truncate / Input so the wide input beneath it is not counted. A
+    // wide free Load/Input (not behind a cut) or an opaque intrinsic means the
+    // target is genuinely unbounded -> decline.
     let mut leaves: Vec<Ref> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut stack = vec![target];
@@ -832,7 +840,17 @@ pub(crate) fn enumerate_targets(dag: &Dag, target: Ref) -> Option<Vec<u64>> {
         }
         match dag.node(r) {
             Node::Const { .. } => {}
-            Node::Input { .. } | Node::Load { .. } => {
+            Node::Load { w, .. } | Node::Input { w, .. } => {
+                if w.0 > CUT_BYTES {
+                    return None; // a wide free value reaches the target directly
+                }
+                if !leaves.contains(&r) {
+                    leaves.push(r);
+                }
+            }
+            // A truncation to a narrow width is a cut: its value has only `w`
+            // bytes of entropy regardless of the wide expression beneath it.
+            Node::Resize { op: crate::ir::ResizeOp::Truncate, w, .. } if w.0 <= CUT_BYTES => {
                 if !leaves.contains(&r) {
                     leaves.push(r);
                 }
@@ -854,7 +872,7 @@ pub(crate) fn enumerate_targets(dag: &Dag, target: Ref) -> Option<Vec<u64>> {
     if leaves.is_empty() {
         return None; // pure-const should have folded already
     }
-    // Each leaf's domain is 2^(8*width); bound the total product.
+    // Each cut's domain is 2^(8*width); bound the total product.
     let mut domain: u64 = 1;
     for &l in &leaves {
         let bits = u32::from(dag.width(l).0) * 8;
