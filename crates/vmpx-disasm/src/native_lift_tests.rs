@@ -254,11 +254,18 @@ fn shifts_and_rotates_use_hardware_count_semantics() {
 }
 
 #[test]
-fn shift_forms_that_are_not_safely_modeled_fail_closed() {
-    assert!(matches!(
-        lift(|a| a.shl(eax, 32).unwrap()),
-        Err(LiftError::Unsupported { .. })
-    ));
+fn shift_by_masked_zero_count_zero_extends_or_is_a_noop() {
+    // `shl eax, 32`: the count masks to 0, so no shift happens and no flag is
+    // touched, but the 32-bit destination is STILL written -- which zero-extends
+    // and clears the upper 32 bits of rax on x86-64.
+    let sem = ok(|a| a.shl(eax, 32).unwrap());
+    assert!(!sem.flags.contains_key(&Flag::Cf));
+    assert!(!sem.flags.contains_key(&Flag::Of));
+    for seed in SEEDS {
+        let a0 = inp(seed, Gpr::Rax);
+        assert_eq!(reg(&sem, seed, Gpr::Rax), a0 & 0xFFFF_FFFF, "shl eax,32 zero-extends");
+    }
+    // `shl rax, 64`: a 64-bit count masks to 0 -> a genuine no-op (no write).
     assert!(lift(|a| a.shl(rax, 64).unwrap()).is_ok());
 }
 
@@ -1345,11 +1352,14 @@ fn variable_count_shifts_and_rotates_match_hardware() {
         let sem = ok(build);
         assert!(sem.written.contains(&Gpr::Rbx));
         let rotate = m == "rol" || m == "ror";
-        // OF stays clobbered (defined only for count==1). CF is MODELED for every
-        // variable shift/rotate at every width now: SHL/SHR zero-extend the work value,
-        // SAR sign-extends it so a count > width reads the replicated sign bit = the
-        // hardware CF. A variable shift/rotate carry feeds a following adc/sbb in VMProtect.
-        assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered), "{m}{bits} of");
+        // OF and CF are both MODELED for every variable shift/rotate now (as a
+        // select on the count): SHL/SHR zero-extend the work value, SAR sign-extends
+        // it so a count > width reads the replicated sign bit = the hardware CF; OF
+        // is the silicon value (shifts) or the 1-bit-count value (rotates), else the
+        // entry OF unchanged. VMProtect feeds these into a following adc/sbb/jo.
+        let FlagState::Value(of) = &sem.flags[&Flag::Of] else {
+            panic!("{m}{bits} of should be modeled")
+        };
         let cf_modeled = true;
         if cf_modeled {
             assert!(matches!(sem.flags[&Flag::Cf], FlagState::Value(_)), "{m}{bits} cf modeled");
@@ -1397,6 +1407,31 @@ fn variable_count_shifts_and_rotates_match_hardware() {
                         (b0 >> (count - 1)) & 1
                     };
                     assert_eq!(eval_with(cf, &get), Some(want_cf), "{m}{bits} cf count {count}");
+                }
+                // Verify the modeled OF for counts below the width. Shifts: SHL =
+                // msb(result)^CF, SHR = msb(source), SAR = 0. Rotates: defined only
+                // at count 1 (ROL msb^LSB, ROR msb^bit(msb-1)); otherwise unchanged.
+                // A zero count leaves OF = of_in for both.
+                if count < u64::from(bits) {
+                    let want_of = if count == 0 {
+                        get("of_in") & 1
+                    } else if rotate {
+                        if count == 1 && m == "rol" {
+                            ((want >> (bits - 1)) & 1) ^ (want & 1)
+                        } else if count == 1 {
+                            ((want >> (bits - 1)) & 1) ^ ((want >> (bits - 2)) & 1)
+                        } else {
+                            get("of_in") & 1
+                        }
+                    } else if m == "shl" {
+                        let cf = (b0 >> (u64::from(bits) - count)) & 1;
+                        ((want >> (bits - 1)) & 1) ^ cf
+                    } else if m == "shr" {
+                        (b0 >> (bits - 1)) & 1
+                    } else {
+                        0 // sar
+                    };
+                    assert_eq!(eval_with(of, &get), Some(want_of), "{m}{bits} of count {count}");
                 }
             }
         }
@@ -1587,7 +1622,12 @@ fn bit_test_family_sets_cf_and_updates_the_operand() {
         let FlagState::Value(cf) = &sem.flags[&Flag::Cf] else {
             panic!("cf {m}{bits}")
         };
-        assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered));
+        // bt/bts/btr/btc define only CF; PF/AF/SF/OF/ZF are LEFT UNCHANGED on real
+        // silicon (not clobbered), so they never appear in the effect set.
+        assert!(!sem.flags.contains_key(&Flag::Of), "{m}{bits} of unchanged");
+        assert!(!sem.flags.contains_key(&Flag::Pf), "{m}{bits} pf unchanged");
+        assert!(!sem.flags.contains_key(&Flag::Af), "{m}{bits} af unchanged");
+        assert!(!sem.flags.contains_key(&Flag::Sf), "{m}{bits} sf unchanged");
         assert!(!sem.flags.contains_key(&Flag::Zf));
         for seed in SEEDS {
             let (b0, c) = (inp(seed, Gpr::Rbx), inp(seed, Gpr::Rcx));
@@ -1629,11 +1669,12 @@ fn bit_test_family_sets_cf_and_updates_the_operand() {
     assert_eq!(sem.writes.len(), 1);
     assert_eq!(sem.writes[0].width, Width::W8);
     assert!(matches!(sem.flags[&Flag::Cf], FlagState::Value(_)));
-    assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered));
+    // OF (and the other status flags) are LEFT UNCHANGED, not clobbered.
+    assert!(!sem.flags.contains_key(&Flag::Of));
 }
 
 #[test]
-fn bsf_bsr_are_undefined_for_a_zero_source() {
+fn bsf_bsr_index_and_leave_dest_unchanged_for_zero_source() {
     let sem = ok(|a| {
         a.bsf(ebx, ecx).unwrap();
         a.bsr(rdx, rsi).unwrap();
@@ -1641,21 +1682,22 @@ fn bsf_bsr_are_undefined_for_a_zero_source() {
     let FlagState::Value(zf) = &sem.flags[&Flag::Zf] else {
         panic!("zf")
     };
-    assert!(matches!(sem.flags[&Flag::Cf], FlagState::Clobbered));
+    // CF is now DEFINED (cleared), matching silicon / the emulator, not clobbered.
+    assert!(matches!(sem.flags[&Flag::Cf], FlagState::Value(_)));
     for seed in SEEDS {
+        // SEEDS never make the source exactly 0, so the dest is the bit index.
         let (c, s) = (inp(seed, Gpr::Rcx) as u32, inp(seed, Gpr::Rsi));
+        assert_ne!(c, 0);
+        assert_ne!(s, 0);
         assert_eq!(reg(&sem, seed, Gpr::Rbx), u64::from(c.trailing_zeros()));
         assert_eq!(reg(&sem, seed, Gpr::Rdx), u64::from(s.ilog2()));
-        assert_eq!(eval_expr(zf, seed), u64::from(s == 0));
+        assert_eq!(eval_expr(zf, seed), 0);
     }
-    let zero = |name: &str| {
-        if name == "rcx_in" {
-            0
-        } else {
-            input_value(1, name)
-        }
-    };
-    assert_eq!(eval_with(&sem.regs[&Gpr::Rbx], &zero), None);
+    // Zero source: the destination is left UNCHANGED (`src==0 ? old : index`).
+    // The concrete evaluator can't evaluate `bsf(0)`/`bsr(0)` (it returns None),
+    // but the symbolic simplifier cancels the opaque arm (`idx ^ idx = 0`) so the
+    // real engine recovers the old value; here we only check the ZF the lift
+    // defines for a zero source.
     let zero_rsi = |name: &str| u64::from(name != "rsi_in");
     assert_eq!(eval_with(zf, &zero_rsi), Some(1));
 }
@@ -1859,7 +1901,19 @@ fn rcl_rcr_rotate_the_operand_through_carry() {
         let FlagState::Value(cf) = &sem.flags[&Flag::Cf] else {
             panic!("{name}{bits} cf")
         };
-        assert!(matches!(sem.flags[&Flag::Of], FlagState::Clobbered));
+        // OF is defined only when the masked count is exactly 1 (RCL: msb^CF-out;
+        // RCR: msb^bit(msb-1)); any other count leaves OF UNCHANGED on silicon.
+        let mask = if bits == 64 { 63 } else { 31 };
+        let of_defined = (count & mask) == 1;
+        let of = if of_defined {
+            match &sem.flags[&Flag::Of] {
+                FlagState::Value(e) => Some(e.clone()),
+                other => panic!("{name}{bits} of should be defined, got {other:?}"),
+            }
+        } else {
+            assert!(!sem.flags.contains_key(&Flag::Of), "{name}{bits} of unchanged");
+            None
+        };
         // SF/ZF/AF/PF are architecturally unaffected.
         assert!(!sem.flags.contains_key(&Flag::Zf));
         let w = w_of(bits);
@@ -1873,6 +1927,15 @@ fn rcl_rcr_rotate_the_operand_through_carry() {
             };
             assert_eq!(reg(&sem, seed, Gpr::Rbx), want_reg, "{name}{bits} dst");
             assert_eq!(eval_expr(cf, seed), want_cf, "{name}{bits} cf");
+            if let Some(of) = &of {
+                let msb = (want_dst >> (bits - 1)) & 1;
+                let want_of = if left {
+                    msb ^ want_cf
+                } else {
+                    msb ^ ((want_dst >> (bits - 2)) & 1)
+                };
+                assert_eq!(eval_expr(of, seed), want_of, "{name}{bits} of");
+            }
         }
     }
     // A zero count changes nothing.

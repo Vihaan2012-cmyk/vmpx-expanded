@@ -108,6 +108,14 @@ struct Store {
 #[derive(Default, Clone)]
 pub struct AbstractMem {
     stores: Vec<Store>,
+    /// Store-list length at the last compaction (compact again only once it has
+    /// grown materially past this, keeping compaction amortised O(1) per store).
+    compacted_len: usize,
+    /// A `[lo, hi)` window the OS loader commits zero-filled (the thread's
+    /// committed stack / scratch below entry rsp). A concrete read in this window
+    /// that no store covers reads as zero rather than an opaque symbolic load --
+    /// the loader-entry model. `None` outside loader mode.
+    zero_window: Option<(u64, u64)>,
 }
 
 impl AbstractMem {
@@ -116,8 +124,43 @@ impl AbstractMem {
         Self::default()
     }
 
+    /// Mark `[lo, hi)` as loader-committed zero-filled memory.
+    pub fn set_zero_window(&mut self, lo: u64, hi: u64) {
+        self.zero_window = Some((lo, hi));
+    }
+
     pub fn store(&mut self, addr: Ref, value: Ref, width: Width) {
         self.stores.push(Store { addr, value, width });
+        // A prior store to the identical (address, width) is fully shadowed by a
+        // later one for every reverse-scan load, so it is dead weight. Append is
+        // O(1); periodically compact (drop shadowed stores, keep newest in order)
+        // once the list outgrows the live set. Bounds the per-path store list to
+        // the distinct live addresses -- the dominant live-memory sink when a
+        // packer rewrites the same VM scratch slots across a long run.
+        const COMPACT_AT: usize = 4096;
+        if self.stores.len() >= COMPACT_AT && self.stores.len() >= 2 * self.compacted_len {
+            self.compact();
+        }
+    }
+
+    /// Drop stores fully shadowed by a later store to the same (addr, width),
+    /// keeping the newest at its position (program order among survivors intact).
+    fn compact(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = vec![true; self.stores.len()];
+        for i in (0..self.stores.len()).rev() {
+            let s = &self.stores[i];
+            if !seen.insert((s.addr, s.width)) {
+                keep[i] = false;
+            }
+        }
+        let mut i = 0;
+        self.stores.retain(|_| {
+            let k = keep[i];
+            i += 1;
+            k
+        });
+        self.compacted_len = self.stores.len();
     }
 
     /// Load `width` bytes at `addr`, with `base + displacement` alias reasoning.
@@ -129,15 +172,21 @@ impl AbstractMem {
     /// table built by a run of `push`es to a later `[rsp+idx]` load), and a
     /// partial overlap or an unprovable different base stops at an opaque load.
     pub fn load(&self, dag: &mut Dag, image: &Image, addr: Ref, width: Width) -> Ref {
+        // Concrete address: byte-granular assembly. A wide read gathers each of its
+        // bytes from the newest store covering that byte (image / committed-stack
+        // zero-fill for the rest), so a qword read over several narrow stores -- the
+        // way a packer writes VM scratch byte-by-byte -- resolves instead of
+        // blocking on the lack of a single fully-containing store.
+        if let Some(a) = dag.as_const(addr) {
+            return self.load_concrete(dag, image, a, width);
+        }
+        // Symbolic base (e.g. `reg + k`): displacement reasoning against stores over
+        // the SAME symbolic base. Forwards an exact / contained read, skips a
+        // provably-disjoint store, and stops opaque on any unprovable overlap.
         let (lbase, ld) = decompose(dag, addr);
         for s in self.stores.iter().rev() {
             let (sbase, sd) = decompose(dag, s.addr);
             if lbase == sbase {
-                // Load fully contained in this store (same base): forward the
-                // extracted bytes -- `(value >> 8*(ld-sd))` truncated to the load
-                // width (little-endian). Covers exact, sub-width, and unaligned
-                // offset reads (a VM pushes a qword and reads a word/byte out of
-                // it, often at an obfuscated offset).
                 let shi = sd.wrapping_add(i64::from(s.width.0));
                 let lhi = ld.wrapping_add(i64::from(width.0));
                 if ld >= sd && lhi <= shi {
@@ -155,33 +204,90 @@ impl AbstractMem {
                     };
                 }
                 if disjoint(ld, width, sd, s.width) {
-                    continue; // provably no alias; keep scanning
+                    continue;
                 }
-                break; // partial overlap we cannot forward exactly -> opaque
+                break;
             }
-            // Different bases: if either is a concrete address we can still
-            // reason; two unknown different bases cannot be proven disjoint.
-            match (lbase, sbase) {
-                (None, None) => {
-                    if ranges_overlap_i(ld, width, sd, s.width) {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-        if let Some(a) = dag.as_const(addr)
-            && let Some(v) = image.read_uint(a, width)
-        {
-            return dag.konst(width, v);
+            break; // incomparable base -> opaque
         }
         dag.load(width, addr)
+    }
+
+    /// Assemble a load at a concrete address from the per-byte newest writer.
+    /// Returns an opaque load if any byte is shadowed by a symbolic-address store
+    /// or comes from unmodelled memory (sound: never invents a value).
+    fn load_concrete(&self, dag: &mut Dag, image: &Image, a: u64, width: Width) -> Ref {
+        let w = u64::from(width.0);
+        let mut bytes: Vec<Ref> = Vec::with_capacity(w as usize);
+        for i in 0..w {
+            match self.resolve_byte(dag, image, a.wrapping_add(i)) {
+                Some(b) => bytes.push(b),
+                None => {
+                    if std::env::var("VMPX_GE_DBG_OPAQUE").is_ok() {
+                        eprintln!("[opaque-load] {a:#x} w{} (byte {:#x} unresolved)", width.0, a.wrapping_add(i));
+                    }
+                    let ar = dag.konst(Width::W64, a);
+                    return dag.load(width, ar);
+                }
+            }
+        }
+        // Little-endian concatenation; folds to a constant when every byte is one.
+        let mut acc = dag.konst(width, 0);
+        for (i, b) in bytes.into_iter().enumerate() {
+            let ext = dag.resize(ResizeOp::ZeroExtend, width, b);
+            let piece = if i == 0 {
+                ext
+            } else {
+                let k = dag.konst(width, 8 * i as u64);
+                dag.bin(BinOp::Shl, ext, k)
+            };
+            acc = dag.bin(BinOp::Or, acc, piece);
+        }
+        simplify(dag, acc)
+    }
+
+    /// The W8 value of the byte at concrete address `b`: the newest store covering
+    /// it (concrete value folded, symbolic value byte-extracted), else an image
+    /// byte, else committed-stack zero. `None` when a symbolic-address store might
+    /// shadow it or the address is unmodelled -> the containing load is opaque.
+    fn resolve_byte(&self, dag: &mut Dag, image: &Image, b: u64) -> Option<Ref> {
+        for s in self.stores.iter().rev() {
+            if let Some(sc) = dag.as_const(s.addr) {
+                let sw = u64::from(s.width.0);
+                if b >= sc && b < sc + sw {
+                    let off = b - sc;
+                    if let Some(cv) = dag.as_const(s.value) {
+                        return Some(dag.konst(Width::W8, (cv >> (8 * off)) & 0xff));
+                    }
+                    let shr = if off == 0 {
+                        s.value
+                    } else {
+                        let k = dag.konst(s.width, 8 * off);
+                        dag.bin(BinOp::Shr, s.value, k)
+                    };
+                    return Some(dag.resize(ResizeOp::Truncate, Width::W8, shr));
+                }
+                // concrete store not covering b: keep scanning older stores
+            } else {
+                return None; // symbolic address might cover b -> opaque
+            }
+        }
+        if let Some(v) = image.read_uint(b, Width::W8) {
+            return Some(dag.konst(Width::W8, v));
+        }
+        if let Some((lo, hi)) = self.zero_window
+            && b >= lo
+            && b < hi
+        {
+            return Some(dag.konst(Width::W8, 0));
+        }
+        None
     }
 
     /// A fresh copy at a control-flow fork.
     #[must_use]
     pub fn fork(&self) -> AbstractMem {
-        AbstractMem { stores: self.stores.clone() }
+        AbstractMem { stores: self.stores.clone(), compacted_len: self.compacted_len, zero_window: self.zero_window }
     }
 
     /// Sound join at a control-flow merge: keep the stores both predecessors
@@ -195,7 +301,7 @@ impl AbstractMem {
             .zip(&other.stores)
             .take_while(|(a, b)| a.addr == b.addr && a.value == b.value && a.width == b.width)
             .count();
-        AbstractMem { stores: self.stores[..n].to_vec() }
+        AbstractMem { stores: self.stores[..n].to_vec(), compacted_len: 0, zero_window: self.zero_window }
     }
 
     /// The program-order store list as `(addr, value, width)` for emission.
@@ -235,10 +341,6 @@ fn disjoint(d1: i64, w1: Width, d2: i64, w2: Width) -> bool {
     let e1 = d1 + i64::from(w1.0);
     let e2 = d2 + i64::from(w2.0);
     e1 <= d2 || e2 <= d1
-}
-
-fn ranges_overlap_i(d1: i64, w1: Width, d2: i64, w2: Width) -> bool {
-    !disjoint(d1, w1, d2, w2)
 }
 
 /// Resolve `addr` against memory with a prior simplify pass.

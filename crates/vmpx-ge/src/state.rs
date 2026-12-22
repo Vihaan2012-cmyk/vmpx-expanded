@@ -47,12 +47,78 @@ impl State {
         // aligned base makes the VM's self-writes and reads fold self-consistently
         // (sound: the recovered semantics don't depend on the absolute value), far
         // above the image so caller/arg slots above entry stay distinct.
-        regs[RSP] = dag.konst(Width::W64, 0x0000_7fff_0000_0000);
+        let rsp = std::env::var("VMPX_GE_RSP")
+            .ok()
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x100003fdf8); // realistic stack pointer (nonzero low bits), matching
+        // the emulator's layout so a VM that mixes rsp's low bits into its state
+        // (e.g. `bsf cx, sp`) resolves consistently.
+        regs[RSP] = dag.konst(Width::W64, rsp);
         let mut flags = [0u32; 6];
         for (i, name) in FLAG_NAMES.iter().enumerate() {
             flags[i] = dag.input(Width::W8, &format!("{name}_in"));
         }
         State { regs, flags, mem: AbstractMem::new(), rip, guards: Vec::new(), depth: 0 }
+    }
+
+    /// OS-loader entry model: the state the Windows x64 loader establishes before
+    /// the EXE entry point. General-purpose registers hold defined values (the
+    /// loader does not leave them meaningful across the ABI boundary, so a cold
+    /// zero is as valid as any other concrete seed and lets register-derived
+    /// addresses fold), and the committed stack below entry rsp is zero-filled.
+    /// This resolves packer bootstraps that address a large rsp-relative scratch
+    /// window the loader commits but the image never writes.
+    pub fn entry_loader(dag: &mut Dag, rip: u64) -> State {
+        let mut st = State::entry(dag, rip);
+        let rsp = dag.as_const(st.regs[RSP]).expect("concrete entry rsp");
+        // Fidelity probe: leave the GPRs symbolic so a value derived from entry
+        // register state stays an expression (shows its dependency) instead of
+        // folding to a concrete artifact of the cold-zero seed.
+        if std::env::var("VMPX_GE_LOADER_SYMREGS").is_err() {
+            let zero = dag.konst(Width::W64, 0);
+            for (i, r) in st.regs.iter_mut().enumerate() {
+                if i != RSP {
+                    *r = zero;
+                }
+            }
+        }
+        // Concrete entry flags. Real user-mode rflags at the entry is 0x202 (only
+        // IF set); every status flag CF/PF/AF/ZF/SF/OF is 0. VMProtect folds the
+        // pushf'd flags into its address/key computation, so a symbolic flag makes
+        // those values symbolic and the dispatch unresolvable.
+        let zero8 = dag.konst(Width::W8, 0);
+        for f in &mut st.flags {
+            *f = zero8;
+        }
+        // Committed, zero-filled memory from the TEB/PEB region up to entry rsp:
+        // covers the loader-committed stack scratch (addressed off rsp, often with
+        // large negative displacements) AND the TEB/PEB the gs segment reaches, so
+        // an unwritten field of either reads 0 rather than opaque.
+        st.mem.set_zero_window(0x1000, crate::engine::PEB_BASE + 0x1_0000);
+        // Seed the TEB/PEB fields a VMProtect bootstrap reads: gs:[0x30]=TEB self,
+        // gs:[0x60]=PEB pointer (non-null so a deref of it isn't a null read),
+        // gs:[0x08]/[0x10]=stack base/limit. Remaining fields are the zeroed window.
+        let w64 = |dag: &mut Dag, v: u64| dag.konst(Width::W64, v);
+        let teb = crate::engine::GS_BASE;
+        let peb = crate::engine::PEB_BASE;
+        let seeds = [
+            (teb + 0x08, rsp + 0x1000),   // StackBase (above entry rsp)
+            (teb + 0x10, rsp - 0x10_0000), // StackLimit (1 MiB committed stack)
+            (teb + 0x30, teb),            // NtTib.Self
+            (teb + 0x60, peb),            // ProcessEnvironmentBlock
+        ];
+        for (a, v) in seeds {
+            let addr = w64(dag, a);
+            let val = w64(dag, v);
+            st.mem.store(addr, val, Width::W64);
+        }
+        // Entry return address at [rsp]: the loader/caller pushes a return target,
+        // which VMProtect reads as entropy. Match the emulator's sentinel so a VM
+        // that folds it in stays consistent.
+        let ret_addr = w64(dag, rsp);
+        let ret_val = w64(dag, 0x40_DEAD_0000);
+        st.mem.store(ret_addr, ret_val, Width::W64);
+        st
     }
 
     pub fn fork(&self, rip: u64) -> State {
@@ -223,7 +289,12 @@ impl State {
                     new_flags[idx] = self.subst(dag, image, *e, &mut memo);
                 }
                 vmpx_disasm::FlagState::Clobbered => {
-                    new_flags[idx] = dag.intrinsic(Width::W8, "clobbered_flag", vec![]);
+                    // An architecturally-undefined ("clobbered") flag is resolved to
+                    // 0, matching the emulator's concretization (real silicon clears
+                    // the undefined status bits for the ops that leave them so, e.g.
+                    // bsf/bsr/bt/div). VMProtect folds the pushf'd flag image into
+                    // its key, so an opaque flag makes the whole value symbolic.
+                    new_flags[idx] = dag.konst(Width::W8, 0);
                 }
             }
         }
@@ -243,6 +314,21 @@ impl State {
         for (a, v, wd) in writes {
             if let (Some(ca), Some(cv)) = (dag.as_const(a), dag.as_const(v)) {
                 concrete.push((ca, cv, wd));
+            } else if dag.as_const(a).is_none() && std::env::var("VMPX_GE_DBG_STORE").is_ok() {
+                eprintln!("[sym-store] addr not const (w{})", wd.0);
+            }
+            if std::env::var("VMPX_GE_DBG_VIP").is_ok()
+                && dag.as_const(v) == Some(0x7083aae6)
+                && let Some(ca) = dag.as_const(a)
+            {
+                eprintln!("[vip-store] {ca:#x} <- 0x7083aae6 (w{})", wd.0);
+            }
+            if let Ok(t) = std::env::var("VMPX_GE_DBG_STOREADDR")
+                && let Ok(ta) = u64::from_str_radix(t.trim_start_matches("0x"), 16)
+                && dag.as_const(a) == Some(ta)
+            {
+                let vc = dag.as_const(v).map_or("SYM".into(), |x| format!("{x:#x}"));
+                eprintln!("[store-at {ta:#x}] <- {vc} (w{})", wd.0);
             }
             self.mem.store(a, v, wd);
         }

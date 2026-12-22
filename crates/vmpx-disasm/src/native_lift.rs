@@ -1881,15 +1881,25 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         }
         match mnemonic {
             Mnemonic::Nop => Ok(()),
-            // AH becomes the low FLAGS byte, which holds bits this lifter does
-            // not model, so the result is a free term keyed to the site -- the
-            // same treatment as `pushfq`.
+            // AH = the low FLAGS byte: SF ZF 0 AF 0 PF 1 CF (bit 7..0). Composed
+            // from the modeled flags (matching the emulator) so the flag image a
+            // protector folds into its key stays concrete, not an opaque term.
             Mnemonic::Lahf => {
-                let value = self.alg.intrinsic(
-                    Width::W8,
-                    "unmodeled_lahf",
-                    vec![self.k(Width::W64, inst.ip())],
-                );
+                let w8 = Width::W8;
+                let bit = |s: &Self, f: Flag, pos: u64| -> R<A::Expr> {
+                    let v = s.flag_value(f)?;
+                    s.bin(BinOp::Shl, v, s.k(w8, pos))
+                };
+                let sf = bit(self, Flag::Sf, 7)?;
+                let zf = bit(self, Flag::Zf, 6)?;
+                let af = bit(self, Flag::Af, 4)?;
+                let pf = bit(self, Flag::Pf, 2)?;
+                let cf = self.flag_value(Flag::Cf)?;
+                let one = self.alg.constant(w8, 2); // bit 1 is always set
+                let mut value = cf;
+                for part in [one, pf, af, zf, sf] {
+                    value = self.bin(BinOp::Or, value, part)?;
+                }
                 self.write_reg(Register::AH, value)
             }
             // DF is not modeled; `exec_string` assumes DF=0 (the ABI default for
@@ -2222,6 +2232,11 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                     return unsupported("bsf/bsr destination form");
                 }
                 let src = self.read_operand(inst, 1, width)?;
+                // The destination is left UNCHANGED when the source is zero (ZF=1),
+                // per silicon convention (the "undefined" result is the old value).
+                // Model it as `src==0 ? old_dest : bsf/bsr(src)` so a concrete zero
+                // source folds to the prior value instead of an opaque intrinsic.
+                let old = self.read_operand(inst, 0, width)?;
                 let name = if mnemonic == Mnemonic::Bsf {
                     "bsf"
                 } else {
@@ -2229,9 +2244,35 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 };
                 let index = self.alg.intrinsic(width, name, vec![src.clone()]);
                 let zf = self.alg.intrinsic(Width::W8, "zf", vec![src]);
-                self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
-                self.set_flag(Flag::Zf, zf);
-                self.write_operand(inst, 0, index)
+                let result = self.select(zf.clone(), old, index.clone(), width)?;
+                // Silicon flag image (native probe), matching the emulator: after
+                // BSF/BSR, CF/OF/AF/SF are cleared and, for a NON-ZERO source, PF =
+                // parity of the bit-index result. For a ZERO source every status bit
+                // but ZF is undefined and resolves to 0 (so PF=0, not parity of the
+                // preserved destination). VMProtect folds the pushf'd flags into its
+                // key, so these must be defined (not clobbered) or it goes opaque.
+                let zero8 = self.alg.constant(Width::W8, 0);
+                let pf_idx = self.alg.intrinsic(Width::W8, "pf", vec![index.clone()]);
+                let pf = self.select(zf.clone(), zero8.clone(), pf_idx, Width::W8)?;
+                self.set_flag(Flag::Cf, zero8.clone());
+                self.set_flag(Flag::Of, zero8.clone());
+                self.set_flag(Flag::Af, zero8.clone());
+                self.set_flag(Flag::Sf, zero8);
+                self.set_flag(Flag::Pf, pf);
+                self.set_flag(Flag::Zf, zf.clone());
+                // A zero source leaves the destination UNCHANGED. For a 32-bit
+                // destination an ordinary write zero-extends to 64 bits, which
+                // would clobber the upper half the silicon preserves; so apply
+                // the select across the FULL 64-bit parent register instead.
+                if width == Width::W32 {
+                    let dst64 = inst.op_register(0).full_register();
+                    let full_old = self.read_reg(dst64)?;
+                    let zext = self.resize(Resize::ZeroExtend, Width::W64, index)?;
+                    let full = self.select(zf, full_old, zext, Width::W64)?;
+                    self.write_reg(dst64, full)
+                } else {
+                    self.write_operand(inst, 0, result)
+                }
             }
             Mnemonic::Shld | Mnemonic::Shrd => {
                 self.exec_double_shift(inst, mnemonic == Mnemonic::Shld)
@@ -2528,7 +2569,10 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             let byte = self.load_at(addr.clone(), &key, Width::W8)?;
             let shifted = self.bin(BinOp::Shr, byte.clone(), bit.clone())?;
             let carry = self.bin(BinOp::And, shifted, self.k(Width::W8, 1))?;
-            self.clobber(&[Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
+            // bt/bts/btr/btc define CF only; on real silicon PF/AF/SF/OF are LEFT
+            // UNCHANGED (SDM says "undefined", hardware retains them). VMProtect
+            // folds those retained bits into its VM key, so clobbering them here
+            // diverges from the CPU. Leave them as-is.
             self.set_flag(Flag::Cf, carry);
             if mnemonic == Mnemonic::Bt {
                 return Ok(());
@@ -2551,7 +2595,7 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let shifted = self.bin(BinOp::Shr, value.clone(), offset.clone())?;
         let bit = self.bin(BinOp::And, shifted, self.k(width, 1))?;
         let carry = self.resize(Resize::Truncate, Width::W8, bit)?;
-        self.clobber(&[Flag::Pf, Flag::Af, Flag::Sf, Flag::Of]);
+        // CF only; PF/AF/SF/OF left unchanged (see the memory-operand arm above).
         self.set_flag(Flag::Cf, carry);
         if mnemonic == Mnemonic::Bt {
             return Ok(());
@@ -2716,7 +2760,11 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let masked = raw & if width == Width::W64 { 63 } else { 31 };
         if masked == 0 {
             if width == Width::W32 && inst.op_kind(0) == OpKind::Register {
-                return unsupported("zero shift count on a 32-bit register");
+                // A 32-bit shift whose count masks to 0 performs no shift and leaves
+                // the flags untouched, but STILL writes the 32-bit destination --
+                // which zero-extends and clears the upper 32 bits on x86-64. Model
+                // that write rather than treating the whole instruction as opaque.
+                return self.write_operand(inst, 0, value);
             }
             return Ok(());
         }
@@ -2751,11 +2799,18 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             // SHL CF is bit (bits-masked) of the source -- but a masked count can exceed
             // the operand width (small operand, count masked to 31), where the result
             // and CF are architecturally undefined, so clobber CF rather than underflow.
-            Mnemonic::Shl | Mnemonic::Sal if masked < bits => {
+            // CF matches silicon for counts up to and past the operand width --
+            // VMProtect's mutator folds these architecturally-"undefined" carries
+            // into its VM key. SHL = bit(bits-c) for c<=bits else 0; SHR = bit(c-1)
+            // for c<=bits else 0; SAR = the sign bit once c reaches the width
+            // (bit of (c-1) clamped to bits-1), since it shifts the sign in.
+            Mnemonic::Shl | Mnemonic::Sal if masked <= bits => {
                 Some(self.flag_bit(&value0, bits - masked, width)?)
             }
-            Mnemonic::Shl | Mnemonic::Sal => None,
-            Mnemonic::Shr | Mnemonic::Sar => Some(self.flag_bit(&value0, masked - 1, width)?),
+            Mnemonic::Shl | Mnemonic::Sal => Some(self.k(Width::W8, 0)),
+            Mnemonic::Shr if masked <= bits => Some(self.flag_bit(&value0, masked - 1, width)?),
+            Mnemonic::Shr => Some(self.k(Width::W8, 0)),
+            Mnemonic::Sar => Some(self.flag_bit(&value0, (masked - 1).min(bits - 1), width)?),
             Mnemonic::Rol => Some(self.flag_bit(&result, 0, width)?),
             Mnemonic::Ror => Some(self.flag_bit(&result, bits - 1, width)?),
             _ => None,
@@ -2777,9 +2832,10 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 };
                 let of = self.bin(BinOp::Xor, msb, other)?;
                 self.set_flag(Flag::Of, of);
-            } else {
-                self.clobber(&[Flag::Of]);
             }
+            // A multi-bit rotate leaves OF UNCHANGED on real silicon (native probe:
+            // neither defined nor undefined) -- do NOT clobber it; VMProtect reads
+            // the retained OF (e.g. `ror r,n; cmovno`).
         } else {
             // shifts with a non-zero count DEFINE ZF/SF/PF from the result (same as
             // any value-derived flag); only AF is undefined and OF is count-1-only.
@@ -2789,25 +2845,26 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             self.set_flag(Flag::Zf, zf);
             self.set_flag(Flag::Sf, sf);
             self.set_flag(Flag::Pf, pf);
-            // OF is DEFINED only for a count of exactly 1 (undefined otherwise). The
-            // self-VM's mutation branches on it (`shl r,1; jno`), so model it:
-            // SHL = msb(result) XOR cf (= top two source bits differ); SHR = msb of
-            // the original; SAR = 0.
-            if masked == 1 {
-                let of = match mnemonic {
-                    Mnemonic::Shl | Mnemonic::Sal => {
-                        let cf_bit = self.flag_bit(&value0, bits - 1, width)?;
-                        let msb_res = self.flag_bit(&result, bits - 1, width)?;
-                        self.bin(BinOp::Xor, cf_bit, msb_res)?
-                    }
-                    Mnemonic::Shr => self.flag_bit(&value0, bits - 1, width)?,
-                    _ => self.k(Width::W8, 0), // Sar: OF = 0
-                };
-                self.set_flag(Flag::Of, of);
-                self.clobber(&[Flag::Af]);
-            } else {
-                self.clobber(&[Flag::Af, Flag::Of]);
-            }
+            // OF is architecturally DEFINED only for a count of 1, but real silicon
+            // produces a deterministic value for any count that VMProtect reads
+            // (`shl r,n; jno`): SHL = msb(result) XOR CF; SHR = msb of the original;
+            // SAR = 0. Model it for every non-zero count to match the emulator's
+            // resolved OF (AF alone stays undefined).
+            let of = match mnemonic {
+                Mnemonic::Shl | Mnemonic::Sal => {
+                    let cf_bit = if masked <= bits {
+                        self.flag_bit(&value0, bits - masked, width)?
+                    } else {
+                        self.k(Width::W8, 0)
+                    };
+                    let msb_res = self.flag_bit(&result, bits - 1, width)?;
+                    self.bin(BinOp::Xor, cf_bit, msb_res)?
+                }
+                Mnemonic::Shr => self.flag_bit(&value0, bits - 1, width)?,
+                _ => self.k(Width::W8, 0), // Sar: OF = 0
+            };
+            self.set_flag(Flag::Of, of);
+            self.clobber(&[Flag::Af]);
         }
         self.write_operand(inst, 0, result)
     }
@@ -2837,8 +2894,19 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         } else {
             Width::W32
         };
-        let count = self.resize(Resize::ZeroExtend, work, count)?;
-        let count = self.bin(BinOp::And, count, self.k(work, u64::from(work.bits() - 1)))?;
+        // x86 masks a shift/rotate count to 5 bits (6 for a 64-bit operand). The
+        // BinOp amount additionally reduces mod the operand width (bits-1), but the
+        // FLAG-UPDATE CONDITION is the full 5/6-bit mask: an 8/16-bit `rol r,0x10`
+        // has amount 0 yet a nonzero masked count, so it DOES update the flags
+        // (CF = LSB of the unchanged value) rather than acting as a no-op. The two
+        // masks coincide for 32/64-bit operands and for shifts (run in a W32 work
+        // width), and differ only for an 8/16-bit rotate.
+        let arch_mask = if width == Width::W64 { 63 } else { 31 };
+        let amount_mask =
+            if rotate { u64::from(width.bits() - 1) } else { u64::from(work.bits() - 1) };
+        let count_w = self.resize(Resize::ZeroExtend, work, count)?;
+        let cond_count = self.bin(BinOp::And, count_w.clone(), self.k(work, arch_mask))?;
+        let count = self.bin(BinOp::And, count_w, self.k(work, amount_mask))?;
         let count_c = count.clone();
         let value0 = value.clone();
         let result = if work == width {
@@ -2868,8 +2936,8 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         // self-VM shifts/rotates by concrete runtime counts).
         // cond = (count != 0) as a W8 0/1: (count | -count) carries the sign bit
         // iff count is nonzero.
-        let negc = self.un(UnOp::Neg, count.clone())?;
-        let orc = self.bin(BinOp::Or, count, negc)?;
+        let negc = self.un(UnOp::Neg, cond_count.clone())?;
+        let orc = self.bin(BinOp::Or, cond_count.clone(), negc)?;
         let top = self.bin(BinOp::Shr, orc, self.k(work, u64::from(work.bits() - 1)))?;
         let cond = self.resize(Resize::Truncate, Width::W8, top)?;
         let mask = self.un(UnOp::Neg, cond)?; // 0xFF if count!=0 else 0x00
@@ -2884,15 +2952,42 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             Ok(())
         };
         if rotate {
-            // ROL: CF = LSB of the result; ROR: CF = MSB. OF (count==1 only) stays
-            // clobbered. Modeling CF matters: VMProtect feeds a variable rotate's
-            // carry straight into a following adc/sbb.
+            // ROL: CF = LSB of the result; ROR: CF = MSB. Modeling CF matters:
+            // VMProtect feeds a variable rotate's carry straight into a following
+            // adc/sbb.
+            let bitsu = u64::from(width.bits());
             let cf_new = match mnemonic {
                 Mnemonic::Rol => self.flag_bit(&result, 0, width)?,
-                _ => self.flag_bit(&result, u64::from(width.bits() - 1), width)?,
+                _ => self.flag_bit(&result, bitsu - 1, width)?,
             };
-            select_into(self, Flag::Cf, cf_new)?;
-            self.clobber(&[Flag::Of]);
+            select_into(self, Flag::Cf, cf_new.clone())?;
+            // OF is DEFINED only when the (5/6-bit-masked) count is exactly 1
+            // (ROL: msb(result)^CF; ROR: msb(result)^bit(result,msb-1)); a count of
+            // 0 is a no-op and a multi-bit rotate retains OF -- both leave it
+            // unchanged. Blend the 1-bit value in only when cond_count == 1.
+            let msb = self.flag_bit(&result, bitsu - 1, width)?;
+            let of_formula = match mnemonic {
+                Mnemonic::Rol => self.bin(BinOp::Xor, msb, cf_new)?,
+                _ => {
+                    let nx = self.flag_bit(&result, bitsu - 2, width)?;
+                    self.bin(BinOp::Xor, msb, nx)?
+                }
+            };
+            // one_mask = 0xFF if cond_count == 1 else 0x00.
+            let d = self.bin(BinOp::Xor, cond_count, self.k(work, 1))?;
+            let negd = self.un(UnOp::Neg, d.clone())?;
+            let ord = self.bin(BinOp::Or, d, negd)?;
+            let topd = self.bin(BinOp::Shr, ord, self.k(work, u64::from(work.bits() - 1)))?;
+            let not_one = self.resize(Resize::Truncate, Width::W8, topd)?;
+            let is_one = self.bin(BinOp::Xor, not_one, self.k(Width::W8, 1))?;
+            let one_mask = self.un(UnOp::Neg, is_one)?;
+            self.free_clobbered_flags = true;
+            let of_old = self.flag_value(Flag::Of)?;
+            self.free_clobbered_flags = false;
+            let diff = self.bin(BinOp::Xor, of_old.clone(), of_formula)?;
+            let picked = self.bin(BinOp::And, diff, one_mask)?;
+            let of_val = self.bin(BinOp::Xor, of_old, picked)?;
+            self.set_flag(Flag::Of, of_val);
         } else {
             let zf_new = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
             let sf_new = self.alg.intrinsic(Width::W8, "sf", vec![result.clone()]);
@@ -2927,8 +3022,22 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 let sh = self.bin(BinOp::Shr, src, idx)?;
                 let bit = self.bin(BinOp::And, sh, self.k(work, 1))?;
                 let cf_new = self.resize(Resize::Truncate, Width::W8, bit)?;
-                select_into(self, Flag::Cf, cf_new)?;
-                self.clobber(&[Flag::Af, Flag::Of]);
+                select_into(self, Flag::Cf, cf_new.clone())?;
+                // A nonzero count resolves AF to 0 and OF to its silicon value
+                // (SHL: msb(result)^CF; SHR: msb(source); SAR: 0); a zero count is
+                // a no-op that leaves both unchanged -- so select on count!=0
+                // rather than clobbering (which corrupted a following `seta`/`jo`).
+                let zero8 = self.k(Width::W8, 0);
+                select_into(self, Flag::Af, zero8.clone())?;
+                let of_new = match mnemonic {
+                    Mnemonic::Shl | Mnemonic::Sal => {
+                        let msb_res = self.flag_bit(&result, bits - 1, width)?;
+                        self.bin(BinOp::Xor, msb_res, cf_new)?
+                    }
+                    Mnemonic::Shr => self.flag_bit(&value0, bits - 1, width)?,
+                    _ => zero8, // Sar: OF = 0
+                };
+                select_into(self, Flag::Of, of_new)?;
             } else {
                 self.clobber(&[Flag::Cf, Flag::Af, Flag::Of]);
             }
@@ -2988,21 +3097,76 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 return Ok(());
             }
             if n >= bits {
-                // Undefined per the ISA, as for 16-bit `bswap` above: model it
-                // as an unknown function of the three operands instead of
-                // refusing. Mutation junk, with a sound reading if used.
+                // Undefined per the ISA, as for 16-bit `bswap` above: model the
+                // result as an unknown function of the three operands instead of
+                // refusing (simplify folds it with the native-probed barrel
+                // formula for a concrete operand).
                 let name = if left {
                     "undefined_shld_overshift"
                 } else {
                     "undefined_shrd_overshift"
                 };
-                let result = self.alg.intrinsic(width, name, vec![dst, src, self.k(width, n)]);
-                self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+                let result =
+                    self.alg.intrinsic(width, name, vec![dst, src.clone(), self.k(width, n)]);
+                if left {
+                    // SHLD overshift: no sample defines it; leave flags opaque.
+                    self.clobber(&[Flag::Cf, Flag::Pf, Flag::Af, Flag::Zf, Flag::Sf, Flag::Of]);
+                } else {
+                    // SHRD overshift has a silicon-deterministic flag image that
+                    // VMProtect folds into its VM key (native-probed, matching the
+                    // emulator): CF = bit(src, C-17) for C>=17 (0 at C==16);
+                    // OF = bit15(res) ^ bit14(res); SF = bit15(res); ZF = res==0;
+                    // PF = parity(res low byte); AF undefined.
+                    let cf = if n >= 17 {
+                        let sh = self.bin(BinOp::Shr, src, self.k(width, n - 17))?;
+                        let bit = self.bin(BinOp::And, sh, self.k(width, 1))?;
+                        self.resize(Resize::Truncate, Width::W8, bit)?
+                    } else {
+                        self.k(Width::W8, 0)
+                    };
+                    let hi = self.bin(BinOp::Shr, result.clone(), self.k(width, 15))?;
+                    let hi = self.bin(BinOp::And, hi, self.k(width, 1))?;
+                    let sf = self.resize(Resize::Truncate, Width::W8, hi)?;
+                    let nx = self.bin(BinOp::Shr, result.clone(), self.k(width, 14))?;
+                    let nx = self.bin(BinOp::And, nx, self.k(width, 1))?;
+                    let nx = self.resize(Resize::Truncate, Width::W8, nx)?;
+                    let of = self.bin(BinOp::Xor, sf.clone(), nx)?;
+                    let zf = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+                    let pf = self.alg.intrinsic(Width::W8, "pf", vec![result.clone()]);
+                    self.set_flag(Flag::Cf, cf);
+                    self.set_flag(Flag::Of, of);
+                    self.set_flag(Flag::Sf, sf);
+                    self.set_flag(Flag::Zf, zf);
+                    self.set_flag(Flag::Pf, pf);
+                    self.clobber(&[Flag::Af]);
+                }
                 return self.write_operand(inst, 0, result);
             }
-            let main = self.bin(main_op, dst, self.k(width, n))?;
+            let main = self.bin(main_op, dst.clone(), self.k(width, n))?;
             let fill = self.bin(fill_op, src, self.k(width, bits - n))?;
-            self.bin(BinOp::Or, main, fill)?
+            let result = self.bin(BinOp::Or, main, fill)?;
+            // Exact flags for a normal (0<n<bits) double shift, matching the
+            // emulator's alu::dshift (VMProtect folds the pushf'd image into its
+            // VM key): CF = last bit shifted out of dst; SF/ZF/PF from the result;
+            // OF = msb(dst) ^ msb(result) (silicon value, matches detonation's
+            // resolved undefined bit); AF undefined.
+            let cf = if left {
+                self.flag_bit(&dst, bits - n, width)?
+            } else {
+                self.flag_bit(&dst, n - 1, width)?
+            };
+            let sf = self.flag_bit(&result, bits - 1, width)?;
+            let msb_dst = self.flag_bit(&dst, bits - 1, width)?;
+            let of = self.bin(BinOp::Xor, msb_dst, sf.clone())?;
+            let zf = self.alg.intrinsic(Width::W8, "zf", vec![result.clone()]);
+            let pf = self.alg.intrinsic(Width::W8, "pf", vec![result.clone()]);
+            self.set_flag(Flag::Cf, cf);
+            self.set_flag(Flag::Sf, sf);
+            self.set_flag(Flag::Of, of);
+            self.set_flag(Flag::Zf, zf);
+            self.set_flag(Flag::Pf, pf);
+            self.clobber(&[Flag::Af]);
+            return self.write_operand(inst, 0, result);
         } else {
             if width == Width::W16 {
                 // The 5-bit mask admits counts 16..=31, which are undefined on a
@@ -3055,14 +3219,41 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let cin = self.flag_value(Flag::Cf)?;
         let value = self.read_operand(inst, 0, width)?;
         let name = if left { "unmodeled_rcl" } else { "unmodeled_rcr" };
-        let result = self.alg.intrinsic(width, name, vec![value, cin.clone(), count.clone()]);
+        let result = self.alg.intrinsic(width, name, vec![value.clone(), cin.clone(), count.clone()]);
+        // The carry intrinsic takes the ORIGINAL value (not the result) so it folds
+        // to a concrete carry when the operands are concrete.
         let carry = self.alg.intrinsic(
             Width::W8,
             if left { "unmodeled_rcl_cf" } else { "unmodeled_rcr_cf" },
-            vec![result.clone(), cin, count],
+            vec![value, cin, count.clone()],
         );
-        self.set_flag(Flag::Cf, carry);
-        self.clobber(&[Flag::Of]);
+        self.set_flag(Flag::Cf, carry.clone());
+        // OF is defined only when the 5/6-bit-masked count is exactly 1 (RCL:
+        // msb(result)^CF-out; RCR: msb(result)^bit(result,msb-1)); any other count
+        // -- including 0 (a no-op) or a multi-bit rotate -- LEAVES OF UNCHANGED on
+        // real silicon. The count folds concretely in the engine, so build a select
+        // on `masked==1` that collapses to the right branch at run time.
+        let bits = u64::from(width.bits());
+        let arch_mask = if width == Width::W64 { 63 } else { 31 };
+        let masked = self.bin(BinOp::And, count, self.k(Width::W8, arch_mask))?;
+        let d = self.bin(BinOp::Xor, masked, self.k(Width::W8, 1))?;
+        let negd = self.un(UnOp::Neg, d.clone())?;
+        let ord = self.bin(BinOp::Or, d, negd)?;
+        let topd = self.bin(BinOp::Shr, ord, self.k(Width::W8, 7))?;
+        let not_one = self.bin(BinOp::And, topd, self.k(Width::W8, 1))?;
+        let is_one = self.bin(BinOp::Xor, not_one, self.k(Width::W8, 1))?;
+        let msb = self.flag_bit(&result, bits - 1, width)?;
+        let of_formula = if left {
+            self.bin(BinOp::Xor, msb, carry)?
+        } else {
+            let nx = self.flag_bit(&result, bits - 2, width)?;
+            self.bin(BinOp::Xor, msb, nx)?
+        };
+        self.free_clobbered_flags = true;
+        let of_old = self.flag_value(Flag::Of)?;
+        self.free_clobbered_flags = false;
+        let of = self.select(is_one, of_formula, of_old, Width::W8)?;
+        self.set_flag(Flag::Of, of);
         self.write_operand(inst, 0, result)
     }
 
@@ -3076,7 +3267,8 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let bits = width.bits();
         let mask = if bits == 64 { 63 } else { 31 };
         let modulus = bits + 1;
-        let k = (raw & mask) as u32 % modulus;
+        let masked = (raw & mask) as u32;
+        let k = masked % modulus;
         if k == 0 {
             return Ok(());
         }
@@ -3109,8 +3301,21 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let cf_shifted = self.bin(BinOp::Shr, rotated, self.k(wide, u64::from(bits)))?;
         let cf_bit = self.bin(BinOp::And, cf_shifted, self.k(wide, 1))?;
         let cf_out = self.resize(Resize::Truncate, Width::W8, cf_bit)?;
-        self.set_flag(Flag::Cf, cf_out);
-        self.clobber(&[Flag::Of]);
+        self.set_flag(Flag::Cf, cf_out.clone());
+        // OF is defined only when the 5/6-bit-masked count is exactly 1 (RCL:
+        // msb(result)^CF; RCR: msb(result)^bit(result,msb-1)); any other count --
+        // including one whose effective rotation (mod width+1) is 1 but whose masked
+        // count is not -- LEAVES OF UNCHANGED on real silicon. VMProtect reads it.
+        if masked == 1 {
+            let msb = self.flag_bit(&result, u64::from(bits - 1), width)?;
+            let of = if left {
+                self.bin(BinOp::Xor, msb, cf_out)?
+            } else {
+                let nx = self.flag_bit(&result, u64::from(bits - 2), width)?;
+                self.bin(BinOp::Xor, msb, nx)?
+            };
+            self.set_flag(Flag::Of, of);
+        }
         self.write_operand(inst, 0, result)
     }
 }

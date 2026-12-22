@@ -320,6 +320,74 @@ fn enumerate_recovers_a_byte_indexed_jump_table() {
 }
 
 #[test]
+fn resolve_import_stub_follows_jmp_slot() {
+    // `jmp qword [rip+0xFFA]` at 0x140001000 loads the IAT slot at 0x140002000,
+    // which holds the (out-of-image) API address; the stub resolves to it. This is
+    // the import-dispatch primitive: follow a stub to the address it jumps to.
+    let base = 0x1_4000_0000u64;
+    let mut img = vec![0u8; 0x2010];
+    img[0x1000..0x1006].copy_from_slice(&[0xFF, 0x25, 0xFA, 0x0F, 0x00, 0x00]);
+    let api = 0x7FF8_1234_0000u64;
+    img[0x2000..0x2008].copy_from_slice(&api.to_le_bytes());
+    let image = crate::mem::Image::from_mapped(img, base);
+    let eng = crate::engine::Engine::new(image);
+    assert_eq!(eng.resolve_import_stub(base + 0x1000, 2000), Some(api));
+}
+
+#[test]
+fn resolve_import_stub_follows_computed_ret() {
+    // A `push [slot]; ret` computed-ret dispatch (VMProtect routes imports this
+    // way rather than a direct `jmp [mem]`). Exercises the engine following the
+    // pushed return target through `ret` to the API address.
+    //   0x1000: push qword [rip+0xFFA]   (FF 35 disp32)  -> [rsp] = API addr
+    //   0x1006: ret
+    let base = 0x1_4000_0000u64;
+    let mut img = vec![0u8; 0x2010];
+    img[0x1000..0x1006].copy_from_slice(&[0xFF, 0x35, 0xFA, 0x0F, 0x00, 0x00]);
+    img[0x1006] = 0xC3;
+    let api = 0x7FF8_ABCD_0000u64;
+    img[0x2000..0x2008].copy_from_slice(&api.to_le_bytes());
+    let image = crate::mem::Image::from_mapped(img, base);
+    let eng = crate::engine::Engine::new(image);
+    assert_eq!(eng.resolve_import_stub(base + 0x1000, 2000), Some(api));
+}
+
+#[test]
+fn executes_code_unpacked_into_out_of_image_buffer() {
+    // The packer idiom: write code into a buffer that isn't in the image, then
+    // jump to it. Here the stub stores two instructions (`mov eax,7; ret`) to an
+    // out-of-image address, then `jmp` there; the engine must decode what it wrote.
+    //   0x1000: mov dword [rip+0x1ff6], 0x00000007   -> buf[0..4]  (C7 05 ...)
+    //   ... build the rest with byte stores for clarity via a small routine.
+    // Simpler: pre-decide the buffer at a fixed out-of-image VA and have the stub
+    // write `B8 07 00 00 00 C3` (mov eax,7; ret) one dword + two bytes, then jmp.
+    let base = 0x1_4000_0000u64;
+    let buf = 0x5_0000_0000u64; // out of image
+    let mut img = vec![0u8; 0x3000];
+    // Encode a stub that writes the 6 code bytes to `buf` and jumps there. We use
+    // absolute mov via a scratch register to keep it short:
+    // Target code is `B8 07 00 00 00 C3` = mov eax,7 ; ret.
+    //   mov rax, buf            48 B8 <buf8>
+    //   mov dword [rax], 0x000007B8   C7 00 B8 07 00 00   -> buf[0..4]=B8 07 00 00
+    //   mov word  [rax+4], 0xC300     66 C7 40 04 00 C3   -> buf[4]=00 buf[5]=C3
+    //   jmp rax                 FF E0
+    let mut c = Vec::new();
+    c.extend_from_slice(&[0x48, 0xB8]);
+    c.extend_from_slice(&buf.to_le_bytes());
+    c.extend_from_slice(&[0xC7, 0x00, 0xB8, 0x07, 0x00, 0x00]);
+    c.extend_from_slice(&[0x66, 0xC7, 0x40, 0x04, 0x00, 0xC3]);
+    c.extend_from_slice(&[0xFF, 0xE0]);
+    img[0x1000..0x1000 + c.len()].copy_from_slice(&c);
+    let image = crate::mem::Image::from_mapped(img, base);
+    let eng = crate::engine::Engine::new(image);
+    let trace = eng.run(base + 0x1000, 2000);
+    // The jump lands in the written buffer; `mov eax,7; ret` is decoded there and
+    // the function returns 7.
+    let c = eng.render(&trace, "f");
+    assert!(c.contains("return 7") || c.contains("return 0x7"), "expected return 7:\n{c}");
+}
+
+#[test]
 fn provenance_closed_and_frontier() {
     assert!(Prov::Concrete(5).is_closed());
     assert!(Prov::Frame(-8).is_closed());

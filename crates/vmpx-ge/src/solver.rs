@@ -110,6 +110,134 @@ pub fn is_constant(dag: &Dag, r: Ref) -> Option<u64> {
     (solver.check() == SatResult::Unsat).then_some(v)
 }
 
+/// All-SAT enumeration of the reachable values of `r`: solve for a model,
+/// record the value, exclude it, and repeat until UNSAT (the set is then
+/// exhaustive and complete) or the cap is exceeded (the value set is unbounded
+/// -> `None`). Each returned value is a real model, so forking into them is
+/// sound; UNSAT proves no case is missed. This recovers an input-dependent VM
+/// dispatch (a name/opcode switch) whose target range is finite even though its
+/// input domain is not -- enumerating the OUTPUT, not the input.
+#[must_use]
+pub fn enumerate_values(dag: &Dag, r: Ref, cap: usize) -> Option<Vec<u64>> {
+    let mut cache = HashMap::new();
+    let bv = to_bv(dag, r, &mut cache);
+    let solver = Solver::new();
+    let mut out = Vec::new();
+    loop {
+        match solver.check() {
+            SatResult::Unsat => {
+                out.sort_unstable();
+                return Some(out); // exhaustive
+            }
+            SatResult::Sat => {}
+            SatResult::Unknown => return None,
+        }
+        let v = solver.get_model()?.eval(&bv, true)?.as_u64()?;
+        out.push(v);
+        if out.len() > cap {
+            return None; // unbounded target set -> not a finite dispatch
+        }
+        let vc = BV::from_u64(v, bv.get_size());
+        solver.assert(&bv.eq(&vc).not());
+    }
+}
+
+/// All-SAT enumeration of the values of `r` that lie in `[lo, hi)` (unsigned).
+/// Used to resolve a key-dependent dispatch (`target = base + f(key)` for an
+/// unknown key, e.g. a loader-provided register VMProtect uses as a decrypt key)
+/// by enumerating the targets that land in the code image rather than solving for
+/// the key: constrain the OUTPUT to the valid range, enumerate it. `None` if the
+/// in-range set exceeds `cap` (the constraint is too loose to pin a dispatch).
+#[must_use]
+pub fn enumerate_in_range(dag: &Dag, r: Ref, lo: u64, hi: u64, cap: usize) -> Option<Vec<u64>> {
+    let mut cache = HashMap::new();
+    let bv = to_bv(dag, r, &mut cache);
+    let sz = bv.get_size();
+    let solver = Solver::new();
+    solver.assert(&bv.bvuge(&BV::from_u64(lo, sz)));
+    solver.assert(&bv.bvult(&BV::from_u64(hi, sz)));
+    let mut out = Vec::new();
+    loop {
+        match solver.check() {
+            SatResult::Unsat => {
+                out.sort_unstable();
+                return Some(out);
+            }
+            SatResult::Sat => {}
+            SatResult::Unknown => return None,
+        }
+        let v = solver.get_model()?.eval(&bv, true)?.as_u64()?;
+        out.push(v);
+        if out.len() > cap {
+            return None;
+        }
+        solver.assert(&bv.eq(&BV::from_u64(v, sz)).not());
+    }
+}
+
+/// Resolve a dispatch whose target reads image memory keyed on an unknown value.
+/// `loads` gives, per memory read in `target`, its `(load_ref, addr_ref, [(addr,
+/// value)])` -- the image bytes at every address its (bounded) address can take.
+/// Each read is bound to the image (`addr` must be one of those addresses and the
+/// load equals the image value there), so the solver knows the memory the key
+/// decrypts, and the `target in [lo, hi)` constraint pins the reachable in-image
+/// targets. All-SAT over `target`, capped. `None` if the set exceeds `cap`.
+#[must_use]
+pub fn solve_keyed(
+    dag: &Dag,
+    target: Ref,
+    loads: &[(Ref, Ref, Vec<(u64, u64)>)],
+    lo: u64,
+    hi: u64,
+    cap: usize,
+) -> Option<Vec<u64>> {
+    let mut cache = HashMap::new();
+    let tbv = to_bv(dag, target, &mut cache);
+    let sz = tbv.get_size();
+    let solver = Solver::new();
+    for (lref, addr, pairs) in loads {
+        if pairs.is_empty() {
+            return None;
+        }
+        let lbv = to_bv(dag, *lref, &mut cache);
+        let abv = to_bv(dag, *addr, &mut cache);
+        let asz = abv.get_size();
+        let lsz = lbv.get_size();
+        let mut addr_is_known = None::<z3::ast::Bool>;
+        for (a, v) in pairs {
+            let is_a = abv.eq(&BV::from_u64(*a, asz));
+            // addr == a  =>  load == image[a]
+            solver.assert(&is_a.implies(&lbv.eq(&BV::from_u64(*v, lsz))));
+            addr_is_known = Some(match addr_is_known {
+                None => is_a,
+                Some(acc) => z3::ast::Bool::or(&[&acc, &is_a]),
+            });
+        }
+        if let Some(known) = addr_is_known {
+            solver.assert(&known); // the address must be one we modelled
+        }
+    }
+    solver.assert(&tbv.bvuge(&BV::from_u64(lo, sz)));
+    solver.assert(&tbv.bvult(&BV::from_u64(hi, sz)));
+    let mut out = Vec::new();
+    loop {
+        match solver.check() {
+            SatResult::Unsat => {
+                out.sort_unstable();
+                return Some(out);
+            }
+            SatResult::Sat => {}
+            SatResult::Unknown => return None,
+        }
+        let v = solver.get_model()?.eval(&tbv, true)?.as_u64()?;
+        out.push(v);
+        if out.len() > cap {
+            return None;
+        }
+        solver.assert(&tbv.eq(&BV::from_u64(v, sz)).not());
+    }
+}
+
 /// Prove `a` and `b` are equal for all inputs (shared variables via one cache).
 #[must_use]
 pub fn equal(dag: &Dag, a: Ref, b: Ref) -> bool {

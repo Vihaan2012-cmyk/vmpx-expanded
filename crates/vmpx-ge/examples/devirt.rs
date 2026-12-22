@@ -28,8 +28,14 @@ fn main() {
 
     let eng = Engine::new(image);
     let use_cfg = args.iter().any(|a| a == "--cfg");
+    let use_loader = args.iter().any(|a| a == "--loader");
+    let use_dll = args.iter().any(|a| a == "--dll");
     let trace = if use_cfg {
         eng.run_cfg(entry, budget)
+    } else if use_dll {
+        eng.run_loader_dll(entry, budget)
+    } else if use_loader {
+        eng.run_loader(entry, budget)
     } else {
         eng.run(entry, budget)
     };
@@ -64,6 +70,12 @@ fn main() {
     println!("CFG: {} edges, {} merge points (join sites)", trace.edges.len(), merges.len());
     for m in merges.iter().take(8) {
         println!("  merge @ {m:#x}");
+    }
+    if std::env::var("VMPX_GE_ALLSTEPS").is_ok() {
+        println!("--- all {} steps ---", trace.steps.len());
+        for (ip, t) in &trace.steps {
+            println!("  {ip:#x}: {t}");
+        }
     }
     let n = trace.steps.len();
     let head = n.min(12);

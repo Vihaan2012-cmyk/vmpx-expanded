@@ -138,6 +138,22 @@ impl Simplifier<'_> {
                 None
             }
             Node::Bin { op, w, a, b } => self.bin_rule(op, w, a, b),
+            Node::Intrinsic { w, name, args } => {
+                // Constant-fold a deterministic intrinsic (flag computations,
+                // mulhi, ...) over concrete arguments. This collapses the flag
+                // soup VMProtect threads through address arithmetic.
+                let nm = self.dag.str_name(name).to_owned();
+                let consts: Option<Vec<(Width, u64)>> = args
+                    .iter()
+                    .map(|&a| self.dag.as_const(a).map(|v| (self.dag.width(a), v)))
+                    .collect();
+                if let Some(cs) = consts
+                    && let Some(v) = eval_intrinsic(&nm, &cs)
+                {
+                    return Some(self.dag.konst(w, v));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -263,6 +279,26 @@ impl Simplifier<'_> {
                 {
                     let c = self.dag.konst(w, c1 ^ c2);
                     return Some(self.dag.bin(BinOp::Xor, x, c));
+                }
+                // Nested self-cancellation (XOR is associative + self-inverse):
+                // a ^ (a ^ b) = b, a ^ (b ^ a) = b, (a ^ b) ^ a = b, (b ^ a) ^ a = b.
+                // The branchless `select` the lifter emits relies on this to drop an
+                // opaque arm (e.g. bsr(0)) that appears on both sides.
+                if let Node::Bin { op: BinOp::Xor, a: x, b: y, .. } = *self.dag.node(b) {
+                    if x == a {
+                        return Some(y);
+                    }
+                    if y == a {
+                        return Some(x);
+                    }
+                }
+                if let Node::Bin { op: BinOp::Xor, a: x, b: y, .. } = *self.dag.node(a) {
+                    if x == b {
+                        return Some(y);
+                    }
+                    if y == b {
+                        return Some(x);
+                    }
                 }
                 None
             }
@@ -414,13 +450,13 @@ pub(crate) fn eval_bin(op: BinOp, w: Width, x: u64, y: u64) -> u64 {
             (x & m).wrapping_shr(s as u32)
         }
         BinOp::Sar => {
+            // Sign-extend the `bits`-wide value to a full i64 first, then shift
+            // arithmetically. The previous `| !m` idiom degenerated to a LOGICAL
+            // shift at width 64 (where `!m == 0`), corrupting `sar r64,cl`.
             let s = (y % u64::from(bits)) as u32;
-            let sign = 1u64 << (bits - 1);
-            if (x & m) & sign != 0 {
-                ((x & m) | !m).wrapping_shr(s) | (!m)
-            } else {
-                (x & m).wrapping_shr(s)
-            }
+            let ext = 64 - bits;
+            let sx = ((x << ext) as i64) >> ext; // bits -> i64 sign extension
+            (sx >> s) as u64
         }
         BinOp::Rol => {
             let s = (y % u64::from(bits)) as u32;
@@ -432,4 +468,124 @@ pub(crate) fn eval_bin(op: BinOp, w: Width, x: u64, y: u64) -> u64 {
         }
     };
     out & m
+}
+
+fn sign_bit(w: Width, x: u64) -> u64 {
+    ((x & w.mask()) >> (w.bits() - 1)) & 1
+}
+
+/// Constant-fold a deterministic intrinsic over concrete `(width, value)` args.
+/// Mirrors the lifter's flag/mulhi semantics (`vmpx_disasm::native_expr`). Flag
+/// results are 0/1; unknown names return `None` (stay opaque).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::many_single_char_names)]
+pub(crate) fn eval_intrinsic(name: &str, args: &[(Width, u64)]) -> Option<u64> {
+    let f = u64::from;
+    let tr = |w: Width, v: u64| v & w.mask();
+    Some(match (name, args) {
+        ("zf", [(w, r)]) => f(tr(*w, *r) == 0),
+        ("sf", [(w, r)]) => sign_bit(*w, *r),
+        ("pf", [(_, r)]) => f((r & 0xFF).count_ones() % 2 == 0),
+        ("cf_add", [(w, a), (_, b)]) => {
+            f((u128::from(tr(*w, *a)) + u128::from(tr(*w, *b)) >> w.bits()) & 1 == 1)
+        }
+        ("of_add", [(w, a), (_, b)]) => {
+            let r = tr(*w, a.wrapping_add(*b));
+            sign_bit(*w, (a ^ r) & (b ^ r))
+        }
+        ("af_add", [(w, a), (_, b)]) => ((a ^ b ^ tr(*w, a.wrapping_add(*b))) >> 4) & 1,
+        ("cf_sub", [(w, a), (_, b)]) => f(tr(*w, *a) < tr(*w, *b)),
+        ("of_sub", [(w, a), (_, b)]) => {
+            let r = tr(*w, a.wrapping_sub(*b));
+            sign_bit(*w, (a ^ b) & (a ^ r))
+        }
+        ("af_sub", [(w, a), (_, b)]) => ((a ^ b ^ tr(*w, a.wrapping_sub(*b))) >> 4) & 1,
+        ("cf_adc", [(w, a), (_, b), (_, c)]) => {
+            let s = u128::from(tr(*w, *a)) + u128::from(tr(*w, *b)) + u128::from(c & 1);
+            f((s >> w.bits()) & 1 == 1)
+        }
+        ("of_adc", [(w, a), (_, b), (_, c)]) => {
+            let r = tr(*w, a.wrapping_add(*b).wrapping_add(c & 1));
+            sign_bit(*w, (a ^ r) & (b ^ r))
+        }
+        ("af_adc", [(w, a), (_, b), (_, c)]) => {
+            ((a ^ b ^ tr(*w, a.wrapping_add(*b).wrapping_add(c & 1))) >> 4) & 1
+        }
+        ("cf_sbb", [(w, a), (_, b), (_, c)]) => {
+            f(u128::from(tr(*w, *a)) < u128::from(tr(*w, *b)) + u128::from(c & 1))
+        }
+        ("of_sbb", [(w, a), (_, b), (_, c)]) => {
+            let r = tr(*w, a.wrapping_sub(*b).wrapping_sub(c & 1));
+            sign_bit(*w, (a ^ b) & (a ^ r))
+        }
+        ("af_sbb", [(w, a), (_, b), (_, c)]) => {
+            ((a ^ b ^ tr(*w, a.wrapping_sub(*b).wrapping_sub(c & 1))) >> 4) & 1
+        }
+        ("mulhi_u", [(w, a), (_, b)]) => {
+            ((u128::from(tr(*w, *a)) * u128::from(tr(*w, *b))) >> w.bits()) as u64
+        }
+        // Bit-scan: index of the highest/lowest set bit. Undefined for a zero
+        // source (the lifter models "dest unchanged" via a select around this),
+        // so decline there.
+        ("bsr", [(w, a)]) => {
+            let v = tr(*w, *a);
+            if v == 0 {
+                return None;
+            }
+            u64::from(63 - v.leading_zeros())
+        }
+        ("bsf", [(w, a)]) => {
+            let v = tr(*w, *a);
+            if v == 0 {
+                return None;
+            }
+            u64::from(v.trailing_zeros())
+        }
+        // `bswap r16` is architecturally undefined; real hardware (and the
+        // emulator / Unicorn) zero the 16-bit register.
+        ("undefined_bswap16", [_]) => 0,
+        // SHRD with a masked count 16..=31 (only reachable for a 16-bit operand) is
+        // undefined, but the 32-bit-wide barrel shifter produces a deterministic
+        // value VMProtect fingerprints; the native-probed formula (matching the
+        // emulator): res = ((dest << (32-c)) | (src >> (c-16))) & 0xffff.
+        ("undefined_shrd_overshift", [(_, d), (_, s), (_, cnt)]) => {
+            let c = *cnt & 0x1f;
+            if !(16..32).contains(&c) {
+                return None;
+            }
+            (((d & 0xffff) << (32 - c)) | ((s & 0xffff) >> (c - 16))) & 0xffff
+        }
+        // SHLD overshift: the emulator leaves the destination UNCHANGED (its first
+        // argument is the old dest), so fold to it rather than stay opaque.
+        ("undefined_shld_overshift", [(w, d), _, _]) => tr(*w, *d),
+        // Rotate-through-carry (the lifter leaves W64 RC[LR] as an opaque
+        // intrinsic). Fold over `bits+1` bits: the value result (low `bits`) and
+        // the carry-out bit. Args: (value, carry-in, count). Count is masked to
+        // 5/6 bits then taken mod `bits+1`; count 0 is a no-op.
+        ("unmodeled_rcl" | "unmodeled_rcr" | "unmodeled_rcl_cf" | "unmodeled_rcr_cf", [(w, v), (_, c), (_, n)]) => {
+            let bits = u64::from(w.bits());
+            let modulus = bits + 1;
+            let cmask = if bits == 64 { 0x3f } else { 0x1f };
+            let k = (n & cmask) % modulus;
+            let vv = *v & w.mask();
+            let want_cf = name.ends_with("_cf");
+            if k == 0 {
+                if want_cf { c & 1 } else { vv }
+            } else {
+                let full: u128 = (1u128 << modulus) - 1;
+                let combined: u128 = (u128::from(c & 1) << bits) | u128::from(vv);
+                let left = name.starts_with("unmodeled_rcl");
+                let rot = if left {
+                    (combined << k) | (combined >> (modulus - k))
+                } else {
+                    (combined >> k) | (combined << (modulus - k))
+                } & full;
+                if want_cf {
+                    ((rot >> bits) & 1) as u64
+                } else {
+                    (rot as u64) & w.mask()
+                }
+            }
+        }
+        _ => return None,
+    })
 }
