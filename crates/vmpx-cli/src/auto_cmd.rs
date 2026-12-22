@@ -668,6 +668,152 @@ fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets,
             log.step("vmpx-ge recovery", &format!("{ge_resolved} fn(s) -> {}", c_path.display()));
         }
     }
+
+    // Opt-in (VMPX_EMIT_TRANSLATED): the pure VM->x86 binary translator
+    // (`vmpx_vmlift::translate_vm_cfg`) over every recovered-complete entry,
+    // emitting an x86-coverage artifact. Gated because it runs a full
+    // `recover_vm_cfg` per entry, which the default pipeline does not.
+    if std::env::var_os("VMPX_EMIT_TRANSLATED").is_some() {
+        log.start("Pure VM->x86 translation over discovered entries");
+        emit_translated(log, pe, output);
+    }
+}
+
+/// Restores the global symbolic-codec toggles on drop, so enabling the fallback
+/// for the translation pass does not leak into later auto steps.
+struct RestoreCodec {
+    symbolic: bool,
+    multi: bool,
+}
+
+impl Drop for RestoreCodec {
+    fn drop(&mut self) {
+        vmpx_vm::set_symbolic_decode(self.symbolic);
+        vmpx_vm::set_multi_stage_codec(self.multi);
+    }
+}
+
+/// Opt-in artifact: recover each discovered VM entry's CFG and run the pure
+/// translator, writing `<output>.translated.txt` (per-function x86 byte counts
+/// and refusals). Mirrors the completeness settings of the `report` sweep.
+fn emit_translated(log: &Log, pe: &PeImage<'_>, output: &std::path::Path) {
+    use std::fmt::Write as _;
+
+    use vmpx_vm::{
+        EntryProfileRecoveryLimits, SymbolicExecutionLimits, VmCfgLimits, VmDiscoveryLimits,
+        discover_vm_entries, recover_vm_cfg,
+    };
+
+    const MAX_ENTRIES: usize = 256;
+    // Per-entry wall cap and a global budget for the whole translation pass, so
+    // it cannot run away: once the budget elapses the loop stops, and the last
+    // entry's wall shrinks to what remains.
+    let wall = std::env::var("VMPX_TRANSLATE_WALL")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60u64);
+    let budget = std::env::var("VMPX_TRANSLATE_BUDGET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200u64);
+    let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(budget);
+    let cap = std::time::Duration::from_secs(wall);
+
+    // Fallback handler recovery (static first, symbolic codec when static cannot
+    // spec a handler). Saved and restored so later auto steps see prior state.
+    let prior_symbolic = vmpx_vm::symbolic_decode_enabled();
+    let prior_multi = vmpx_vm::multi_stage_codec_enabled();
+    vmpx_vm::set_symbolic_decode(true);
+    vmpx_vm::set_multi_stage_codec(true);
+    let _restore = RestoreCodec { symbolic: prior_symbolic, multi: prior_multi };
+
+    let Ok(discovery) = discover_vm_entries(pe, VmDiscoveryLimits::default()) else {
+        log.warn("translation: VM-entry discovery failed");
+        return;
+    };
+    let base = VmCfgLimits::default();
+    let limits = VmCfgLimits {
+        max_wall_time: Some(cap),
+        follow_cross_vm_section: true,
+        // CFG-only convergence (the translator re-derives data), so loops close
+        // on (VIP,key) and the non-convergent entries terminate fast.
+        cfg_converge: true,
+        // Complete translation: emit unresolved-branch blocks as indirect
+        // dispatches instead of stalling the function.
+        indirect_on_unresolved: true,
+        entry: EntryProfileRecoveryLimits {
+            symbolic: SymbolicExecutionLimits {
+                serve_read_only_when_suppressed: true,
+                ..base.entry.symbolic
+            },
+            ..base.entry
+        },
+        ..base
+    };
+
+    let mut report = String::from(
+        "# vmpx pure VM->x86 translation (auto)\n# rva  blocks  ops  x86_bytes  | or refusal\n",
+    );
+    let (mut complete, mut translated, mut total_bytes) = (0usize, 0usize, 0usize);
+    for entry in discovery.entries.iter().take(MAX_ENTRIES) {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            let _ = writeln!(report, "# budget {budget}s elapsed; stopped early");
+            break;
+        };
+        let mut per_entry = limits.clone();
+        per_entry.max_wall_time = Some(remaining.min(cap));
+        let Ok(cfg) = recover_vm_cfg(pe, entry, per_entry) else { continue };
+        // Complete-translation mode accepts a CFG that closed with no stall and no
+        // resource limit even without a proven VM-exit block: such a function
+        // leaves the VM through faithful indirect/computed transfers the translator
+        // lowers to indirect dispatch + return.
+        let closed = if limits.indirect_on_unresolved {
+            cfg.is_complete()
+        } else {
+            cfg.all_paths_reach_vm_exit()
+        };
+        if !closed {
+            continue;
+        }
+        complete += 1;
+        match vmpx_vmlift::translate_vm_cfg(&cfg) {
+            Ok(function) => {
+                match vmpx_recompile::compile(&function, vmpx_recompile::CodeAddress(0x1000)) {
+                    Ok(compiled) => {
+                        translated += 1;
+                        total_bytes += compiled.bytes.len();
+                        let _ = writeln!(
+                            report,
+                            "{:#010x}  {}  {}  {}",
+                            entry.rva.0,
+                            cfg.blocks.len(),
+                            function.operations.len(),
+                            compiled.bytes.len()
+                        );
+                    }
+                    Err(error) => {
+                        let _ = writeln!(report, "{:#010x}  encode-refused: {error:?}", entry.rva.0);
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(report, "{:#010x}  translate-refused: {error:?}", entry.rva.0);
+            }
+        }
+    }
+    let _ = writeln!(
+        report,
+        "# totals: {complete} complete, {translated} translated, {total_bytes} x86 bytes in {}s",
+        start.elapsed().as_secs()
+    );
+    let path = output.with_extension("translated.txt");
+    if std::fs::write(&path, report).is_ok() {
+        log.step(
+            "pure translation",
+            &format!("{translated}/{complete} complete fn(s) -> {}", path.display()),
+        );
+    }
 }
 
 /// `xor eax,eax; inc eax; ret` for a `jmp rel32` tail into removed space.

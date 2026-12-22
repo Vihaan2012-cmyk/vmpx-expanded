@@ -21,11 +21,15 @@ mod replacement;
 mod rolled;
 mod segments;
 mod unroll;
+mod vm_translate;
 
 pub use segments::{SegEnd, SegPath, SegPhi, Segment, SegmentedFunction, segment_decoded_cfg};
 pub use unroll::{RegionTarget, UnrolledFunction, UnrolledPath, unroll_decoded_cfg, unroll_decoded_cfg_with_nested};
 pub use rolled::{RExit, RNode, RPhi, RStore, RolledFunction, roll_decoded_cfg, roll_decoded_cfg_with_nested};
 pub use passthrough::{is_environment_boundary, is_native_passthrough};
+pub use vm_translate::{
+    BlockTerminator, TranslateError, VmBlock, translate_cfg, translate_linear, translate_vm_cfg,
+};
 
 pub use cfg_lift::{
     CfgProbe, DecodedCfgInput, LiftedCfgFunction, LoopInfo, PathCondition, PathTerminal, PhiInfo, RecoveredPath, SegmentKey, lift_decoded_cfg, lift_decoded_cfg_with_nested,

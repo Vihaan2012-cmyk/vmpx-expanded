@@ -150,6 +150,23 @@ pub struct VmCfgLimits {
     /// non-continuation target decodes to an invalid dispatch and still stalls.
     /// Default false: the sound path is byte-for-byte unchanged.
     pub follow_cross_vm_section: bool,
+    /// CFG-only convergence: close a block on `(VIP, key)` re-entry instead of
+    /// widening its symbolic state to a fixpoint. This makes loops and joins
+    /// terminate immediately (each block is explored once; its in-edges are still
+    /// recorded by the predecessors), eliminating the non-convergent
+    /// `generalize_across` blow-ups. The recovered CFG (blocks + edges) is sound,
+    /// but the per-block symbolic state is the FIRST path's, NOT a generalized
+    /// over-approximation -- so this is for consumers that only need the control
+    /// flow (the pure translator, which re-derives data itself), never the
+    /// symbolic lift. Default false: the sound/proven path is unchanged.
+    pub cfg_converge: bool,
+    /// Complete-translation mode: a virtual branch whose target cannot be
+    /// resolved statically is NOT a stall -- the block is kept with its (possibly
+    /// empty) resolved edge set, so the function still recovers and a consumer
+    /// emits the branch as a faithful indirect dispatch on the computed target.
+    /// The CFG is complete-as-emitted (every block has an exit) though not fully
+    /// enumerated. For the pure translator. Default false: the sound path stalls.
+    pub indirect_on_unresolved: bool,
 }
 
 impl Default for VmCfgLimits {
@@ -209,6 +226,8 @@ impl Default for VmCfgLimits {
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_wall_time: Some(DEFAULT_MAX_WALL_TIME),
             follow_cross_vm_section: false,
+            cfg_converge: false,
+            indirect_on_unresolved: false,
         }
     }
 }
@@ -4382,6 +4401,14 @@ impl Walker<'_, '_> {
             self.cfg.limit_hit.get_or_insert(CfgLimitHit::Visits);
             return;
         }
+        // CFG-only convergence: once a block has been explored, a later re-entry
+        // at the same (VIP, key) closes immediately -- the predecessor already
+        // recorded the edge, so the loop/join is in the CFG without widening the
+        // symbolic state to a fixpoint. Bypasses the non-convergent
+        // `generalize_across`. Off by default (sound path unchanged).
+        if self.limits.cfg_converge && self.explored.contains_key(&key) {
+            return;
+        }
         phase("enter_loop");
         let at = std::time::Instant::now();
         let entered = self.enter_loop(item);
@@ -4501,6 +4528,13 @@ impl Walker<'_, '_> {
             {
                 return;
             }
+            // Complete-translation mode: the truncated block is already committed
+            // (boundary None -> Stalled exit); leave it as the function's terminal
+            // instead of stalling. The translator emits a trap/return at the
+            // undecodable handler so the function still comes out (emit-with-holes).
+            if self.limits.indirect_on_unresolved {
+                return;
+            }
             let detail = match stop {
                 LinearDecodeStop::MissingHandlerSpec => {
                     let recovery = self.cache.recoveries.get(&final_state.handler);
@@ -4603,6 +4637,12 @@ impl Walker<'_, '_> {
                 let seh =
                     self.close_null_read_as_seh_exit(key, &error, &instructions, &symbolic_in);
                 if seh.is_ok() {
+                    return;
+                }
+                // Complete-translation mode: the block is already committed with its
+                // decoded exit; keep it (its unresolved successor lowers to an
+                // indirect dispatch + return) rather than stalling the function.
+                if self.limits.indirect_on_unresolved {
                     return;
                 }
                 let refusal = seh.unwrap_err();
@@ -4745,7 +4785,7 @@ impl Walker<'_, '_> {
             self.stall(key, vip, "branch has no symbolic target");
             return;
         };
-        if symbolic.memory_tainted && !taint_try_resolve() {
+        if symbolic.memory_tainted && !taint_try_resolve() && !self.limits.indirect_on_unresolved {
             // Carry BOTH halves of the refusal into the stall text, because they
             // are independent and each can block alone: the walker's gate on the
             // labeled disjointness retry, and the executor's own per-block check
@@ -4785,7 +4825,11 @@ impl Walker<'_, '_> {
         let (dispatch, anchor) = match self.branch_dispatch(final_state.handler) {
             Ok(found) => found,
             Err(reason) => {
-                self.stall(key, vip, reason);
+                // Complete-translation mode: keep the block as an indirect branch
+                // (no dispatch codec needed to emit the computed-target jump).
+                if !self.limits.indirect_on_unresolved {
+                    self.stall(key, vip, reason);
+                }
                 return;
             }
         };
@@ -4866,7 +4910,11 @@ impl Walker<'_, '_> {
                                 });
                             });
                         }
-                        self.stall(key, vip, reason);
+                        // Complete-translation mode: do not stall; keep the block
+                        // as an indirect branch on the computed target.
+                        if !self.limits.indirect_on_unresolved {
+                            self.stall(key, vip, reason);
+                        }
                         return;
                     }
                 }
@@ -5109,21 +5157,25 @@ impl Walker<'_, '_> {
         if !self.nested_sites.contains(&at)
             && self.nested_sites.len() >= self.limits.max_nested_entries
         {
-            self.stall(
-                key,
-                vip,
-                format!("nested VM entry {at} exceeds the nesting limit"),
-            );
+            if !self.limits.indirect_on_unresolved {
+                self.stall(
+                    key,
+                    vip,
+                    format!("nested VM entry {at} exceeds the nesting limit"),
+                );
+            }
             return;
         }
         let setup = match prepare_entry_stream(self.pe, &candidate, self.limits.entry) {
             Ok(setup) => setup,
             Err(error) => {
-                self.stall(
-                    key,
-                    vip,
-                    format!("nested VM entry {at} setup failed: {error}"),
-                );
+                if !self.limits.indirect_on_unresolved {
+                    self.stall(
+                        key,
+                        vip,
+                        format!("nested VM entry {at} setup failed: {error}"),
+                    );
+                }
                 return;
             }
         };
@@ -5160,11 +5212,13 @@ impl Walker<'_, '_> {
         ) {
             Ok(result) => result,
             Err(error) => {
-                self.stall(
-                    key,
-                    vip,
-                    format!("nested VM entry {at} frame unproven: {error}"),
-                );
+                if !self.limits.indirect_on_unresolved {
+                    self.stall(
+                        key,
+                        vip,
+                        format!("nested VM entry {at} frame unproven: {error}"),
+                    );
+                }
                 return;
             }
         };
@@ -5183,11 +5237,13 @@ impl Walker<'_, '_> {
         ) {
             Ok(initial) => initial,
             Err(error) => {
-                self.stall(
-                    key,
-                    vip,
-                    format!("nested VM entry {at} composition failed: {error}"),
-                );
+                if !self.limits.indirect_on_unresolved {
+                    self.stall(
+                        key,
+                        vip,
+                        format!("nested VM entry {at} composition failed: {error}"),
+                    );
+                }
                 return;
             }
         };

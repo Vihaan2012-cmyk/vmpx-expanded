@@ -231,8 +231,9 @@ pub use symbolic_domain::{
     enumerate_symbolic_value,
 };
 pub use symbolic_hook::{
-    native_exec_enabled, set_aggressive_recovery, set_multi_stage_codec, set_native_exec,
-    set_symbolic_codec_provider, set_symbolic_decode, SymbolicCodecProvider,
+    multi_stage_codec_enabled, native_exec_enabled, set_aggressive_recovery, set_multi_stage_codec,
+    set_native_exec, set_symbolic_codec_provider, set_symbolic_decode, symbolic_decode_enabled,
+    SymbolicCodecProvider,
 };
 pub use transform::{BitWidth, Transform, TransformChain, TransformError, TransformOp};
 pub use transition_extract::{
