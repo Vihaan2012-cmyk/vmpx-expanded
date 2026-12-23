@@ -407,6 +407,7 @@ fn a_block_ending_in_a_native_call_lifts_with_the_call_and_the_return_block() {
                 target,
                 arguments,
                 result,
+                ..
             } => Some((target, arguments, result)),
             _ => None,
         })

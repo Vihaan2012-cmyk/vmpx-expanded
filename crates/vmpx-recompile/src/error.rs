@@ -122,6 +122,14 @@ pub enum CompileError {
     CallTargetNotQword { register: VirtualRegister },
 
     #[error(
+        "native call stack arguments need {required} bytes of outgoing-argument area but the frame allocates {stack_allocation}"
+    )]
+    CallStackArgumentsOutsideFrame {
+        required: u32,
+        stack_allocation: u32,
+    },
+
+    #[error(
         "operation {operation_index} reads {register:?} from volatile {physical:?} after a native call clobbered it"
     )]
     CallClobberedRegisterRead {

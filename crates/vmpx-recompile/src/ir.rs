@@ -231,11 +231,17 @@ pub enum Operation {
         slot: SpillSlot,
         source: VirtualRegister,
     },
-    /// Win64 integer call with at most the four register arguments represented
-    /// explicitly. The result, when present, is the value returned in RAX.
+    /// Win64 integer call. `arguments` are the at-most-four register arguments,
+    /// already materialised in RCX/RDX/R8/R9 (listed for liveness only; the
+    /// backend emits no marshalling for them). `stack_arguments` are the fifth
+    /// and later Win64 arguments: the backend stores each to the outgoing-
+    /// argument area `[rsp + 32 + 8*j]` immediately before the `call`, so they
+    /// must be live registers at the call site. The result, when present, is the
+    /// value returned in RAX.
     Call {
         target: CallTarget,
         arguments: Vec<VirtualRegister>,
+        stack_arguments: Vec<VirtualRegister>,
         result: Option<VirtualRegister>,
     },
     Compare {

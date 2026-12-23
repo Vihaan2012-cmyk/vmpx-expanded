@@ -153,12 +153,14 @@ pub(crate) fn operation_register_accesses(
         Operation::Call {
             target,
             arguments,
+            stack_arguments,
             result,
         } => {
             if let CallTarget::Register(register) = target {
                 read.insert(*register);
             }
             read.extend(arguments.iter().copied());
+            read.extend(stack_arguments.iter().copied());
             written.extend(result.iter().copied());
         }
         Operation::Compare { left, right } => {
@@ -575,6 +577,7 @@ fn validate_call_abi(
         let Operation::Call {
             target,
             arguments,
+            stack_arguments,
             result,
         } = operation
         else {
@@ -582,6 +585,21 @@ fn validate_call_abi(
         };
         if !function.frame.call_ready {
             return Err(CompileError::CallFrameNotReady { operation_index });
+        }
+        // Fifth+ arguments land in the outgoing-argument area at [rsp + 32 ..],
+        // which must lie within the function's own frame allocation.
+        if !stack_arguments.is_empty() {
+            let required = u32::try_from(stack_arguments.len())
+                .ok()
+                .and_then(|count| count.checked_mul(8))
+                .and_then(|bytes| bytes.checked_add(32))
+                .ok_or(CompileError::CodeSizeOverflow)?;
+            if required > function.frame.stack_allocation {
+                return Err(CompileError::CallStackArgumentsOutsideFrame {
+                    required,
+                    stack_allocation: function.frame.stack_allocation,
+                });
+            }
         }
         if arguments.len() > ARGUMENT_REGISTERS.len() {
             return Err(CompileError::TooManyCallArguments {

@@ -728,6 +728,7 @@ fn uncertain_aliasing_keeps_the_store() {
             Operation::Call {
                 target: vmpx_recompile::CallTarget::Direct(vmpx_recompile::NativeAddress(0x1000)),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: None,
             },
             store(0, 8, Width::W64),

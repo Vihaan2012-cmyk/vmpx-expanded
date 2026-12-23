@@ -47,6 +47,13 @@ const CNT: u32 = 1; //  RCX -- shift count (CL) / native arg 0
 const ARG2: u32 = 102; // R8  -- native arg 2
 const ARG3: u32 = 103; // R9  -- native arg 3
 
+// Fifth-and-later Win64 arguments are marshalled through the free volatile
+// scratch registers RAX (A) and R10 (C) -- the only caller-saved GPRs left once
+// RCX/RDX/R8/R9 hold the register arguments and R11 (PTR) holds the call target.
+// A call needing more stack arguments than this is refused (fail-closed).
+const MAX_STACK_ARGS: usize = 2;
+const STACK_ARG_IDS: [u32; MAX_STACK_ARGS] = [A, C];
+
 fn physical(id: u32) -> PhysicalRegister {
     match id {
         VSP => PhysicalRegister::Rbx,
@@ -114,17 +121,20 @@ pub enum BlockTerminator {
     /// resolved at runtime because it genuinely is a runtime computation.
     IndirectDispatch { targets: Vec<u64> },
     /// Faithful bridge of a VM-internal native call. The call target sits at the
-    /// VM stack cell `[VSP + target_offset]` and each register argument at
-    /// `[VSP + arg_offsets[i]]` (the recovered Win64 marshalling: arg i in
-    /// RCX/RDX/R8/R9). The call is issued indirectly; its result (RAX) is stored
-    /// to the final VM stack top after `VSP += vsp_delta`, exactly as the
-    /// `NativeCallSelectorOutcome` proved. Control then continues at `continuation`
-    /// (the recovered post-call VIP) or returns when none was recovered. Only
-    /// register-argument calls are bridged; a call that marshals stack arguments
-    /// is refused (the backend call ABI passes no stack arguments).
+    /// VM stack cell `[VSP + target_offset]`, each of the first four register
+    /// arguments at `[VSP + arg_offsets[i]]` (Win64 RCX/RDX/R8/R9), and each
+    /// fifth-or-later argument at `[VSP + stack_arg_offsets[j]]` (the Win64
+    /// outgoing-argument area). The call is issued indirectly; its result (RAX)
+    /// is stored to the final VM stack top after `VSP += vsp_delta`, exactly as
+    /// the `NativeCallSelectorOutcome` proved. Control then continues at
+    /// `continuation` (the recovered post-call VIP) or returns when none was
+    /// recovered. Calls with more than four register arguments, or more stack
+    /// arguments than the free volatile scratch registers can marshal, are
+    /// refused (fail-closed).
     NativeCall {
         target_offset: i32,
         arg_offsets: Vec<i32>,
+        stack_arg_offsets: Vec<i32>,
         vsp_delta: i32,
         continuation: Option<u64>,
     },
@@ -850,17 +860,16 @@ fn block_terminator(cfg: &VmCfg, key: Va, block: &VmBasicBlock) -> Result<BlockT
                     "native-call exit has no recovered call frame".to_owned(),
                 ));
             };
-            if !outcome.stack_argument_offsets.is_empty() {
-                return Err(TranslateError::UnsupportedCfg(format!(
-                    "native-call marshals stack arguments ({} register + {} stack, unsupported by the call ABI)",
-                    outcome.register_argument_offsets.len(),
-                    outcome.stack_argument_offsets.len(),
-                )));
-            }
             if outcome.register_argument_offsets.len() > 4 {
                 return Err(TranslateError::UnsupportedCfg(
                     "native-call has more than four register arguments".to_owned(),
                 ));
+            }
+            if outcome.stack_argument_offsets.len() > MAX_STACK_ARGS {
+                return Err(TranslateError::UnsupportedCfg(format!(
+                    "native-call marshals {} stack arguments; at most {MAX_STACK_ARGS} are bridged (free volatile scratch)",
+                    outcome.stack_argument_offsets.len(),
+                )));
             }
             // Continuation = the recovered post-call VIP, but only when it is a
             // block we actually emit; otherwise the call returns (external exit).
@@ -873,6 +882,7 @@ fn block_terminator(cfg: &VmCfg, key: Va, block: &VmBasicBlock) -> Result<BlockT
             Ok(BlockTerminator::NativeCall {
                 target_offset: outcome.target_stack_offset,
                 arg_offsets: outcome.register_argument_offsets.clone(),
+                stack_arg_offsets: outcome.stack_argument_offsets.clone(),
                 vsp_delta: outcome.vsp_delta,
                 continuation,
             })
@@ -967,6 +977,18 @@ pub fn translate_cfg(blocks: &[VmBlock]) -> Result<Function, TranslateError> {
         index.get(&vip).copied().map(Label).ok_or(TranslateError::UnknownTarget(vip))
     };
 
+    // The outgoing-argument area for any native-call terminator shares the spill
+    // region ([rsp + 32 ..]); reserve enough slots that the widest call's stack
+    // arguments fit inside the frame.
+    let max_stack_args = blocks
+        .iter()
+        .filter_map(|b| match &b.terminator {
+            BlockTerminator::NativeCall { stack_arg_offsets, .. } => Some(stack_arg_offsets.len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+
     let mut ctx = Ctx::new();
     let mut call_ready = false;
     for (i, block) in blocks.iter().enumerate() {
@@ -1023,7 +1045,18 @@ pub fn translate_cfg(blocks: &[VmBlock]) -> Result<Function, TranslateError> {
                 // External/unknown runtime target: exit through it.
                 ctx.emit(Operation::Return);
             }
-            BlockTerminator::NativeCall { target_offset, arg_offsets, vsp_delta, continuation } => {
+            BlockTerminator::NativeCall { target_offset, arg_offsets, stack_arg_offsets, vsp_delta, continuation } => {
+                if stack_arg_offsets.len() > MAX_STACK_ARGS {
+                    return Err(TranslateError::UnsupportedCfg(format!(
+                        "native-call marshals {} stack arguments; at most {MAX_STACK_ARGS} are bridged",
+                        stack_arg_offsets.len(),
+                    )));
+                }
+                if arg_offsets.len() > 4 {
+                    return Err(TranslateError::UnsupportedCfg(
+                        "native-call has more than four register arguments".to_owned(),
+                    ));
+                }
                 call_ready = true;
                 // Load the call target (a VM stack cell) into the pointer scratch.
                 ctx.load_stack(PTR, Width::W64, *target_offset);
@@ -1035,11 +1068,22 @@ pub fn translate_cfg(blocks: &[VmBlock]) -> Result<Function, TranslateError> {
                     ctx.load_stack(id, Width::W64, offset);
                     arguments.push(reg(id, Width::W64));
                 }
+                // Marshal the fifth+ arguments into the free volatile scratch
+                // registers; the backend stores each to [rsp + 32 + 8*j] at the
+                // call. Count was bounded to MAX_STACK_ARGS when the terminator
+                // was built.
+                let mut stack_arguments = Vec::new();
+                for (j, &offset) in stack_arg_offsets.iter().enumerate() {
+                    let id = STACK_ARG_IDS[j];
+                    ctx.load_stack(id, Width::W64, offset);
+                    stack_arguments.push(reg(id, Width::W64));
+                }
                 ctx.mark(A);
                 ctx.mark(PTR);
                 ctx.emit(Operation::Call {
                     target: CallTarget::Register(reg(PTR, Width::W64)),
                     arguments,
+                    stack_arguments,
                     result: Some(reg(A, Width::W64)),
                 });
                 // The proven outcome places the result (RAX) at the final VM stack
@@ -1069,7 +1113,9 @@ pub fn translate_cfg(blocks: &[VmBlock]) -> Result<Function, TranslateError> {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let spill_bytes = u32::from(ctx.next_slot) * 8;
+    let reserved_slots = u32::from(ctx.next_slot)
+        .max(u32::try_from(max_stack_args).map_err(|_| TranslateError::OutOfRange)?);
+    let spill_bytes = reserved_slots * 8;
     // A call-ready frame reserves 32 bytes of Win64 shadow space below the spill
     // slots and must leave RSP 16-aligned at the call site: with the return
     // address and the prologue pushes on the stack, `pushed + allocation` must be
@@ -1358,6 +1404,7 @@ mod tests {
                 terminator: BlockTerminator::NativeCall {
                     target_offset: 0,
                     arg_offsets: vec![8, 16],
+                    stack_arg_offsets: vec![],
                     vsp_delta: 16,
                     continuation: Some(0x100),
                 },
@@ -1372,7 +1419,7 @@ mod tests {
         assert!(
             f.operations.iter().any(|op| matches!(
                 op,
-                Operation::Call { target: CallTarget::Register(_), arguments, result: Some(_) }
+                Operation::Call { target: CallTarget::Register(_), arguments, result: Some(_), .. }
                     if arguments.len() == 2
             )),
             "emits an indirect call with two marshalled arguments"
@@ -1389,11 +1436,65 @@ mod tests {
             terminator: BlockTerminator::NativeCall {
                 target_offset: 0,
                 arg_offsets: vec![],
+                stack_arg_offsets: vec![],
                 vsp_delta: 8,
                 continuation: None,
             },
         }];
         let f = translate_cfg(&blocks).expect("translate tail native call");
         compiles(&f);
+    }
+
+    #[test]
+    fn native_call_with_stack_arguments_translates_and_reserves_frame() {
+        use VmHandlerSemantic as S;
+        // Four register arguments plus two stack arguments: the outgoing area
+        // ([rsp+32], [rsp+40]) must lie inside the frame and the call must encode.
+        let body = [vi(S::VirtualRegisterRead, Some(0), BitWidth::W64, Some(-8))];
+        let blocks = [VmBlock {
+            entry_vip: 0,
+            body: &body,
+            terminator: BlockTerminator::NativeCall {
+                target_offset: 0,
+                arg_offsets: vec![8, 16, 24, 32],
+                stack_arg_offsets: vec![40, 48],
+                vsp_delta: 48,
+                continuation: None,
+            },
+        }];
+        let f = translate_cfg(&blocks).expect("translate stack-arg native call");
+        compiles(&f);
+        assert!(f.frame.call_ready);
+        // Room for the 32-byte shadow space plus two 8-byte outgoing arguments.
+        assert!(f.frame.stack_allocation >= 32 + 2 * 8);
+        assert!(
+            f.operations.iter().any(|op| matches!(
+                op,
+                Operation::Call { arguments, stack_arguments, .. }
+                    if arguments.len() == 4 && stack_arguments.len() == 2
+            )),
+            "emits a call with four register and two stack arguments"
+        );
+    }
+
+    #[test]
+    fn native_call_with_too_many_stack_arguments_is_refused() {
+        // More stack arguments than the free volatile scratch can marshal: the
+        // public entry fails closed instead of indexing past STACK_ARG_IDS.
+        use VmHandlerSemantic as S;
+        let body = [vi(S::VirtualRegisterRead, Some(0), BitWidth::W64, Some(-8))];
+        let blocks = [VmBlock {
+            entry_vip: 0,
+            body: &body,
+            terminator: BlockTerminator::NativeCall {
+                target_offset: 0,
+                arg_offsets: vec![8, 16, 24, 32],
+                stack_arg_offsets: vec![40, 48, 56],
+                vsp_delta: 56,
+                continuation: None,
+            },
+        }];
+        let err = translate_cfg(&blocks).expect_err("too many stack args refused");
+        assert!(matches!(err, TranslateError::UnsupportedCfg(_)));
     }
 }

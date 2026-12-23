@@ -939,6 +939,7 @@ impl LoweringContext<'_> {
         self.operations.push(Operation::Call {
             target: CallTarget::ImportAddressTable(NativeAddress(call.iat_address)),
             arguments: argument_registers,
+            stack_arguments: Vec::new(),
             result: Some(result),
         });
         self.operations.push(Operation::Move {

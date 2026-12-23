@@ -437,6 +437,7 @@ fn emits_placement_correct_direct_iat_and_register_calls() {
             Operation::Call {
                 target: CallTarget::Direct(direct_target),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: Some(result),
             },
             Operation::SpillStore {
@@ -464,6 +465,7 @@ fn emits_placement_correct_direct_iat_and_register_calls() {
             Operation::Call {
                 target: CallTarget::ImportAddressTable(iat_slot),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: Some(result),
             },
             Operation::Return,
@@ -494,6 +496,7 @@ fn emits_placement_correct_direct_iat_and_register_calls() {
             Operation::Call {
                 target: CallTarget::Register(target),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: Some(result),
             },
             Operation::Return,
@@ -527,6 +530,7 @@ fn validates_win64_call_frame_argument_and_result_contracts() {
             Operation::Call {
                 target: CallTarget::Direct(target),
                 arguments: vec![argument],
+                stack_arguments: vec![],
                 result: Some(result),
             },
             Operation::Return,
@@ -544,6 +548,7 @@ fn validates_win64_call_frame_argument_and_result_contracts() {
     function.operations[0] = Operation::Call {
         target: CallTarget::Direct(target),
         arguments: vec![],
+        stack_arguments: vec![],
         result: Some(argument),
     };
     assert_eq!(
@@ -556,6 +561,7 @@ fn validates_win64_call_frame_argument_and_result_contracts() {
     function.operations[0] = Operation::Call {
         target: CallTarget::Direct(target),
         arguments: vec![],
+        stack_arguments: vec![],
         result: Some(result),
     };
     function.frame = StackFrame::default();
@@ -583,6 +589,7 @@ fn rejects_volatile_values_live_across_calls_on_every_cfg_path() {
             Operation::Call {
                 target: CallTarget::Direct(NativeAddress(0x1000)),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: None,
             },
             Operation::Label(merge),
@@ -607,6 +614,7 @@ fn rejects_volatile_values_live_across_calls_on_every_cfg_path() {
             Operation::Call {
                 target: CallTarget::Direct(NativeAddress(0x1000)),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: None,
             },
             Operation::MoveImmediate {
@@ -635,6 +643,7 @@ fn requires_explicit_flag_definition_after_a_native_call() {
             Operation::Call {
                 target: CallTarget::Direct(NativeAddress(0x1000)),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: None,
             },
             Operation::BranchIf {
@@ -670,6 +679,7 @@ fn rejects_relative_calls_outside_the_x64_rel32_window() {
             Operation::Call {
                 target: CallTarget::ImportAddressTable(NativeAddress(u64::MAX)),
                 arguments: vec![],
+                stack_arguments: vec![],
                 result: None,
             },
             Operation::Return,

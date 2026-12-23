@@ -2211,6 +2211,7 @@ impl Emitter<'_> {
         self.operations.push(Operation::Call {
             target: CallTarget::Register(callee),
             arguments: registers,
+            stack_arguments: Vec::new(),
             result: Some(result),
         });
         let index = u16::try_from(call.index).map_err(|_| ReplacementError::TooManyInputs)?;

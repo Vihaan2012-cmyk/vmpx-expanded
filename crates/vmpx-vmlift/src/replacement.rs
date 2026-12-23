@@ -528,6 +528,7 @@ pub fn build_replacement_popping(
                 effect_call.call.iat_address,
             )),
             arguments: lowered_arguments,
+            stack_arguments: Vec::new(),
             result: Some(result),
         });
         effects_operations.push(Operation::SpillStore {
@@ -1436,6 +1437,7 @@ pub(crate) fn rename_registers(operation: &Operation, map: &BTreeMap<u32, Virtua
         Operation::Call {
             target,
             ref arguments,
+            ref stack_arguments,
             result,
         } => Operation::Call {
             target: match target {
@@ -1443,6 +1445,7 @@ pub(crate) fn rename_registers(operation: &Operation, map: &BTreeMap<u32, Virtua
                 other => other,
             },
             arguments: arguments.iter().map(|value| register(*value)).collect(),
+            stack_arguments: stack_arguments.iter().map(|value| register(*value)).collect(),
             result: result.map(register),
         },
         Operation::Compare { left, right } => Operation::Compare {

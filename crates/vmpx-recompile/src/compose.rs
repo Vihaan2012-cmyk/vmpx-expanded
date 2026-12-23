@@ -289,6 +289,7 @@ impl Renamer {
             Operation::Call {
                 target,
                 ref arguments,
+                ref stack_arguments,
                 result,
             } => Operation::Call {
                 target: match target {
@@ -297,6 +298,10 @@ impl Renamer {
                     CallTarget::Register(v) => CallTarget::Register(self.register(v)?),
                 },
                 arguments: arguments
+                    .iter()
+                    .map(|argument| self.register(*argument))
+                    .collect::<Result<Vec<_>, _>>()?,
+                stack_arguments: stack_arguments
                     .iter()
                     .map(|argument| self.register(*argument))
                     .collect::<Result<Vec<_>, _>>()?,

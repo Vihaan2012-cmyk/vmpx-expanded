@@ -1154,20 +1154,37 @@ pub fn compile(
                     emit_store(assembler, rsp, displacement, source)
                 })?;
             }
-            Operation::Call { target, .. } => match target {
-                CallTarget::Direct(target) => {
-                    emit_direct_call(&mut output, address, *target, operation_index)?;
-                }
-                CallTarget::ImportAddressTable(slot) => {
-                    emit_iat_call(&mut output, address, *slot, operation_index)?;
-                }
-                CallTarget::Register(target) => {
-                    let target = assigned_qword(&validated, *target)?;
+            Operation::Call { target, stack_arguments, .. } => {
+                // Win64 fifth+ arguments: store each to the outgoing-argument area
+                // [rsp + 32 + 8*j] just before the call. The values are live
+                // registers (the ABI validator proved the area fits the frame).
+                for (ordinal, argument) in stack_arguments.iter().enumerate() {
+                    let source = assigned(&validated, *argument)?;
+                    let displacement = u32::try_from(ordinal)
+                        .ok()
+                        .and_then(|j| j.checked_mul(8))
+                        .and_then(|offset| offset.checked_add(32))
+                        .and_then(|offset| i32::try_from(offset).ok())
+                        .ok_or(CompileError::CodeSizeOverflow)?;
                     append_assembled(&mut output, address, operation_index, |assembler| {
-                        assembler.call(target)
+                        emit_store(assembler, rsp, displacement, source)
                     })?;
                 }
-            },
+                match target {
+                    CallTarget::Direct(target) => {
+                        emit_direct_call(&mut output, address, *target, operation_index)?;
+                    }
+                    CallTarget::ImportAddressTable(slot) => {
+                        emit_iat_call(&mut output, address, *slot, operation_index)?;
+                    }
+                    CallTarget::Register(target) => {
+                        let target = assigned_qword(&validated, *target)?;
+                        append_assembled(&mut output, address, operation_index, |assembler| {
+                            assembler.call(target)
+                        })?;
+                    }
+                }
+            }
             Operation::Compare { left, right } => {
                 let left = assigned(&validated, *left)?;
                 let right = resolve_source(*right, &validated)?;
