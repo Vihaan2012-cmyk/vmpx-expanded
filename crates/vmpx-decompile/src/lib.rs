@@ -532,6 +532,19 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     for i in 0..params.len() {
         names.insert(format!("\u{1}a{i}"), format!("a{i}"));
     }
+    // Materialized flag captures (`__f_<flag>_<addr>`) get short readable names
+    // (`cond1`, `cond2`, …) in first-appearance order. Display-only.
+    {
+        let mut order: Vec<String> = Vec::new();
+        for v in decl.keys() {
+            if v.starts_with("__f_") && (referenced.contains(v) || all_vars.contains(v)) {
+                order.push(v.clone());
+            }
+        }
+        for (i, v) in order.into_iter().enumerate() {
+            names.insert(v, format!("cond{}", i + 1));
+        }
+    }
 
     // return type
     fn ret_width(stmts: &[Stmt], w: &mut Option<BitWidth>) {
@@ -589,6 +602,68 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
             }
         }
     }
+    // Fold the prologue's parameter materializations into one sequence with the
+    // body and run dead-store elimination across it: a `reg = aN` the body
+    // overwrites before reading (its frame save/restore already elided) is a dead
+    // copy, so drop it instead of printing it. `dead_store_elim` at line ~480 ran
+    // on the body BEFORE the prologue existed, so these copies survived until now.
+    // The 48-input cross-check below replays `prologue ++ body`, so this is sound
+    // by construction (it fails closed to a MISMATCH if it ever changed behaviour).
+    {
+        let mut merged = std::mem::take(&mut prologue);
+        merged.append(&mut body);
+        // Trim spurious clobber-valued call arguments first, so the volatiles that
+        // only fed them become dead and the loop below drops the `clobber_*` lines.
+        opt::trim_clobber_call_args(&mut merged);
+        // Propagate pure register/param copies into their uses, then drop the
+        // copies that became dead -- `r8 = a2; f(…, r8)` becomes `f(…, a2)`.
+        // Iterate: propagation exposes new dead stores and vice-versa.
+        for _ in 0..4 {
+            opt::copy_propagate(&mut merged);
+            opt::dead_store_elim(&mut merged);
+        }
+        body = merged;
+
+        // Drop parameters whose INCOMING value is dead after copy-propagation.
+        // A callee-saved register reused as scratch (`rbp` as a loop counter) has
+        // its register name read in the body, but its incoming value `\x01a{i}` is
+        // not -- that is the real liveness of the parameter, and the register's
+        // later scratch use must not keep the argument slot alive. Removing an
+        // interior dead param leaves a gap in a0.. rather than renumbering, so every
+        // surviving use still maps to the same name.
+        referenced.clear();
+        opt::stmt_reads(&body, &mut referenced);
+        let live: Vec<bool> = params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if decl.contains_key(p) {
+                    referenced.contains(&format!("\u{1}a{i}"))
+                } else {
+                    // Used directly as its register (never reassigned): the body
+                    // reads the register name itself.
+                    referenced.contains(p)
+                }
+            })
+            .collect();
+        let mut i = 0;
+        params.retain(|_| {
+            let k = live[i];
+            i += 1;
+            k
+        });
+        let mut i = 0;
+        sig.retain(|_| {
+            let k = live[i];
+            i += 1;
+            k
+        });
+    }
+
+    // Opt passes above can leave an `if (c) {} else {S}` (an arm emptied after the
+    // structurer already inverted); flip it to `if (!c) {S}` and drop dead `if {}`.
+    opt::invert_empty_arms(&mut body);
+
     // Give every subtree that is used more than once a name. The IR is a DAG
     // and rendering flattens it, so without this a value computed once and used
     // ten times is PRINTED ten times -- which is most of why the output reads as
@@ -635,6 +710,12 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
     text.push_str(&format!("{ret_ty} {}({})\n{{\n", func.name, sig.join(", ")));
     let mut by_ty: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     for (v, w) in &decl {
+        // Skip locals copy-propagation left unread (e.g. a callee-saved register
+        // that only carried an incoming value). `referenced` is the post-propagation
+        // read set computed above.
+        if !referenced.contains(v) && !params.contains(v) {
+            continue;
+        }
         by_ty.entry(ty(*w)).or_default().push(names[v].clone());
     }
     for (t, vs) in by_ty {
@@ -701,10 +782,18 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
         for k in 0..48 {
             let mut inputs = Env::new();
             for v in unknowns.iter().chain(live_in.iter()) {
-                let x = match k {
-                    0 => 0,
-                    1 => u64::MAX,
-                    _ => rng.next(),
+                // Seed the stack pointer to a fixed high sentinel so this function's
+                // own frame stores land in a known band the comparison ignores: the
+                // reference writes the frame, but a scalarized / dead-store-elided
+                // body does not, and those private writes are not observable.
+                let x = if v == "rsp" {
+                    FRAME_SENTINEL
+                } else {
+                    match k {
+                        0 => 0,
+                        1 => u64::MAX,
+                        _ => rng.next(),
+                    }
                 };
                 inputs.insert(v.clone(), x);
             }
@@ -724,9 +813,13 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
             let got = run_structured(&full, &sinputs, &pw)?;
             let got_ret = got.ret;
             let mask = rw.map_or(u64::MAX, |w| w.mask());
+            // Writes to this function's own stack frame are private and unobservable;
+            // ignore them so a scalarized / elided frame does not read as a MISMATCH.
+            let want_stores = strip_frame_stores(&want.stores);
+            let got_stores = strip_frame_stores(&got.stores);
             if (want.ret & mask) != got_ret
                 || (rw.is_some_and(|w| w.bits() < 64) && want.ret >> rw.unwrap().bits() != 0)
-                || want.stores != got.stores
+                || want_stores != got_stores
             {
                 if has_opaque_load {
                     return Err(
@@ -782,6 +875,22 @@ pub fn decompile_with(func: &Func, symbols: &symbols::Symbols) -> Result<Decompi
 /// Every intrinsic in `f`, named as a free input. These are seeded like the
 /// live-in registers but are NOT parameters: an unknown the recovery could not
 /// resolve is an input to the CHECK, not to the function's C signature.
+/// Stack-pointer sentinel for the cross-check: a high, aligned address so a
+/// function's own frame (`rsp ± small`) sits in a band distinct from seeded data
+/// pointers (random) and in-image globals (near the image base).
+const FRAME_SENTINEL: u64 = 0x0000_6000_0000_0000;
+
+/// Drop writes that land in the stack-frame band around [`FRAME_SENTINEL`] -- a
+/// function's own private frame, which the caller never observes. ±16 MiB covers
+/// even a large frame while staying far from any other seeded address class.
+fn strip_frame_stores(t: &crate::exec::Trace) -> crate::exec::Trace {
+    const WINDOW: u64 = 0x0100_0000;
+    t.iter()
+        .copied()
+        .filter(|(addr, _, _)| addr.abs_diff(FRAME_SENTINEL) > WINDOW)
+        .collect()
+}
+
 fn intrinsic_inputs_of(f: &Func, out: &mut std::collections::BTreeSet<String>) {
     for block in f.blocks.values() {
         for (_, e) in &block.assigns {

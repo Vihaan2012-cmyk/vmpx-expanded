@@ -10,12 +10,13 @@ use vmpx_pe::{FileOffset, PeImage, PeKind, Rva, Va};
 
 mod dangling;
 mod dispatch_proof;
-mod iat_refs;
 mod import_stubs;
 mod native_expr;
 mod native_lift;
 #[cfg(test)]
 mod native_lift_tests;
+mod static_iat;
+mod sym_follow;
 mod trace;
 
 pub use dangling::{
@@ -25,7 +26,6 @@ pub use dangling::{
 pub use dispatch_proof::{
     RegisterDispatchProof, RegisterDispatchProofLimits, prove_register_dispatch_postlude,
 };
-pub use iat_refs::{IatReferenceScan, referenced_iat_slots, scan_iat_references};
 pub use import_stubs::{
     ImportStubReport, ResolvedImportSite, StubShape, UnresolvedImportSite, resolve_import_stubs,
 };
@@ -34,6 +34,14 @@ pub use native_lift::{
     Algebra, AlgebraError, BinOp, BlockSemantics, DeferredAlias, Flag, FlagState, Gpr, LiftError, LiftOptions,
     MemoryRead, MemoryWrite, Resize, UnOp, Width, lift_block, lift_block_with, lift_bytes,
     lift_bytes_with, set_observed_image_loads,
+};
+pub use static_iat::{
+    BoundModule, RecoveredImport, StaticImportReport, bind_names, rebuild_import_table,
+    recover_static_imports,
+};
+pub use sym_follow::{
+    FollowOptions, FollowOutcome, FollowReport, FunctionSummary, OutputDomain, VmInstance,
+    enumerate_functions, follow, follow_enumerate, follow_with_summaries, summarize_function,
 };
 pub use trace::{
     DirectJumpFragment, DirectJumpTrace, DirectJumpTraceLimits, DirectJumpTraceStop,

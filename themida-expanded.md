@@ -1,19 +1,35 @@
-# Themida Expanded
+<h1 align="center">Themida Expanded</h1>
 
-[← back to vmpx-expanded](README.md)
+<p align="center">
+  The same engine, pointed at <b>Oreans SecureEngine</b> — Themida, WinLicense,
+  and Code Virtualizer. <b>Experimental lane.</b>
+</p>
 
-The same engine handles **Oreans SecureEngine** — Themida, WinLicense, and Code
-Virtualizer — not just VMProtect. There is **no separate command**: `vmpx auto`
-auto-detects SecureEngine (by its marker sections `.winlice` / `.themida` /
-`.vm_sec`) and routes to the recovery lane automatically.
+<p align="center">
+  <a href="README.md">vmpx-expanded</a> &nbsp;·&nbsp;
+  <a href="TERMS_OF_USE.md">Terms of Use</a>
+</p>
+
+---
+
+> **Experimental.** Unlike the VMProtect lane, SecureEngine unpacking needs the
+> protector's own loader to run (there is no static LZMA unpack), so this lane is
+> not static-first and not at the VMProtect lane's maturity. Detection, unpack,
+> clean rebuild, and VM census are solid; end-to-end devirtualization of a
+> recovered Oreans VM function is the frontier.
+
+There is **no separate command**: `vmpx auto` auto-detects SecureEngine (by its
+marker sections `.winlice` / `.themida` / `.vm_sec`) and routes to the recovery
+lane automatically.
 
 ```bash
 # Auto-detects Themida/WinLicense/Code Virtualizer and recovers it:
 vmpx auto <protected.exe> recovered.exe --dir out --no-prompt
 ```
 
-The SecureEngine lane mirrors the VMProtect chain, but **unpacking requires the
-protector's own loader to run** (there is no static lzma unpack), and it ends in a
+The lane mirrors the VMProtect five-stage spine (discover → recover dispatch →
+lift handlers → optimize → emit; see the [main README](README.md#how-it-works)),
+but **unpacking requires the protector's own loader to run** and it ends in a
 VM-devirtualization stage instead of a guard pass. The **static / dynamic**
 distinction shows up twice: how the image is unpacked (safe sandbox vs real-CPU
 native), and how the VM is recovered (symbolic vs traced).

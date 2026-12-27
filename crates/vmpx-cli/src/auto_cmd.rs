@@ -1787,6 +1787,118 @@ pub fn run(o: Options) -> Result<(), String> {
         }
     }
 
+    // --- static VM bootstrap / role / import recovery (symbolic follower) ---
+    // Additive reporting of what the all-static follower recovers from the mapped
+    // image: no VM runtime, no detonation. Bounded (step + memory caps) so it can
+    // never hang or exhaust RAM; failures degrade to info lines. Skippable via
+    // VMPX_NO_STATIC_RECOVERY for callers that only want the rebuilt PE.
+    let mut static_import_dir = false;
+    if std::env::var_os("VMPX_NO_STATIC_RECOVERY").is_none() {
+        log.start("Static VM & import recovery");
+        let si = vmpx_disasm::recover_static_imports(&pe, &bytes);
+        let names = si.api_names();
+        log.step(
+            "recovered imports",
+            &format!(
+                "{} API name(s) across {} DLL(s), fully static (no VM, no runtime)",
+                names.len(),
+                si.dlls.len()
+            ),
+        );
+        let bound_count = pe.report().imports.iter().map(|m| m.entries.len()).sum::<usize>();
+        if names.len() > bound_count {
+            log.step(
+                "import recovery mode",
+                &format!(
+                    "static descriptor decode ({} names) beats directory ({bound_count}); using static",
+                    names.len()
+                ),
+            );
+        }
+        // Emit the recovered imports as a real, parser-valid import directory
+        // FIRST (the deliverable) when the dynamic path did not bind them, so a
+        // pathological follower run below cannot cost us the import directory.
+        // Descriptive: it names imports and makes them tool-visible; it does not
+        // rewire VM call sites.
+        if !imports_bound {
+            if let Some((emitted, modules, symbols)) =
+                crate::auto_imports::emit_static_imports(&log, &image, &names)
+            {
+                image = emitted;
+                static_import_dir = true;
+                log.step(
+                    "emitted import directory",
+                    &format!(
+                        "{symbols} import(s) in {modules} DLL module(s) as .vmpsimp (descriptive; call sites unchanged)"
+                    ),
+                );
+            }
+        }
+
+        // Bootstrap / role / enumeration REPORTING over the all-static follower.
+        // Bounded by step + memory caps, but a pathological function can still
+        // blow the process large-allocation cap (`vmpx-capalloc` panics to skip
+        // it). Catch that here -- as the bulk decompile does -- so this additive
+        // stage degrades to a warning and never aborts the pipeline. The import
+        // directory above is already emitted, so nothing is lost.
+        let reported = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let stubs = vmpx_disasm::resolve_import_stubs(&pe);
+            let Some(first) = stubs.unresolved.first() else {
+                return;
+            };
+            let roles_opts = vmpx_disasm::FollowOptions {
+                collect_roles: true,
+                max_steps: 800_000,
+                ..Default::default()
+            };
+            let rep = vmpx_disasm::follow(&pe, &bytes, first.site.0, &roles_opts);
+            if let Some(vm) = rep.vms.first() {
+                log.step(
+                    "recovered bootstrap",
+                    &format!(
+                        "{} virtual instr(s), {} handler(s), dispatch {}",
+                        vm.virtual_instrs,
+                        vm.handlers,
+                        vm.dispatch_sites
+                            .first()
+                            .map_or_else(|| "?".to_owned(), |(s, _)| format!("{s:#x}"))
+                    ),
+                );
+                log.step(
+                    "recovered role assignment",
+                    &format!(
+                        "VIP={} VSP={} key={}",
+                        vm.vip.as_deref().unwrap_or("?"),
+                        vm.vsp.as_deref().unwrap_or("?"),
+                        vm.key.as_deref().unwrap_or("?")
+                    ),
+                );
+                if rep.vms.len() > 1 {
+                    log.step("nested VMs", &format!("{} distinct role-signature(s)", rep.vms.len()));
+                }
+            } else {
+                log.info("no VM dispatch recovered from the first stub");
+            }
+            let sample: Vec<u32> = stubs.unresolved.iter().take(4).map(|s| s.site.0).collect();
+            let enum_opts =
+                vmpx_disasm::FollowOptions { max_steps: 300_000, ..Default::default() };
+            let sums = vmpx_disasm::enumerate_functions(&pe, &bytes, &sample, &enum_opts);
+            let with_output = sums.values().filter(|s| s.returned).count();
+            log.step(
+                "enumerated fns",
+                &format!(
+                    "{} function(s) summarized, {with_output} with a recovered output domain",
+                    sums.len()
+                ),
+            );
+        }));
+        if reported.is_err() {
+            log.warn(
+                "static VM reporting hit a pathological function (memory cap) and was skipped; the emitted import directory is unaffected",
+            );
+        }
+    }
+
     // --- embed debug symbols (opt-in) ---
     // Append the `.debug_*` sections BEFORE verify so the dangling-ref check and
     // loader validation run over the final image. The sections are non-exec, so
@@ -1835,7 +1947,14 @@ pub fn run(o: Options) -> Result<(), String> {
     } else {
         let mut gaps = Vec::new();
         if !imports_bound {
-            gaps.push("imports not bound".to_owned());
+            if static_import_dir {
+                gaps.push(
+                    "imports named in a static directory (descriptive; call sites not rewired)"
+                        .to_owned(),
+                );
+            } else {
+                gaps.push("imports not bound".to_owned());
+            }
         }
         if dangling > 0 {
             gaps.push(format!("{dangling} reference(s) into removed space"));

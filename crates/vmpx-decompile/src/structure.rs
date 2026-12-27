@@ -4,8 +4,61 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::ir::{Cond, NodeId, Term};
+use vmpx_vm::{BitWidth, Expr};
+
+use crate::ir::{Cmp, Cond, NodeId, Term};
 use crate::opt::{LBlock, Stmt};
+
+/// The flag bit marking a `__sx` value as a break-to (vs continue-to) an enclosing
+/// loop. Block addresses are far below this, so it never collides with a header.
+const SX_BRK: u64 = 1 << 63;
+
+fn sx_var() -> Expr {
+    Expr::register(BitWidth::W64, "__sx")
+}
+fn sx_const(v: u64) -> Expr {
+    Expr::constant(BitWidth::W64, v)
+}
+fn sx_set(header: NodeId, is_break: bool) -> Stmt {
+    let v = header | if is_break { SX_BRK } else { 0 };
+    Stmt::Assign("__sx".to_owned(), sx_const(v))
+}
+
+/// The dispatch a loop inserts after each inner loop, reacting to a pending
+/// enclosing break/continue carried in `__sx`:
+///   if (__sx == header)        { __sx = 0; continue; }  // continue this loop
+///   else if (__sx == header|B) { __sx = 0; break;    }  // break this loop
+///   else if (__sx != 0)        { break; }              // target is further out
+fn sx_check(header: NodeId) -> Stmt {
+    let reset = || Stmt::Assign("__sx".to_owned(), sx_const(0));
+    let propagate = Stmt::If {
+        cond: Cond::Cmp {
+            op: Cmp::Ne,
+            a: sx_var(),
+            b: sx_const(0),
+        },
+        then: vec![Stmt::Break],
+        els: vec![],
+    };
+    let break_here = Stmt::If {
+        cond: Cond::Cmp {
+            op: Cmp::Eq,
+            a: sx_var(),
+            b: sx_const(header | SX_BRK),
+        },
+        then: vec![reset(), Stmt::Break],
+        els: vec![propagate],
+    };
+    Stmt::If {
+        cond: Cond::Cmp {
+            op: Cmp::Eq,
+            a: sx_var(),
+            b: sx_const(header),
+        },
+        then: vec![reset(), Stmt::Continue],
+        els: vec![break_here],
+    }
+}
 
 struct LoopCtx {
     header: NodeId,
@@ -32,6 +85,9 @@ pub struct Structurer<'a> {
     /// into this path instead of forcing a goto; the budget bounds code growth.
     dup_budget: usize,
     loops: Vec<LoopCtx>,
+    /// A break/continue to an enclosing (non-innermost) loop was emitted via the
+    /// `__sx` flag, so the flag must be declared, zeroed, and checked after loops.
+    uses_sx: bool,
     start: std::time::Instant,
 }
 
@@ -106,14 +162,15 @@ impl<'a> Structurer<'a> {
             done: HashSet::new(),
             entered: HashSet::new(),
             on_path: HashSet::new(),
-            dup_budget: 512,
+            dup_budget: 4096,
             loops: Vec::new(),
+            uses_sx: false,
             start: std::time::Instant::now(),
         }
     }
 
     pub fn run(mut self) -> Result<Vec<Stmt>, String> {
-        let out = self.chain(self.entry, None)?;
+        let mut out = self.chain(self.entry, None)?;
         let reachable = self.reachable();
         if let Some(missed) = reachable.iter().find(|n| !self.done.contains(n)) {
             return Err(format!(
@@ -121,6 +178,10 @@ impl<'a> Structurer<'a> {
             ));
         }
         let _ = &self.dom;
+        // Zero the multi-level break/continue flag before the loops that read it.
+        if self.uses_sx {
+            out.insert(0, Stmt::Assign("__sx".to_owned(), sx_const(0)));
+        }
         Ok(simplify(out))
     }
 
@@ -189,6 +250,32 @@ impl<'a> Structurer<'a> {
             .filter(|p| **p != header && **p != EXIT && !body.contains(p))
             .max_by_key(|p| pdom[p].len())
             .copied()
+    }
+
+    /// True when every exit of a multi-exit loop leads into a self-contained region
+    /// that only returns: no path re-enters the loop body, and no exit-region block
+    /// escapes to a block outside the region (which would be shared post-loop code
+    /// that must not be emitted inside the loop). Such a loop is terminal and can be
+    /// structured with no exit, inlining the exit regions' returns in its body.
+    fn exits_are_terminal(&self, body: &BTreeSet<NodeId>, exits: &BTreeSet<NodeId>) -> bool {
+        let mut region: BTreeSet<NodeId> = BTreeSet::new();
+        let mut st: Vec<NodeId> = exits.iter().copied().collect();
+        while let Some(x) = st.pop() {
+            if body.contains(&x) {
+                return false; // re-enters the loop -- not a clean terminal exit
+            }
+            if region.insert(x) {
+                st.extend(succs(&self.blocks[&x]));
+            }
+        }
+        for x in &region {
+            if succs(&self.blocks[x]).iter().any(|s| !region.contains(s)) {
+                return false; // escapes to shared post-loop code
+            }
+        }
+        region
+            .iter()
+            .any(|x| matches!(self.blocks[x].term, Term::Return(_)))
     }
 
     /// First node where `then` and `els` re-join, computed on the region graph in
@@ -307,6 +394,35 @@ impl<'a> Structurer<'a> {
                     out.push(Stmt::Break);
                     return Ok(out);
                 }
+            }
+            // A continue/break to an ENCLOSING loop (C has no labeled break/continue):
+            // set the `__sx` flag to that loop's header and break outward level by
+            // level; each enclosing loop's `sx_check` reacts. This structures the
+            // nested-loop multi-level exits that otherwise fell to the flat goto form.
+            {
+                let encl: Vec<(NodeId, Option<NodeId>)> = self
+                    .loops
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .map(|lc| (lc.header, lc.exit))
+                    .collect();
+                for (h, ex) in encl {
+                    if n == h {
+                        out.push(sx_set(h, false));
+                        out.push(Stmt::Break);
+                        self.uses_sx = true;
+                        return Ok(out);
+                    }
+                    if Some(n) == ex {
+                        out.push(sx_set(h, true));
+                        out.push(Stmt::Break);
+                        self.uses_sx = true;
+                        return Ok(out);
+                    }
+                }
+            }
+            if let Some(top) = self.loops.last() {
                 if !top.body.contains(&n) && !top.multi_exit {
                     return Err(format!(
                         "jump from loop to {n:#x}, which is not its single exit"
@@ -376,6 +492,12 @@ impl<'a> Structurer<'a> {
                 let exit = if exits.len() > 1 {
                     match self.loop_exit_pdom(n, &body_set) {
                         Some(pd) => Some(pd),
+                        // No reconvergence point, but if every exit region is
+                        // self-contained and returns, the loop is terminal: give it
+                        // NO structured exit and inline those returns in the body
+                        // (`loop { … if (c) { … return … } … }`), rather than the
+                        // whole-function goto fallback.
+                        None if self.exits_are_terminal(&body_set, &exits) => None,
                         None => {
                             return Err(format!(
                                 "loop at {n:#x} has {} exits with no common post-dominator",
@@ -395,6 +517,11 @@ impl<'a> Structurer<'a> {
                 let body = self.loop_body(n)?;
                 self.loops.pop();
                 out.push(Stmt::Loop(body));
+                // If a break/continue to an enclosing loop was emitted inside, the
+                // loop we are now in (if any) reacts to `__sx` right after this loop.
+                if self.uses_sx && let Some(e) = self.loops.last() {
+                    out.push(sx_check(e.header));
+                }
                 match exit {
                     Some(e) => {
                         n = e;

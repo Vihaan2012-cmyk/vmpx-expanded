@@ -6,7 +6,8 @@ use iced_x86::{
 use serde::Serialize;
 use thiserror::Error;
 use vmpx_disasm::{
-    DirectJumpTraceLimits, DisasmError, RegisterDispatchProofLimits, trace_direct_jump_fragments,
+    DirectJumpTraceLimits, DisasmError, FollowOptions, RegisterDispatchProofLimits, follow,
+    trace_direct_jump_fragments,
 };
 use vmpx_pe::{ImageBase, PeImage, Rva, Section, Va};
 
@@ -790,11 +791,56 @@ fn mapped_anchor_indices(anchors: &[Va], is_mapped: impl Fn(Va) -> bool) -> Vec<
 /// Returns a structured error only when the entry lacks a call target or its
 /// native direct-jump trace cannot be decoded. Ambiguity is retained in the
 /// report and yields no recovered candidate.
-#[allow(clippy::too_many_lines)]
 pub fn recover_bootstrap_dispatch(
     pe: &PeImage<'_>,
     entry: &VmEntryCandidate,
     limits: DirectJumpTraceLimits,
+) -> Result<(BootstrapDispatchReport, Option<BootstrapDispatchRecovery>), BootstrapRecoveryError> {
+    recover_bootstrap_dispatch_inner(pe, entry, limits, follower_bootstrap_enabled())
+}
+
+/// EXPERIMENTAL-engine gate for the follower bootstrap fallback. Off unless
+/// `VMPX_FOLLOWER_BOOTSTRAP` is set, so the proven path is byte-identical by
+/// default and the fallback can only ever turn a failure into a success.
+fn follower_bootstrap_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VMPX_FOLLOWER_BOOTSTRAP").is_some())
+}
+
+/// The follower's recovered dispatch site when the static tracer could not find
+/// a register-indirect terminus. Keeps `rsp` concrete and executes the VM, so it
+/// resolves the `add r11, rsp` handler table and lands on the real `jmp reg`
+/// dispatch -- an RVA we can then hand back to the proven extraction.
+fn follower_dispatch_anchor(pe: &PeImage<'_>, start: Rva, limits: DirectJumpTraceLimits) -> Option<Rva> {
+    let opts = FollowOptions {
+        collect_roles: true,
+        // Bound by the same instruction budget the static tracer uses, scaled up
+        // for the executed (not just traced) path; the follower fails closed.
+        max_steps: (limits.max_instructions as usize).max(200_000) * 4,
+        ..FollowOptions::default()
+    };
+    let report = follow(pe, pe.data(), start.0, &opts);
+    let vm = report.vms.first()?;
+    let (site, _reg) = vm.dispatch_sites.first()?;
+    // Only useful if it points somewhere other than the start the static trace
+    // already failed on (otherwise re-tracing would just fail again / recurse).
+    (*site != start.0).then_some(Rva(*site))
+}
+
+/// `entry` with its bootstrap trace start relocated to a follower-found anchor.
+fn relocated_entry(entry: &VmEntryCandidate, anchor: Rva) -> VmEntryCandidate {
+    let mut e = entry.clone();
+    e.bootstrap_rva = Some(anchor);
+    e
+}
+
+#[allow(clippy::too_many_lines)]
+fn recover_bootstrap_dispatch_inner(
+    pe: &PeImage<'_>,
+    entry: &VmEntryCandidate,
+    limits: DirectJumpTraceLimits,
+    allow_follower: bool,
 ) -> Result<(BootstrapDispatchReport, Option<BootstrapDispatchRecovery>), BootstrapRecoveryError> {
     let call_target = entry
         .call_target
@@ -802,6 +848,25 @@ pub fn recover_bootstrap_dispatch(
     let dispatch_trace_start = entry.bootstrap_rva.unwrap_or(call_target);
     let trace = bootstrap_trace(pe, dispatch_trace_start, limits)?;
     let Some(handler) = terminal_handler_register(&trace) else {
+        // EXPERIMENTAL follower fallback (gated, failure-only). The static trace
+        // found no register-indirect terminus -- e.g. the 3.12 GUI engine's
+        // push-imm/call construction that threads through mutated stubs. Execute
+        // the VM with the follower (rsp concrete) to locate the real `jmp reg`
+        // dispatch, then hand that RVA back to the proven extraction. Strictly
+        // additive: runs only on this failure path, only when enabled, and
+        // re-enters with the follower disabled so it can never recurse.
+        if allow_follower
+            && let Some(anchor) = follower_dispatch_anchor(pe, dispatch_trace_start, limits)
+            && let Ok((mut report, recovery)) =
+                recover_bootstrap_dispatch_inner(pe, &relocated_entry(entry, anchor), limits, false)
+            && recovery.is_some()
+        {
+            report.diagnostics.push(format!(
+                "follower engine relocated dispatch to {:#x} (static trace had no register-indirect terminus)",
+                anchor.0
+            ));
+            return Ok((report, recovery));
+        }
         return Ok((
             BootstrapDispatchReport {
                 schema_version: 1,

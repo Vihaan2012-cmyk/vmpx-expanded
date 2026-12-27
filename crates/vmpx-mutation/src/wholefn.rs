@@ -358,7 +358,7 @@ fn enumerate_targets(tgt: &Expr, mem: &Mem, img: &Img) -> Vec<u64> {
         return Vec::new();
     }
     let mut out = std::collections::BTreeSet::new();
-    let mut eval = |repl: &BTreeMap<String, Expr>, out: &mut std::collections::BTreeSet<u64>| {
+    let eval = |repl: &BTreeMap<String, Expr>, out: &mut std::collections::BTreeSet<u64>| {
         if let Some(c) = as_const(&forward(&subst(tgt, repl), mem, img))
             && img.in_image(c)
         {

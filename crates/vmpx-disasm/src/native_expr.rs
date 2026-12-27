@@ -106,6 +106,53 @@ impl NativeExpr {
             }
         })
     }
+
+    /// Rebuilds the tree through [`NativeAlgebra`] (so it re-folds), replacing
+    /// `Input` leaves via `input` and `Load` leaves via `load`. `load` is called
+    /// with the already-substituted address and the load width; returning `None`
+    /// from either keeps the original node. A replacement must have the same width
+    /// as the node it replaces, or a parent construction will fail.
+    ///
+    /// This is the cross-block state-composition primitive for the symbolic
+    /// follower: `input` maps `rXX_in` to the accumulated register expression,
+    /// `load` resolves a block-entry memory read against the accumulated store.
+    ///
+    /// # Errors
+    /// Propagates any [`AlgebraError`] from rebuilding (e.g. a width mismatch
+    /// introduced by a replacement).
+    pub fn substitute(
+        &self,
+        input: &dyn Fn(&str, Width) -> Option<NativeExpr>,
+        load: &dyn Fn(&NativeExpr, Width) -> Option<NativeExpr>,
+    ) -> Result<NativeExpr, AlgebraError> {
+        let alg = NativeAlgebra;
+        Ok(match self.node() {
+            NativeNode::Const { width, value } => alg.constant(*width, *value),
+            NativeNode::Input { width, name } => {
+                input(name, *width).unwrap_or_else(|| alg.input(*width, name))
+            }
+            NativeNode::Load { width, address } => {
+                let address = address.substitute(input, load)?;
+                load(&address, *width).map_or_else(|| alg.load(*width, address), |v| v)
+            }
+            NativeNode::Unary { op, value } => alg.unary(*op, value.substitute(input, load)?)?,
+            NativeNode::Binary { op, left, right } => alg.binary(
+                *op,
+                left.substitute(input, load)?,
+                right.substitute(input, load)?,
+            )?,
+            NativeNode::Resize { kind, width, value } => {
+                alg.resize(*kind, *width, value.substitute(input, load)?)?
+            }
+            NativeNode::Intrinsic { width, name, args } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    new_args.push(arg.substitute(input, load)?);
+                }
+                alg.intrinsic(*width, name, new_args)
+            }
+        })
+    }
 }
 
 pub(crate) fn eval_unary(op: UnOp, width: Width, value: u64) -> u64 {
@@ -410,6 +457,20 @@ impl Algebra for NativeAlgebra {
     }
 
     fn intrinsic(&self, width: Width, name: &str, args: Vec<NativeExpr>) -> NativeExpr {
+        // Fold when every argument is constant and the intrinsic has a defined
+        // constant value (the flag intrinsics, div/idiv). Others -- segment /
+        // sysreg / opaque / bulk-region -- have no constant value and stay
+        // symbolic. This keeps intrinsics consistent with binary/unary/resize and
+        // lets opaque predicates over concrete material collapse to a decidable
+        // flag, so `as_const` can drive a branch.
+        if let Some(values) = args
+            .iter()
+            .map(|a| a.as_const().map(|v| (a.width(), v)))
+            .collect::<Option<Vec<_>>>()
+            && let Some(folded) = eval_intrinsic(name, &values)
+        {
+            return self.constant(width, folded);
+        }
         NativeExpr::new(NativeNode::Intrinsic {
             width,
             name: name.to_owned(),

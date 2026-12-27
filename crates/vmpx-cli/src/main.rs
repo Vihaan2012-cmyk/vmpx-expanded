@@ -45,16 +45,19 @@ mod decompile_cmd;
 mod dwarf_syms;
 mod devirt_cmd;
 mod diff_original;
+mod follow_cmd;
 mod equiv_gate;
 mod generic_unpack;
 mod input_closed_functions;
 mod instrument_cmd;
 mod logkit;
+mod menu;
 mod native_chain;
 mod native_exec;
 mod report_cmd;
 mod secureengine;
 mod strip_wiring;
+mod symbols;
 mod vm_inventory;
 
 fn parse_rva(text: &str) -> Result<u32, String> {
@@ -65,7 +68,9 @@ fn parse_rva(text: &str) -> Result<u32, String> {
 #[command(
     name = "vmpx",
     version,
-    about = "Evidence-driven VMProtect research framework"
+    about = "Evidence-driven VMProtect research framework",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct Cli {
     /// Enable symbolic-execution decode. When static handler/role recovery
@@ -100,8 +105,13 @@ struct Cli {
     /// ~13x faster on the decompile path.
     #[arg(long, global = true)]
     fast: bool,
+    /// Bare invocation (no subcommand): the target to recover. Giving just
+    /// `vmpx <input> [output]` launches the guided recovery menu over it.
+    input: Option<PathBuf>,
+    /// Bare invocation: optional output path handed to the menu's run step.
+    output: Option<PathBuf>,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -492,6 +502,20 @@ enum Command {
     /// OEP is not reached within the step bound; never fabricates output for an
     /// unsupported/heuristic detection. The sample is never executed natively.
     GenericUnpack { input: PathBuf, output: PathBuf },
+    /// Interactive numbered recovery front-end: pick operations (e.g. `1,3`) and
+    /// run them, unpacking once and routing each selection to the right recovery.
+    Menu {
+        input: PathBuf,
+        /// Output directory for artifacts (default: `<input>.recovered`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Non-interactive selection, e.g. `1,3` or `all`. Omit to be prompted.
+        #[arg(long)]
+        ops: Option<String>,
+        /// Disable ANSI colour.
+        #[arg(long)]
+        no_color: bool,
+    },
     /// Discover evidence-scored VM entry stubs and mutated bootstrap profiles.
     VmList {
         input: PathBuf,
@@ -557,6 +581,41 @@ enum Command {
         /// the per-directory flags can only ever move one of them.
         #[arg(long)]
         rebuild_directories: bool,
+    },
+    /// NEW EXPERIMENTAL engine: the symbolic computed-ret / VM follower. Keeps
+    /// rsp concrete, everything else symbolic, and resolves bootstrap, the
+    /// stack-relative handler table, roles, import identity and output domains
+    /// by execution -- no host, any construction it can decode.
+    Follow {
+        input: PathBuf,
+        /// Start RVA (hex, e.g. 0x1200). Default: the first unresolved import stub.
+        #[arg(long = "rva", value_parser = parse_rva)]
+        rva: Option<u32>,
+        /// List import stubs (resolved + unresolved) and exit.
+        #[arg(long)]
+        stubs: bool,
+        /// Classify VM roles (VIP/VSP/key/handlers) and flag nested VMs.
+        #[arg(long)]
+        roles: bool,
+        /// Fork every undecidable branch; report all reachable termini.
+        #[arg(long)]
+        enumerate: bool,
+        /// Bottom-up output-domain summary over the first N import stubs.
+        #[arg(long)]
+        summarize: Option<usize>,
+        /// Force undecidable conditional branches to the clean/pass arm (anti-tamper
+        /// lever). `true` = take; `false` = fall through; unset = fail closed.
+        #[arg(long = "force-branch")]
+        force_branch: Option<bool>,
+        /// Step budget (runaway/OOM guard).
+        #[arg(long = "max-steps", default_value_t = 2_000_000)]
+        max_steps: usize,
+        /// Byte-memory-cell cap (OOM guard).
+        #[arg(long = "max-mem-cells", default_value_t = 4_000_000)]
+        max_mem_cells: usize,
+        /// Max forked paths for --enumerate.
+        #[arg(long = "max-paths", default_value_t = 256)]
+        max_paths: usize,
     },
 }
 
@@ -1230,7 +1289,24 @@ fn main() -> Result<()> {
     // when it surfaces a recovered decode codec for entries the pattern-matcher
     // rejects (VMProtect's mutation-saturated handlers).
     vmpx_mutation::install_symbolic_codec_provider();
-    match cli.command {
+    // Bare `vmpx <input> [output]` (no subcommand) launches the guided menu.
+    let Some(command) = cli.command else {
+        let Some(input) = cli.input else {
+            bail!("no input given; run `vmpx <file>` for the guided menu or `vmpx --help`");
+        };
+        return menu::run(menu::Options {
+            input,
+            output: cli.output,
+            dir: None,
+            ops: None,
+            engine: None,
+            exec: None,
+            no_color: false,
+            assume_yes: false,
+        })
+        .map_err(|e| anyhow::anyhow!(e));
+    };
+    match command {
         Command::Clean {
             input,
             output,
@@ -1673,6 +1749,40 @@ fn main() -> Result<()> {
             force,
         })
         .map_err(|error| anyhow::anyhow!(error))?,
+        Command::Menu { input, dir, ops, no_color } => menu::run(menu::Options {
+            input,
+            output: None,
+            dir,
+            ops,
+            engine: None,
+            exec: None,
+            no_color,
+            assume_yes: false,
+        })
+        .map_err(|error| anyhow::anyhow!(error))?,
+        Command::Follow {
+            input,
+            rva,
+            stubs,
+            roles,
+            enumerate,
+            summarize,
+            force_branch,
+            max_steps,
+            max_mem_cells,
+            max_paths,
+        } => follow_cmd::run(follow_cmd::Options {
+            input,
+            rva,
+            stubs,
+            roles,
+            enumerate,
+            summarize,
+            force_branch,
+            max_steps,
+            max_mem_cells,
+            max_paths,
+        })?,
         Command::Batch {
             pairs,
             jobs,

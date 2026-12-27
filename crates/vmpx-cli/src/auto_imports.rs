@@ -3,13 +3,14 @@
 //! directory (the loader fills `FirstThunk`, so the encrypted bytes are
 //! overwritten).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use vmpx_disasm::{bind_names, rebuild_import_table};
 use vmpx_emulate::snapshot;
 use vmpx_pe::PeImage;
 use vmpx_rebuild::{AppendSection, append_section, serialize_import_table};
-use vmpx_rebuild::{ImportModuleSpec, ImportTarget};
+use vmpx_rebuild::{ImportModuleSpec, ImportTarget, clear_security_directory, emit_bound_import_section};
 
 use crate::logkit::Log;
 
@@ -221,6 +222,74 @@ pub fn bind_slots(
         ),
     );
     Ok(image)
+}
+
+/// Load on-disk export tables for the common System32 DLLs (static reference
+/// data; no execution). A DLL that cannot be read or parsed is skipped.
+fn system_dll_exports() -> Vec<(String, BTreeSet<String>)> {
+    const COMMON: &[&str] = &[
+        "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
+        "shell32.dll", "ole32.dll", "oleaut32.dll", "msvcrt.dll", "ucrtbase.dll", "ws2_32.dll",
+    ];
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".to_owned());
+    let mut out = Vec::new();
+    for dll in COMMON {
+        let Ok(data) = std::fs::read(format!("{root}/System32/{dll}")) else {
+            continue;
+        };
+        let Ok(pe) = PeImage::parse(&data) else { continue };
+        if let Some(exports) = pe.report().exports {
+            let set: BTreeSet<String> = exports.symbols.iter().filter_map(|s| s.name.clone()).collect();
+            out.push(((*dll).to_owned(), set));
+        }
+    }
+    out
+}
+
+/// Bind statically recovered import `names` to their exporting DLL and EMIT a
+/// fresh, descriptive import directory into `image` (a `.vmpsimp` section plus
+/// installed directory entries). Returns the new image and the bound
+/// `(module_count, symbol_count)`, or `None` when nothing was recovered, no name
+/// bound to a reference DLL, or emission failed. This is descriptive: for a
+/// fully-virtualized host it names the imports and makes them parser-valid, but
+/// does not rewire the VM call sites. Never used when imports are already bound.
+pub fn emit_static_imports(
+    log: &Log,
+    image: &[u8],
+    names: &[String],
+) -> Option<(Vec<u8>, usize, usize)> {
+    if names.is_empty() {
+        return None;
+    }
+    let exports = system_dll_exports();
+    if exports.is_empty() {
+        log.warn("no reference DLLs available to bind imports; skipping static import emit");
+        return None;
+    }
+    let bound = bind_names(names, &exports);
+    let modules = rebuild_import_table(&bound, 0x1000);
+    if modules.is_empty() {
+        log.info("no recovered name bound to a reference DLL; no import directory emitted");
+        return None;
+    }
+    let image = match clear_security_directory(image) {
+        Ok((bytes, true)) => {
+            log.trace("emit imports", "cleared stale certificate-table directory (image is unsigned)");
+            bytes
+        }
+        Ok((bytes, false)) => bytes,
+        Err(error) => {
+            log.warn(&format!("could not clear security directory: {error}"));
+            return None;
+        }
+    };
+    match emit_bound_import_section(&image, &modules, *b".vmpsimp") {
+        Ok(emitted) => Some((emitted.bytes, emitted.module_count, emitted.symbol_count)),
+        Err(error) => {
+            log.warn(&format!("static import emit failed: {error}"));
+            None
+        }
+    }
 }
 
 #[cfg(test)]

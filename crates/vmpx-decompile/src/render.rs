@@ -88,11 +88,31 @@ fn for_each_return(stmts: &[Stmt], visit: &mut impl FnMut(&[(String, Expr)])) {
 
 fn hex(width: BitWidth, v: u64) -> String {
     if v <= 9 {
-        v.to_string()
-    } else if width == BitWidth::W64 && v > u64::from(u32::MAX) {
+        return v.to_string();
+    }
+    // A small two's-complement negative at this width reads far better signed:
+    // `0xFFFFFFFFFFFFFFFE` is `-2`. Only small magnitudes are converted, so masks
+    // and genuine large unsigned constants keep their hex form. Display-only -- the
+    // IR value is unchanged, so the cross-check is unaffected.
+    let bits = width.bits();
+    let sv = ((v << (64 - bits)) as i64) >> (64 - bits);
+    if sv < 0 && sv >= -0xffff {
+        return format!("-{}", sv.unsigned_abs());
+    }
+    if width == BitWidth::W64 && v > u64::from(u32::MAX) {
         format!("0x{v:x}ULL")
     } else {
         format!("0x{v:x}")
+    }
+}
+
+/// IDA/Hex-Rays-style size prefix for a named absolute data slot.
+fn data_prefix(width: BitWidth) -> &'static str {
+    match width {
+        BitWidth::W8 => "byte",
+        BitWidth::W16 => "word",
+        BitWidth::W32 => "dword",
+        BitWidth::W64 => "qword",
     }
 }
 
@@ -118,11 +138,22 @@ impl Renderer<'_> {
         self.names.get(n).cloned().unwrap_or_else(|| n.to_owned())
     }
 
-    /// A constant, as `IMAGE_BASE` when it is the image base and a hex literal
-    /// otherwise.
+    /// True when `v` looks like an address inside this image: same 4 GiB-aligned
+    /// high half as the image base and at or above it. Gated on a non-zero high
+    /// half (64-bit images based above 4 GiB, e.g. 0x1_4000_0000) so low-based
+    /// images never misread an ordinary small constant as a pointer.
+    fn in_image(&self, v: u64) -> bool {
+        self.image_base >> 32 != 0 && v >= self.image_base && (v >> 32) == (self.image_base >> 32)
+    }
+
+    /// A constant, as `IMAGE_BASE` when it is the image base, `&unk_<addr>` when it
+    /// is an in-image address used as a value (Hex-Rays style), and a hex/decimal
+    /// literal otherwise.
     fn const_str(&self, w: BitWidth, v: u64) -> String {
         if v != 0 && v == self.image_base {
             "IMAGE_BASE".to_owned()
+        } else if self.in_image(v) {
+            format!("&unk_{v:X}")
         } else {
             hex(w, v)
         }
@@ -268,6 +299,14 @@ impl Renderer<'_> {
             }
             return (s, P_TERNARY);
         }
+        // A proven-boolean flag-algebra blob is a comparison: render `zf(x) | (sf(x)
+        // ^ of_sub(x, 0))` as `(i32)x <= 0`. Exact identity of the x86 flag
+        // semantics, display-only -- the IR and its evaluation are untouched.
+        if provably_bool(e)
+            && let Some(cond) = recognize_cond(e)
+        {
+            return (self.cond(&cond), P_TERNARY);
+        }
         match &e.kind {
             ExprKind::Const { value } => (self.const_str(e.width, *value), P_ATOM),
             ExprKind::Register { name } => (self.name(name), P_ATOM),
@@ -286,13 +325,31 @@ impl Renderer<'_> {
             }
             ExprKind::Binary { op, left, right } => self.binary(e, *op, left, right, ring_ok),
             ExprKind::Load { address } => {
+                // An absolute in-image load is a named global: `*(u32*)(0x140c75148)`
+                // reads as `dword_140C75148`, the Hex-Rays form. Display-only.
+                if let ExprKind::Const { value } = address.kind
+                    && self.in_image(value)
+                {
+                    return (format!("{}_{value:X}", data_prefix(e.width)), P_ATOM);
+                }
                 let a = self.rx(address, false).0;
                 (format!("*({} *)({a})", ty(e.width)), P_UN)
             }
             ExprKind::Intrinsic { name, arguments } => {
-                let args: Vec<String> = arguments.iter().map(|a| self.rx(a, false).0).collect();
+                // The lifter passes all four Win64 arg registers to every call, but a
+                // volatile a prior call left clobbered (never set since) is a spurious
+                // argument the callee does not take. Drop trailing clobber/carried args
+                // from a call so its real arity shows (`sub_X(a, b)` not
+                // `sub_X(a, b, clobber_r8(), clobber_r9())`).
+                let mut args: &[Expr] = arguments;
+                if is_call_name(name) {
+                    while args.last().is_some_and(is_clobber_or_carried) {
+                        args = &args[..args.len() - 1];
+                    }
+                }
+                let rendered: Vec<String> = args.iter().map(|a| self.rx(a, false).0).collect();
                 (
-                    format!("{}({})", intrinsic_display(name), args.join(", ")),
+                    format!("{}({})", intrinsic_display(name), rendered.join(", ")),
                     P_ATOM,
                 )
             }
@@ -603,6 +660,40 @@ fn is_const(e: &Expr, v: u64) -> bool {
     matches!(&e.kind, ExprKind::Const { value } if *value == v)
 }
 
+/// A call-like intrinsic (one whose trailing clobber args may be spurious).
+fn is_call_name(name: &str) -> bool {
+    name.starts_with("sub_") || name.starts_with("call") || name.starts_with("tailcall")
+}
+
+/// A no-arg `clobber_*` / `carried_*` intrinsic -- an undefined volatile value.
+fn is_clobber_or_carried(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Intrinsic { name, arguments }
+        if arguments.is_empty() && (name.starts_with("clobber_") || name.starts_with("carried_")))
+}
+
+/// True if `e` contains a side-effecting call intrinsic. Used to tell a dead
+/// bare-call statement (keep) from a dead temp reference (drop).
+fn expr_has_call(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Intrinsic { name, arguments } => {
+            name.starts_with("sub_")
+                || name.starts_with("call")
+                || name.starts_with("trap")
+                || name.starts_with("import_at_")
+                || name.starts_with("tailcall")
+                || arguments.iter().any(expr_has_call)
+        }
+        ExprKind::Unary { value, .. }
+        | ExprKind::Extract { value, .. }
+        | ExprKind::Resize { value, .. } => expr_has_call(value),
+        ExprKind::Binary { left, right, .. } | ExprKind::Concat { high: left, low: right } => {
+            expr_has_call(left) || expr_has_call(right)
+        }
+        ExprKind::Load { address } => expr_has_call(address),
+        ExprKind::Const { .. } | ExprKind::Register { .. } => false,
+    }
+}
+
 /// The `(a, b)` of a subtraction result `a - b`, for matching a flag's compare.
 fn sub_args(r: &Expr) -> Option<(&Expr, &Expr)> {
     if let ExprKind::Binary {
@@ -728,11 +819,17 @@ fn base_cond(c: &Expr) -> Option<Cond> {
 /// return that pair — the exact witness that `sf ^ of` is signed `a < b`.
 fn sf_of_pair<'a>(x: &'a Expr, y: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
     let [r] = intr(x, "sf")? else { return None };
-    let (a, b) = sub_args(r)?;
     let [oa, ob] = intr(y, "of_sub")? else {
         return None;
     };
-    if a == oa && b == ob { Some((a, b)) } else { None }
+    // `sf`'s operand must be `oa - ob`: either `r` is literally that subtraction,
+    // or `r` is a bare value compared against zero (`of_sub(r, 0)`), which the
+    // compiler emits for `x </<= 0` without a syntactic `x - 0`.
+    let matches = match sub_args(r) {
+        Some((a, b)) => a == oa && b == ob,
+        None => r == oa && is_const(ob, 0),
+    };
+    if matches { Some((oa, ob)) } else { None }
 }
 
 /// `lt` is a strict comparison (`cf`→unsigned `<`, `sf^of`→signed `<`) and
@@ -750,8 +847,12 @@ fn or_with_equal(lt: &Expr, zf_part: &Expr) -> Option<Cond> {
     let [r] = intr(zf_part, "zf")? else {
         return None;
     };
-    let (za, zb) = sub_args(r)?;
-    if &a == za && &b == zb {
+    // `zf`'s operand is the same comparison's `a - b`, or the bare `a` when `b == 0`.
+    let ok = match sub_args(r) {
+        Some((za, zb)) => &a == za && &b == zb,
+        None => &a == r && is_const(&b, 0),
+    };
+    if ok {
         Some(Cond::Cmp { op: le, a, b })
     } else {
         None
@@ -837,14 +938,36 @@ impl Ctx<'_> {
     fn stmt(&mut self, s: &Stmt, depth: usize, ret_w: Option<BitWidth>) {
         match s {
             Stmt::Assign(v, e) => {
-                let name = self.r.name(v);
-                let t = self.lexpr(e);
-                self.line(depth, &format!("{name} = {t};"));
+                if v == crate::opt::VOID_TARGET {
+                    // A dead result whose RHS is a side-effecting call prints bare
+                    // (`f();`). But once CSE hoists that call into a temp, its effect
+                    // lives at the temp's definition and this is a dead duplicate
+                    // (`t2;`) -- emit nothing.
+                    if expr_has_call(e) && self.r.temps.get(e).is_none() {
+                        let t = self.lexpr(e);
+                        self.line(depth, &format!("{t};"));
+                    }
+                } else {
+                    let t = self.lexpr(e);
+                    let name = self.r.name(v);
+                    self.line(depth, &format!("{name} = {t};"));
+                }
             }
             Stmt::Store(st) => {
-                let a = self.r.rx(&st.address, false).0;
                 let v = self.lexpr(&st.value);
-                self.line(depth, &format!("*({} *)({a}) = {v};", ty(st.value.width)));
+                // An absolute in-image store names the global directly, matching the
+                // load side: `*(u64*)(0x142125148) = x` reads as `qword_142125148 = x`.
+                if let ExprKind::Const { value } = st.address.kind
+                    && self.r.in_image(value)
+                {
+                    self.line(
+                        depth,
+                        &format!("{}_{value:X} = {v};", data_prefix(st.value.width)),
+                    );
+                } else {
+                    let a = self.r.rx(&st.address, false).0;
+                    self.line(depth, &format!("*({} *)({a}) = {v};", ty(st.value.width)));
+                }
             }
             Stmt::If { cond, then, els } => {
                 let c = self.lcond(cond);

@@ -17,6 +17,13 @@ The VMP Editor (`vmpx-studio`) is a native desktop workbench (egui) with a
 Ghidra-style layout, plus a headless MCP stdio server. Both front-ends drive one
 shared engine, so a human and an agent get exactly the same operations.
 
+> **Static except one step.** Loading, decompressing, editing, repacking,
+> checkpoint detection, and the CRC forge are all static. The *only* non-static
+> step is a one-time **CRC-profile capture** (a native pre-CRC snapshot), needed
+> once per target to learn the loader's read order — see
+> [Trace capture](#trace-capture-requires-one-native-execution). Everything after
+> it is static.
+
 <p align="center">
   <img src="docs/assets/vmp-editor.png" alt="VMP Editor: streams tree, protected disassembly, recovered C, and the graft panel on a VMProtect-packed target" width="100%">
 </p>

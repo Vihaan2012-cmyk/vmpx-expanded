@@ -792,6 +792,17 @@ fn load_observed_image_loads(o: &Options, pe: &PeImage) {
 
 fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     let pe = PeImage::parse(bytes).context("not a supported PE")?;
+    // Static symbol labels: entry role (DriverEntry/WinMain/…), import thunks ->
+    // the API they forward to, exports, TLS. Applied to every function's text so
+    // headers and call sites read as names, not addresses.
+    let symbols = crate::symbols::build(&pe);
+    if !symbols.is_empty() {
+        eprintln!("// labels: {} symbol(s) resolved (entry/imports/exports/tls)", symbols.len());
+    }
+    // The decompiler's own symbol table names IAT-slot calls (`*(u64*)(slot)` ->
+    // `module!API`) and export tail-calls during rendering. The --native sweep
+    // never populated it; do so, so API calls read by name like the VM path.
+    let dsyms = image_symbols(&pe);
     // Dynamic-assist for aliasing: if a `.loadobs` sidecar exists (from
     // `load_observe`), install the VAs of loads a detonation saw always reading
     // image memory, so they resolve instead of degrading to unmodeled_aliased_load.
@@ -865,6 +876,30 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
     // Explicit RVAs or --all take precedence over the export scan: decompile
     // those native functions (e.g. the mutated natives that `auto` relocates).
     let selected: Vec<u32> = if sweep.is_empty() { o.rvas.clone() } else { sweep };
+    // Arity pre-pass: emit `<callee-va-hex> <arity>` per function, for the call-arg
+    // trimming to consume via VMPX_ARITY_MAP. Recovers only the CFG (no decompile),
+    // so it is a fraction of the full-sweep cost.
+    if std::env::var_os("VMPX_EMIT_ARITY").is_some() {
+        use rayon::prelude::*;
+        use std::io::Write as _;
+        let base = pe.report().optional.image_base.0;
+        let lines: Vec<String> = selected
+            .par_iter()
+            .filter_map(|&rva| {
+                let cfg = recover_native_cfg_pe_with(&pe, Rva(rva), CfgOptions::PROVEN).ok()?;
+                Some(format!(
+                    "{:x} {}\n",
+                    base + u64::from(rva),
+                    vmpx_decompile::native::arg_arity(&cfg)
+                ))
+            })
+            .collect();
+        let mut out = std::io::stdout().lock();
+        for l in &lines {
+            let _ = out.write_all(l.as_bytes());
+        }
+        return Ok(());
+    }
     if !selected.is_empty() {
         // Render one function to a self-contained text block. Recovery is
         // independent per function, so a whole-binary `--all` sweep (tens of
@@ -875,7 +910,7 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
             // A single pathological function must not crash the whole batch:
             // catch panics (an alloc-abort is still fatal, which is why the extent
             // guard above drops the absurd ranges first).
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut out = String::new();
             let name = format!("native_{rva:x}");
             let _ = writeln!(out, "// ==== {name} [{rva:#x}]");
@@ -927,7 +962,7 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
             }
             let _t1 = std::time::Instant::now();
             let res = vmpx_decompile::native::lower(&cfg, &name)
-                .and_then(|f| vmpx_decompile::decompile(&f));
+                .and_then(|f| vmpx_decompile::decompile_with(&f, &dsyms));
             if _tm {
                 eprintln!("[stage {rva:#x}] cfg={}ms decomp={}ms", _t_cfg.as_millis(), _t1.elapsed().as_millis());
             }
@@ -946,7 +981,8 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
             }
             out
             }))
-            .unwrap_or_else(|_| format!("// ==== native_{rva:x} [{rva:#x}]\n// native_{rva:x}: recovery panicked (skipped)\n\n"))
+            .unwrap_or_else(|_| format!("// ==== native_{rva:x} [{rva:#x}]\n// native_{rva:x}: recovery panicked (skipped)\n\n"));
+            symbols.relabel(&rendered)
         };
         use std::io::Write as _;
         let mut stdout = std::io::stdout().lock();

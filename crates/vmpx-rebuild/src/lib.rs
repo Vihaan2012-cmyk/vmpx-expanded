@@ -3,12 +3,12 @@ mod import_reconstruct;
 mod import_table;
 mod layout;
 mod reintegrate;
+mod static_imports_emit;
 mod unpacked;
 
 pub use import_reconstruct::{
-    CleanImportDirectory, ProvenImport, ProvenImportSet, ProvenModule, SlotBinding, SymbolRef,
-    UnresolvedReason, UnresolvedSlot, bindings_from_modules, plan_proven_imports,
-    proven_native_imports, reconstruct_clean_imports, reduce_to_proven_imports,
+    ProvenImport, ProvenImportSet, ProvenModule, SlotBinding, SymbolRef, UnresolvedReason,
+    UnresolvedSlot, bindings_from_modules, plan_proven_imports, reduce_to_proven_imports,
 };
 pub use import_table::{
     ImportModuleSpec, ImportReconstructionPlan, ImportSlotRemap, ImportTableError, ImportTarget,
@@ -24,6 +24,7 @@ pub use reintegrate::{
     ReintegrationReport, ReintegrationRequest, redirect_vm_stub, reintegrate,
     retarget_direct_branch, retarget_rip_relative, set_tls_callback,
 };
+pub use static_imports_emit::{EmitImportsError, EmittedImportTable, emit_bound_import_section};
 
 pub use unpacked::{
     DumpedRegion, ResolvedSlot, UnpackedError, UnpackedInput, UnpackedReport, rebuild_unpacked,
@@ -363,6 +364,79 @@ pub fn set_entry_point(input: &[u8], entry_point: Rva) -> Result<Vec<u8>, Rebuil
         ));
     }
     Ok(output)
+}
+
+/// Clears the certificate-table (security) data-directory entry, leaving the
+/// image unsigned.
+///
+/// An unpacked or otherwise rewritten PE's Authenticode signature is already
+/// void; a present entry then only blocks further edits -- [`append_section`]
+/// refuses it, because the certificate is addressed by a raw file offset that a
+/// newly appended section would disturb. This zeroes the entry's address and
+/// size so the stale reference is gone. The certificate bytes themselves are
+/// left in place (they are an unrelocatable file-offset overlay); nothing else
+/// moves.
+///
+/// Returns the new bytes and whether a present entry was cleared (`false` means
+/// none was present and the bytes are an unchanged copy).
+///
+/// # Errors
+///
+/// Rejects malformed input, arithmetic/allocation failure, and any output whose
+/// security directory survives the clearing reparse.
+pub fn clear_security_directory(input: &[u8]) -> Result<(Vec<u8>, bool), RebuildError> {
+    let pe = PeImage::parse(input).map_err(|source| RebuildError::Pe {
+        stage: "input",
+        source,
+    })?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(input.len())
+        .map_err(|_| RebuildError::Allocation {
+            requested: input.len(),
+        })?;
+    output.extend_from_slice(input);
+    if pe.directory(IMAGE_DIRECTORY_ENTRY_SECURITY).is_none() {
+        return Ok((output, false));
+    }
+
+    let directory_base: u64 = match pe.optional.kind {
+        PeKind::Pe32 => 96,
+        PeKind::Pe32Plus => 112,
+    };
+    let index = u64::try_from(IMAGE_DIRECTORY_ENTRY_SECURITY).map_err(|_| RebuildError::Overflow {
+        what: "security directory index",
+    })?;
+    let relative = index
+        .checked_mul(8)
+        .and_then(|offset| directory_base.checked_add(offset))
+        .ok_or(RebuildError::Overflow {
+            what: "security directory offset",
+        })?;
+    let optional_offset = add_offset(
+        add_offset(pe.nt_headers_offset, 4, "COFF header offset")?,
+        COFF_HEADER_SIZE,
+        "optional-header offset",
+    )?;
+    let entry = add_offset(optional_offset, relative, "security directory entry offset")?;
+    write_u32(&mut output, entry, 0, "security directory RVA")?;
+    write_u32(
+        &mut output,
+        add_offset(entry, 4, "security directory size offset")?,
+        0,
+        "security directory size",
+    )?;
+
+    let reparsed = PeImage::parse(&output).map_err(|source| RebuildError::Pe {
+        stage: "output",
+        source,
+    })?;
+    if reparsed.directory(IMAGE_DIRECTORY_ENTRY_SECURITY).is_some() {
+        return Err(RebuildError::OutputInvariant(
+            "security directory survived clearing".to_owned(),
+        ));
+    }
+    Ok((output, true))
 }
 
 /// Appends one file-backed section to a PE32+ image without moving any existing
@@ -1004,6 +1078,47 @@ mod tests {
                 size: 8
             }
         ));
+    }
+
+    #[test]
+    fn clears_a_present_security_directory_and_then_allows_append() {
+        let mut input = minimal_pe(0x200);
+        input.resize(0x408, 0);
+        input[0x400..0x408].copy_from_slice(b"WIN_CERT");
+        put_u32(&mut input, OPTIONAL_OFFSET + 108, 16);
+        let security_entry = OPTIONAL_OFFSET + 112 + IMAGE_DIRECTORY_ENTRY_SECURITY * 8;
+        put_u32(&mut input, security_entry, 0x400);
+        put_u32(&mut input, security_entry + 4, 8);
+        assert!(
+            PeImage::parse(&input)
+                .expect("input PE")
+                .directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
+                .is_some()
+        );
+
+        let (cleared, was_present) = clear_security_directory(&input).expect("clear security");
+        assert!(was_present);
+        assert!(
+            PeImage::parse(&cleared)
+                .expect("reparse cleared image")
+                .directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
+                .is_none()
+        );
+        // Append was refused before; it must now succeed.
+        append_section(
+            &cleared,
+            AppendSection {
+                name: *b".vmpx\0\0\0",
+                data: &[0xC3],
+                characteristics: 0x6000_0020,
+            },
+        )
+        .expect("append after clearing the signature");
+
+        // No entry present -> unchanged copy, reported as not cleared.
+        let (again, still) = clear_security_directory(&cleared).expect("clear idempotent");
+        assert!(!still);
+        assert_eq!(again, cleared);
     }
 
     #[test]

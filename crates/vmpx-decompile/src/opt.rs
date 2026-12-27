@@ -8,6 +8,11 @@ use vmpx_vm::{BinaryOp, BitWidth, Expr, ExprKind, ResizeOp};
 use crate::ir::{Block, Cond, Func, NodeId, Store, Term};
 use crate::xu::{as_trunc, cleanup, is_leaf, rewrite, trunc_to};
 
+/// Assignment target used for a side-effecting call whose result is unused: the
+/// renderer prints the RHS as a bare statement (`f(args);`) rather than a dead
+/// `x = f(args);`. The `\u{1}` prefix never collides with a real register name.
+pub const VOID_TARGET: &str = "\u{1}void";
+
 /// Every expression slot of a block, mutably.
 fn for_each_expr_mut(b: &mut Block, f: &mut dyn FnMut(&mut Expr)) {
     for (_, e) in &mut b.assigns {
@@ -169,6 +174,94 @@ fn has_unstructured(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// Reads `rhs` of a value and records those not already killed on this path.
+fn exposed_reads(e: &Expr, exposed: &mut BTreeSet<String>, killed: &BTreeSet<String>) {
+    let mut regs = BTreeSet::new();
+    regs_of(e, &mut regs);
+    for r in regs {
+        if !killed.contains(&r) {
+            exposed.insert(r);
+        }
+    }
+}
+
+fn cond_exposed(c: &Cond, exposed: &mut BTreeSet<String>, killed: &BTreeSet<String>) {
+    for e in c.exprs() {
+        exposed_reads(e, exposed, killed);
+    }
+}
+
+/// Collect "upward-exposed" uses of `stmts`: variables read on some path *before*
+/// being written on that same path. `killed` tracks what is definitely written
+/// (so later reads of it are satisfied internally) as the walk proceeds.
+fn collect_upward_exposed(
+    stmts: &[Stmt],
+    exposed: &mut BTreeSet<String>,
+    killed: &mut BTreeSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Assign(target, rhs) => {
+                exposed_reads(rhs, exposed, killed);
+                killed.insert(target.clone());
+            }
+            Stmt::Store(st) => {
+                exposed_reads(&st.address, exposed, killed);
+                exposed_reads(&st.value, exposed, killed);
+            }
+            Stmt::Return(v) => {
+                for (_, e) in v {
+                    exposed_reads(e, exposed, killed);
+                }
+                return; // nothing after a return is reachable on this path
+            }
+            Stmt::If { cond, then, els } => {
+                cond_exposed(cond, exposed, killed);
+                // Each arm starts from the same kill set; a variable is killed after
+                // the `if` only if BOTH arms kill it, while a read exposed in either
+                // arm (before that arm kills it) is exposed for the whole construct.
+                let mut k_then = killed.clone();
+                collect_upward_exposed(then, exposed, &mut k_then);
+                let mut k_els = killed.clone();
+                collect_upward_exposed(els, exposed, &mut k_els);
+                *killed = k_then.intersection(&k_els).cloned().collect();
+            }
+            // A loop may iterate zero times (while/loop) or re-enter, so it kills
+            // nothing for the outer path. Its interior reads are exposed unless this
+            // path already killed them. (do-while runs >=1 but is treated uniformly
+            // for soundness -- over-approximating exposure is always safe.)
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                cond_exposed(cond, exposed, killed);
+                for v in upward_exposed(body) {
+                    if !killed.contains(&v) {
+                        exposed.insert(v);
+                    }
+                }
+            }
+            Stmt::Loop(body) => {
+                for v in upward_exposed(body) {
+                    if !killed.contains(&v) {
+                        exposed.insert(v);
+                    }
+                }
+            }
+            Stmt::IfGoto { cond, .. } => cond_exposed(cond, exposed, killed),
+            Stmt::Goto(_) | Stmt::Label(_) | Stmt::Break | Stmt::Continue | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// Variables `stmts` reads before writing on some path through it. A definition
+/// that reaches `stmts` is needed by it only if the variable is upward-exposed
+/// here -- so a loop that overwrites a register before reading it does not keep a
+/// prior (e.g. `clobber_*`) definition of that register alive.
+fn upward_exposed(stmts: &[Stmt]) -> BTreeSet<String> {
+    let mut exposed = BTreeSet::new();
+    let mut killed = BTreeSet::new();
+    collect_upward_exposed(stmts, &mut exposed, &mut killed);
+    exposed
+}
+
 /// Backward dead-store elimination over a straight-line / if-else / loop body.
 /// `live_out` is the set live immediately after `stmts`; returns the live-in set.
 /// Assignments whose target is not live at their program point are dropped (their
@@ -186,8 +279,12 @@ fn dse_seq(stmts: &mut Vec<Stmt>, live_out: &BTreeSet<String>) -> BTreeSet<Strin
                     live.remove(target);
                     regs_of(rhs, &mut live);
                 } else if expr_has_side_effect(rhs) {
-                    // Result unused, but the RHS is a call/trap: keep it and make its
-                    // arguments live (never drop a side effect).
+                    // Result unused, but the RHS is a call/trap: keep the effect and
+                    // make its arguments live. Void the dead target so the renderer
+                    // prints `f(args);` instead of `dead = f(args);`.
+                    if target != VOID_TARGET {
+                        *target = VOID_TARGET.to_owned();
+                    }
                     regs_of(rhs, &mut live);
                 } else {
                     // Dead store: mark for removal by blanking to a no-op comment,
@@ -206,22 +303,20 @@ fn dse_seq(stmts: &mut Vec<Stmt>, live_out: &BTreeSet<String>) -> BTreeSet<Strin
                 cond_reads(cond, &mut lt);
                 live = lt;
             }
+            // A loop contributes its upward-exposed uses (reads before writes), not
+            // every read: a register the body overwrites before reading does not keep
+            // a prior definition alive. `live` already holds the loop's live-out, so
+            // a value that survives zero trips (while/loop) stays live through it.
             Stmt::Loop(body) => {
-                let mut r = BTreeSet::new();
-                stmt_reads(body, &mut r);
-                live.extend(r);
+                live.extend(upward_exposed(body));
             }
             Stmt::While { cond, body } => {
-                let mut r = BTreeSet::new();
-                stmt_reads(body, &mut r);
-                cond_reads(cond, &mut r);
-                live.extend(r);
+                live.extend(upward_exposed(body));
+                cond_reads(cond, &mut live);
             }
             Stmt::DoWhile { body, cond } => {
-                let mut r = BTreeSet::new();
-                stmt_reads(body, &mut r);
-                cond_reads(cond, &mut r);
-                live.extend(r);
+                live.extend(upward_exposed(body));
+                cond_reads(cond, &mut live);
             }
             Stmt::Return(v) => {
                 // A return exits: nothing after it is live, only its own reads.
@@ -248,6 +343,241 @@ pub fn dead_store_elim(stmts: &mut Vec<Stmt>) {
         return;
     }
     dse_seq(stmts, &BTreeSet::new());
+}
+
+/// Forward copy-propagation of pure register/parameter copies. After `X = Y`
+/// (Y a plain register read), later reads of X are rewritten to Y until X or Y
+/// is reassigned -- so call arguments, stores and returns name the original
+/// value and the copy itself becomes a dead store for [`dead_store_elim`]. This
+/// is what turns register-transfer output (`r8 = a2; f(r8)`) into source-like
+/// calls (`f(a2)`). Conservative: joins keep only copies that agree on every arm,
+/// loops clear the map, unstructured bodies are skipped. Every rewrite is replayed
+/// by the decompiler's input cross-check, so an unsound step fails closed.
+pub fn copy_propagate(stmts: &mut [Stmt]) {
+    if has_unstructured(stmts) {
+        return;
+    }
+    cp_seq(stmts, &mut BTreeMap::new());
+}
+
+fn is_clobber_intrinsic(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Intrinsic { name, arguments }
+        if arguments.is_empty() && (name.starts_with("clobber_") || name.starts_with("carried_")))
+}
+
+/// Rewrite every call in `e` to drop trailing arguments that are clobber-valued:
+/// a direct `clobber_*`/`carried_*` intrinsic, or a register currently holding one.
+fn trim_call_args(e: &Expr, clob: &BTreeSet<String>) -> Expr {
+    crate::xu::rewrite(e, &mut |n| {
+        if let ExprKind::Intrinsic { name, arguments } = &n.kind
+            && (name.starts_with("sub_")
+                || name.starts_with("call")
+                || name.starts_with("tailcall"))
+        {
+            let mut args = arguments.clone();
+            while args.last().is_some_and(|a| {
+                is_clobber_intrinsic(a)
+                    || matches!(&a.kind, ExprKind::Register { name } if clob.contains(name))
+            }) {
+                args.pop();
+            }
+            if args.len() != arguments.len() {
+                return Some(Expr::intrinsic(n.width, name.clone(), args));
+            }
+        }
+        None
+    })
+}
+
+fn trim_seq(stmts: &mut [Stmt], clob: &mut BTreeSet<String>) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::Assign(target, rhs) => {
+                *rhs = trim_call_args(rhs, clob);
+                if is_clobber_intrinsic(rhs) {
+                    clob.insert(target.clone());
+                } else {
+                    clob.remove(target);
+                }
+            }
+            Stmt::Store(st) => {
+                st.address = trim_call_args(&st.address, clob);
+                st.value = trim_call_args(&st.value, clob);
+            }
+            Stmt::Return(v) => {
+                for (_, e) in v.iter_mut() {
+                    *e = trim_call_args(e, clob);
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                *cond = cond.map_exprs(&mut |e| trim_call_args(e, clob));
+                let mut c1 = clob.clone();
+                trim_seq(then, &mut c1);
+                let mut c2 = clob.clone();
+                trim_seq(els, &mut c2);
+                *clob = c1.intersection(&c2).cloned().collect();
+            }
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                *cond = cond.map_exprs(&mut |e| trim_call_args(e, clob));
+                let mut c = clob.clone();
+                trim_seq(body, &mut c);
+                clob.clear(); // a loop can re-enter with other state
+            }
+            Stmt::Loop(body) => {
+                let mut c = clob.clone();
+                trim_seq(body, &mut c);
+                clob.clear();
+            }
+            Stmt::IfGoto { cond, .. } => {
+                *cond = cond.map_exprs(&mut |e| trim_call_args(e, clob));
+                clob.clear();
+            }
+            Stmt::Goto(_) | Stmt::Label(_) => clob.clear(),
+            Stmt::Break | Stmt::Continue | Stmt::Comment(_) => {}
+        }
+    }
+}
+
+/// Drop trailing clobber-valued arguments from calls: the lifter passes all four
+/// Win64 arg registers, but a volatile a prior call left clobbered (a register
+/// holding `clobber_*`, never set since) is a spurious argument the callee does not
+/// take. Trimming recovers each call's real arity and lets the clobbers die under
+/// DSE. A function with calls is not evaluable by the cross-check, so this only
+/// changes already-unverified output and never a verified return/store trace.
+pub fn trim_clobber_call_args(stmts: &mut Vec<Stmt>) {
+    if has_unstructured(stmts) {
+        return;
+    }
+    let mut clob = BTreeSet::new();
+    trim_seq(stmts, &mut clob);
+}
+
+/// Invert `if (c) {} else {S}` to `if (!c) {S}` and drop `if (c) {}` entirely.
+/// A later pass (DSE, copy-prop, frame recovery) can empty an arm after the
+/// structurer already ran its own inversion, so this cleans up what's left.
+pub fn invert_empty_arms(stmts: &mut Vec<Stmt>) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If { cond, then, els } => {
+                invert_empty_arms(then);
+                invert_empty_arms(els);
+                if then.is_empty() && !els.is_empty() {
+                    *cond = cond.negate();
+                    std::mem::swap(then, els);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Loop(body) => {
+                invert_empty_arms(body);
+            }
+            _ => {}
+        }
+    }
+    // Drop a now-empty `if (c) {}` (both arms empty) -- a pure dead conditional.
+    stmts.retain(|s| !matches!(s, Stmt::If { then, els, .. } if then.is_empty() && els.is_empty()));
+}
+
+fn cp_apply(e: &Expr, copies: &BTreeMap<String, Expr>) -> Expr {
+    if copies.is_empty() {
+        return e.clone();
+    }
+    e.substitute(copies).unwrap_or_else(|_| e.clone())
+}
+
+/// Drop every copy that defines `var` or whose source reads `var` (now stale).
+fn cp_kill(copies: &mut BTreeMap<String, Expr>, var: &str) {
+    copies.remove(var);
+    copies.retain(|_, src| {
+        let mut regs = BTreeSet::new();
+        regs_of(src, &mut regs);
+        !regs.contains(var)
+    });
+}
+
+/// All variables assigned anywhere in `stmts` (recursively through nests).
+fn collect_assigned(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign(t, _) => {
+                out.insert(t.clone());
+            }
+            Stmt::If { then, els, .. } => {
+                collect_assigned(then, out);
+                collect_assigned(els, out);
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Loop(body) => {
+                collect_assigned(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep only the copies stable across a region that assigns `written`: the target
+/// is not written, and no register the source reads is written.
+fn retain_invariant(copies: &mut BTreeMap<String, Expr>, written: &BTreeSet<String>) {
+    copies.retain(|tgt, src| {
+        if written.contains(tgt) {
+            return false;
+        }
+        let mut regs = BTreeSet::new();
+        regs_of(src, &mut regs);
+        regs.iter().all(|r| !written.contains(r))
+    });
+}
+
+fn cp_seq(stmts: &mut [Stmt], copies: &mut BTreeMap<String, Expr>) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::Assign(target, rhs) => {
+                *rhs = cp_apply(rhs, copies);
+                cp_kill(copies, target);
+                if let ExprKind::Register { name } = &rhs.kind
+                    && name != target
+                {
+                    copies.insert(target.clone(), rhs.clone());
+                }
+            }
+            Stmt::Store(st) => {
+                st.address = cp_apply(&st.address, copies);
+                st.value = cp_apply(&st.value, copies);
+            }
+            Stmt::Return(v) => {
+                for (_, e) in v.iter_mut() {
+                    *e = cp_apply(e, copies);
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                *cond = cond.map_exprs(&mut |e| cp_apply(e, copies));
+                let mut c1 = copies.clone();
+                cp_seq(then, &mut c1);
+                let mut c2 = copies.clone();
+                cp_seq(els, &mut c2);
+                copies.retain(|k, v| c1.get(k) == Some(v) && c2.get(k) == Some(v));
+            }
+            // A copy `x = y` is stable across a loop when neither side is written
+            // inside it: propagate those into the loop AND keep them afterwards (the
+            // loop cannot have changed them), so a `rsi = a0` setup before a loop is
+            // substituted throughout instead of surviving as register-shuffle noise.
+            // Any copy the loop does mutate is dropped (its value is not stable).
+            Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+                let mut written = BTreeSet::new();
+                collect_assigned(body, &mut written);
+                retain_invariant(copies, &written);
+                *cond = cond.map_exprs(&mut |e| cp_apply(e, copies));
+                cp_seq(body, &mut copies.clone());
+            }
+            Stmt::Loop(body) => {
+                let mut written = BTreeSet::new();
+                collect_assigned(body, &mut written);
+                retain_invariant(copies, &written);
+                cp_seq(body, &mut copies.clone());
+            }
+            Stmt::IfGoto { .. } | Stmt::Goto(_) | Stmt::Label(_) => {
+                copies.clear();
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Comment(_) => {}
+        }
+    }
 }
 
 /// Live-in variable sets per block, with assignments dead at their block's exit
@@ -1016,6 +1346,66 @@ mod dce_side_effect_tests {
             "kept assign is the call"
         );
         assert!(live_in.contains("rcx"), "the call's argument stays live-in");
+    }
+
+    fn clobber(r: &str) -> Expr {
+        Expr::intrinsic(BitWidth::W64, format!("clobber_{r}"), vec![])
+    }
+    fn dowhile(body: Vec<Stmt>) -> Stmt {
+        Stmt::DoWhile {
+            body,
+            cond: Cond::Cmp {
+                op: crate::ir::Cmp::Ne,
+                a: reg("rbp"),
+                b: Expr::constant(BitWidth::W64, 0),
+            },
+        }
+    }
+
+    /// A pure `clobber_*` before a loop that OVERWRITES the register before reading
+    /// it is dead and must be removed -- the upward-exposed-use liveness is what lets
+    /// the old "loop reads everything" barrier stop keeping it alive.
+    #[test]
+    fn dse_drops_a_clobber_the_loop_overwrites_before_reading() {
+        let mut stmts = vec![
+            // r8 = clobber_r8();     <- dead: the loop writes r8 before reading it
+            Stmt::Assign("r8".to_owned(), clobber("r8")),
+            dowhile(vec![
+                Stmt::Assign("r8".to_owned(), Expr::constant(BitWidth::W64, 1)),
+                Stmt::Store(crate::ir::Store {
+                    address: reg("rbp"),
+                    value: reg("r8"),
+                }),
+            ]),
+            Stmt::Return(vec![]),
+        ];
+        dead_store_elim(&mut stmts);
+        assert!(
+            !matches!(stmts.first(), Some(Stmt::Assign(t, _)) if t == "r8"),
+            "dead pre-loop clobber must be removed"
+        );
+    }
+
+    /// The mirror: a `clobber_*` the loop READS before writing is live and kept.
+    #[test]
+    fn dse_keeps_a_clobber_the_loop_reads_before_writing() {
+        let mut stmts = vec![
+            Stmt::Assign("r8".to_owned(), clobber("r8")),
+            dowhile(vec![
+                // reads r8 first, THEN redefines it -> r8 is upward-exposed -> live
+                Stmt::Store(crate::ir::Store {
+                    address: reg("rbp"),
+                    value: reg("r8"),
+                }),
+                Stmt::Assign("r8".to_owned(), Expr::constant(BitWidth::W64, 1)),
+            ]),
+            Stmt::Return(vec![]),
+        ];
+        dead_store_elim(&mut stmts);
+        assert!(
+            matches!(stmts.first(), Some(Stmt::Assign(t, _)) if t == "r8"),
+            "a clobber read on the loop's first iteration stays live"
+        );
     }
 
     /// A genuinely dead pure assignment is still removed (no over-retention).

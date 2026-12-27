@@ -2286,17 +2286,6 @@ fn translate_fp_simd(
             let (pre, sp) = ctx.xsrc_ptr(fx, inst, 1, "_s");
             format!("{{ {pre}const Xmm*_sp={sp}; Xmm*_d={dst}; uint32_t _a=_d->w[2],_b=_d->w[3]; _d->w[0]=_a; _d->w[1]=_sp->w[2]; _d->w[2]=_b; _d->w[3]=_sp->w[3]; }}", dst = Ctx::xdst_ptr(inst, 0))
         }
-        // ---- packed 16-bit shifts ----
-        "psllw" | "psrlw" | "psraw" => {
-            let i = xi(0);
-            let cnt = if inst.op_kind(1) == OpKind::Immediate8 { format!("{}", inst.immediate(1) & 0xff) } else { ctx.xq(fx, inst, 1, 0) };
-            let loop_body = match m {
-                "psllw" => format!("xmm[{i}].h[_j]=_c<16?(uint16_t)(xmm[{i}].h[_j]<<_c):0;"),
-                "psrlw" => format!("xmm[{i}].h[_j]=_c<16?(uint16_t)(xmm[{i}].h[_j]>>_c):0;"),
-                _ => format!("{{int _sh=_c<16?(int)_c:15; xmm[{i}].h[_j]=(uint16_t)((int16_t)xmm[{i}].h[_j]>>_sh);}}"),
-            };
-            format!("{{ uint64_t _c={cnt}; for(int _j=0;_j<8;_j++) {loop_body} }}")
-        }
         // ---- string ops ----
         "stosb" | "stosw" | "stosd" | "stosq" => {
             let wsz = match m { "stosb" => 1, "stosw" => 2, "stosd" => 4, _ => 8 };
