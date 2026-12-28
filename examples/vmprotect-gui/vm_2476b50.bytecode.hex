@@ -1,0 +1,15 @@
+# VMProtect 3.12 (Ultimate) GUI self-VM — virtual bytecode for function @ RVA 0x2476b50
+# The encrypted VM program VIP (r10) walks: VA 0x143306e59 .. 0x143306eec (147 bytes).
+# ImageBase 0x140000000, so RVA 0x3306e59 in VMProtect.exe.mapped.bin (file offset == RVA).
+# Opaque to any disassembler; the follower decrypts + interprets it per the rolling key (r11).
+
+fa ce 72 af d0 72 2d cd ae 5f cb ff a0 0e d2 72
+7b e4 e6 26 96 b6 42 95 c9 b2 37 96 84 73 97 90
+8f 96 20 d3 97 20 8f 58 9c f0 d3 bf 3b 7a f3 59
+07 80 5e b8 89 2c 56 20 54 bb 9c f3 29 dd da d7
+ce 7b 4f f3 1b e4 30 ac 79 9a 1d 46 4d e5 a8 2f
+fc 30 b6 f4 e2 c0 83 f5 de be 2d 9b 45 c7 eb eb
+a6 a3 ba 9c f3 db 0a 8a 19 58 1d 65 9c 2b df f7
+be 74 22 5d 32 2b b6 07 05 4e fc d6 b7 f8 a0 19
+8b 94 ba 9c f3 d9 1a 2e 5e a0 54 4e 00 45 42 70
+b1 c6 a6

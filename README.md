@@ -156,6 +156,28 @@ Strings come back on two levels, both without running the host:
 > reverser is only for targets that turned on VMProtect's own string protection —
 > the protector's binaries don't string-encrypt themselves.
 
+## Import recovery
+
+Imports come back on two levels, both static — no emulator, no native run:
+
+- **Rebuild the IAT (automatic).** VMProtect encrypts the import directory; the
+  static unpacker reconstructs and rebinds the import table straight from the
+  encrypted `.idata` (proven on `win.xpl`: a 614-entry table). The names come out
+  of the image — there are no bound imports to observe at runtime.
+- **Custom static thunk recovery (for protected imports).** With import protection
+  on, VMProtect replaces each `call [import]` with a `call <stub>` that hides the
+  target behind a *computed-`ret`* dispatch (`add [rsp], N ; ret` — a non-linear
+  jump no linear disassembler follows). Our resolver follows the stub through its
+  unconditional `jmp`s, resolves the `ret` target **symbolically**, and binds the
+  original import name *only when it proves the stub behaves exactly as*
+  `call [import]`: the `ret` target is a load of a real IAT slot, arguments and
+  callee-saved registers are preserved, and the stack is left as a direct call
+  would. Anything it can't prove stays `unresolved` with its reason.
+
+> Same stance as the rest of the tool: the thunk resolver is proof-gated. A stub
+> becomes a named import only when it is *provably* equivalent to one — the hard
+> cases fail closed rather than mislabel.
+
 ## Example — a function from VMProtect's own GUI VM
 
 `VMProtect.exe` (the [VMProtect demo](https://vmpsoft.com/vmprotect) itself) is
@@ -202,6 +224,10 @@ void vm_2476b50(uint32_t r8, uint64_t r9, uint64_t r11, uint64_t rbx, uint64_t *
 }
 ```
 
+Full artifacts — [encrypted bytecode](examples/vmprotect-gui/vm_2476b50.bytecode.hex) ·
+[recovered C](examples/vmprotect-gui/vm_2476b50.recovered.c) ·
+[recovered pseudocode](examples/vmprotect-gui/vm_2476b50.pseudo.c)
+
 The follower stops *honestly* at the one transfer that genuinely needs caller
 state (an indirect branch via `rax`), never guessing a value to push through. The
 whole GUI engine devirts the same way — **29 functions, 18,321 virtual instructions,
@@ -220,6 +246,12 @@ vmpx has two recovery engines, selectable per run (proven is the default):
 The follower only ever turns a *failure* into a success: enable it with
 `--engine experimental` (menu) or `VMPX_FOLLOWER_BOOTSTRAP=1`, and the proven path
 is byte-identical when it is off.
+
+Either engine feeds the **translator** — the per-op VM→x86/C lowerer
+(`decompile --translate`) that rewrites each recovered virtual instruction as
+native code and emits it as C (the step that produced the example above). It is
+the pure *translation* stance: a faithful per-virtual-op machine, with no guessing
+at high-level intent.
 
 Execution modes are global (accepted on any subcommand):
 
