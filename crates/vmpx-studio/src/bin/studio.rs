@@ -9,30 +9,34 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui::{self, Color32, RichText, ScrollArea};
-use iced_x86::InstructionInfoFactory;
+use iced_x86::{Decoder, DecoderOptions, FlowControl, InstructionInfoFactory};
 use vmpx_disasm::decode_one;
 use vmpx_pe::{PeImage, Rva};
 use vmpx_studio::graft::{Graft, GraftMode};
 use vmpx_studio::{CleanImage, Corpus, ProgramModel, clean_image, load_corpus, program_model};
 
-// Exact VS Code (Dark+) palette.
-const VSC_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e); // editor
-const VSC_SIDE: Color32 = Color32::from_rgb(0x25, 0x25, 0x26); // side bar
-const VSC_ACTIVITY: Color32 = Color32::from_rgb(0x33, 0x33, 0x33); // activity bar
-const VSC_TAB: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2d); // inactive tab strip
-const VSC_TITLE: Color32 = Color32::from_rgb(0x32, 0x32, 0x33); // title/menu bar
+#[path = "../graph_view.rs"]
+mod graph_view;
+use graph_view::GraphView;
+
+// Binary Ninja-ish dark palette (bluish backgrounds; token colors stay VS Code Dark+).
+const VSC_BG: Color32 = Color32::from_rgb(0x1e, 0x21, 0x27); // editor
+const VSC_SIDE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2d); // side bar
+const VSC_ACTIVITY: Color32 = Color32::from_rgb(0x2b, 0x2f, 0x38); // activity bar
+const VSC_TAB: Color32 = Color32::from_rgb(0x27, 0x2c, 0x34); // inactive tab strip
+const VSC_TITLE: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x37); // title/menu bar
 const VSC_BLUE: Color32 = Color32::from_rgb(0x00, 0x7a, 0xcc); // status bar / accent
 const VSC_GREEN: Color32 = Color32::from_rgb(0x89, 0xd1, 0x85);
 const C_FG: Color32 = Color32::from_rgb(0xcc, 0xcc, 0xcc); // ui foreground
 const C_FG_DIM: Color32 = Color32::from_rgb(0x85, 0x85, 0x85); // dim labels
-const C_ADDR: Color32 = Color32::from_rgb(0x56, 0x9c, 0xd6); // vscode blue (keyword)
+const C_ADDR: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0); // address teal (BN)
 const C_BYTES: Color32 = Color32::from_rgb(0x85, 0x85, 0x85);
 const C_MNEM: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd4); // editor foreground
 const C_SECTION: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xaa); // vscode function-yellow
 const C_VM: Color32 = Color32::from_rgb(0xce, 0x91, 0x78); // vscode string-orange
 // Syntax-highlight palette (VS Code Dark+ token colors).
 const C_KW: Color32 = Color32::from_rgb(0x56, 0x9c, 0xd6); // keyword blue
-const C_NUM: Color32 = Color32::from_rgb(0xb5, 0xce, 0xa8); // number green
+const C_NUM: Color32 = Color32::from_rgb(0xd7, 0xba, 0x7d); // number gold (BN)
 const C_COMMENT: Color32 = Color32::from_rgb(0x6a, 0x99, 0x55); // comment green
 const C_REG: Color32 = Color32::from_rgb(0x9c, 0xdc, 0xfe); // variable light-blue
 const C_CALL: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xaa); // function yellow
@@ -40,6 +44,40 @@ const C_CALL: Color32 = Color32::from_rgb(0xdc, 0xdc, 0xaa); // function yellow
 /// A monospace text format at `size` in `color`, for `LayoutJob` spans.
 fn tf(size: f32, color: Color32) -> egui::TextFormat {
     egui::TextFormat { font_id: egui::FontId::monospace(size), color, ..Default::default() }
+}
+
+/// Max instructions decoded for one function's Listing (and its CFG graph).
+const LISTING_CAP: usize = 4096;
+
+/// Parse a run-together hex byte string ("4889c8") into bytes.
+fn hex_bytes(s: &str) -> Vec<u8> {
+    let s = s.trim();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i + 2 <= s.len() {
+        if let Ok(v) = u8::from_str_radix(&s[i..i + 2], 16) {
+            out.push(v);
+        }
+        i += 2;
+    }
+    out
+}
+
+/// The in-image target of a `call`/`jmp`/`jcc` at `rva`, for click-to-follow.
+fn near_target(bytes_hex: &str, rva: u32) -> Option<u32> {
+    let b = hex_bytes(bytes_hex);
+    if b.is_empty() {
+        return None;
+    }
+    let mut dec = Decoder::with_ip(64, &b, rva as u64, DecoderOptions::NONE);
+    let ins = dec.decode();
+    match ins.flow_control() {
+        FlowControl::Call | FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch => {
+            let t = ins.near_branch_target();
+            if t != 0 { Some(t as u32) } else { None }
+        }
+        _ => None,
+    }
 }
 
 fn is_ident(c: char) -> bool {
@@ -82,9 +120,9 @@ fn is_c_kw(t: &str) -> bool {
     )
 }
 
-/// Highlight one x86 disassembly line into a colored `LayoutJob`.
-fn asm_job(text: &str) -> egui::text::LayoutJob {
-    let mut job = egui::text::LayoutJob::default();
+/// Append colored x86-disassembly spans for `text` into `job` at font `size`.
+/// Shared by the Listing pane (`asm_job`) and the CFG graph nodes.
+fn asm_spans(job: &mut egui::text::LayoutJob, text: &str, size: f32) {
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     let mut first_word = true;
@@ -95,7 +133,7 @@ fn asm_job(text: &str) -> egui::text::LayoutJob {
             while i < chars.len() && chars[i].is_whitespace() {
                 i += 1;
             }
-            job.append(&chars[s..i].iter().collect::<String>(), 0.0, tf(12.0, C_MNEM));
+            job.append(&chars[s..i].iter().collect::<String>(), 0.0, tf(size, C_MNEM));
         } else if is_ident(c) {
             let s = i;
             while i < chars.len() && is_ident(chars[i]) {
@@ -114,12 +152,18 @@ fn asm_job(text: &str) -> egui::text::LayoutJob {
                 C_MNEM
             };
             first_word = false;
-            job.append(&t, 0.0, tf(12.0, col));
+            job.append(&t, 0.0, tf(size, col));
         } else {
-            job.append(&chars[i].to_string(), 0.0, tf(12.0, C_MNEM));
+            job.append(&chars[i].to_string(), 0.0, tf(size, C_MNEM));
             i += 1;
         }
     }
+}
+
+/// Highlight one x86 disassembly line into a colored `LayoutJob` (Listing pane).
+fn asm_job(text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    asm_spans(&mut job, text, 12.0);
     job
 }
 
@@ -179,7 +223,7 @@ fn vscode_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = VSC_BG;
     v.window_fill = VSC_BG;
-    v.extreme_bg_color = Color32::from_rgb(0x3c, 0x3c, 0x3c); // input bg (vscode)
+    v.extreme_bg_color = Color32::from_rgb(0x30, 0x34, 0x3d); // input bg
     v.override_text_color = Some(C_FG);
     v.widgets.noninteractive.bg_fill = VSC_SIDE;
     v.widgets.inactive.bg_fill = Color32::from_rgb(0x3a, 0x3d, 0x41); // buttons
@@ -246,6 +290,13 @@ enum Nav {
     VmEntries,
 }
 
+/// Center-panel page: the linear Listing table, or the CFG graph canvas.
+#[derive(Clone, Copy, PartialEq)]
+enum ViewMode {
+    Listing,
+    Graph,
+}
+
 /// Result of the startup load: the devirt corpus (per-RVA C) and the clean
 /// devirt image (for native disassembly), loaded off-thread.
 enum Init {
@@ -264,6 +315,8 @@ struct Line {
     rva: u32,
     bytes: String,
     text: String,
+    /// In-image `call`/`jmp`/`jcc` target (for double-click-to-follow), if any.
+    target: Option<u32>,
 }
 
 enum Loaded {
@@ -311,6 +364,32 @@ struct App {
     // single launch shows the editor fully in use (used for docs screenshots).
     demo: bool,
     demo_done: bool,
+    // Center-panel view toggle (Listing table <-> CFG graph page) + graph state.
+    view_mode: ViewMode,
+    graph: GraphView,
+    // Navigation history (BN/IDA-style back/forward) + computed xrefs.
+    history: Vec<u32>,
+    hist_idx: Option<usize>,
+    listing_capped: bool,
+    xref_callees: Vec<u32>,
+    xref_callers: Vec<u32>,
+    // Cached incoming-xref index (target rva -> E8/E9 call-site rvas), rebuilt
+    // only when the active image changes (keyed on view-mode + byte length).
+    caller_index: std::collections::HashMap<u32, Vec<u32>>,
+    caller_index_key: (bool, usize),
+    // Interactive editing: user annotations (live across listing / graph / xrefs /
+    // tree) and the open inline editor, if any.
+    names: std::collections::HashMap<u32, String>,
+    comments: std::collections::HashMap<u32, String>,
+    edit: Option<Edit>,
+    edit_buf: String,
+}
+
+/// An open rename / comment editor targeting one address.
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Rename(u32),
+    Comment(u32),
 }
 
 /// Default build-output path for `target`: insert `.grafted.packed` before the
@@ -405,6 +484,19 @@ impl App {
             out_path: String::new(),
             demo: false,
             demo_done: false,
+            view_mode: ViewMode::Listing,
+            graph: GraphView::default(),
+            history: Vec::new(),
+            hist_idx: None,
+            listing_capped: false,
+            xref_callees: Vec::new(),
+            xref_callers: Vec::new(),
+            caller_index: std::collections::HashMap::new(),
+            caller_index_key: (false, 0),
+            names: std::collections::HashMap::new(),
+            comments: std::collections::HashMap::new(),
+            edit: None,
+            edit_buf: String::new(),
         }
     }
 
@@ -589,7 +681,9 @@ u64 native_17b0(u64 a0, u64 a1)\n{\n    u64 rax;\n    u64 g0 = *(u64 *)(0x140004
         });
     }
 
-    fn select(&mut self, label: &str, rva: u32) {
+    /// Raw load of `rva` (listing + devirt C + graft preload + callee xrefs).
+    /// Does NOT touch navigation history.
+    fn load_at(&mut self, label: &str, rva: u32) {
         self.sel_label = label.to_owned();
         self.sel_addr = Some(rva);
         self.decode_listing(rva);
@@ -601,10 +695,173 @@ u64 native_17b0(u64 a0, u64 a1)\n{\n    u64 rax;\n    u64 g0 = *(u64 *)(0x140004
             self.graft_payload_hex =
                 g.payload.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
         }
+        // Callees (outgoing xrefs): in-image call/jmp targets in this listing.
+        let mut seen = std::collections::BTreeSet::new();
+        self.xref_callees = self.listing.iter().filter_map(|l| l.target).filter(|t| seen.insert(*t)).collect();
+        // Callers (incoming xrefs): best-effort single linear scan of the image
+        // for `E8`/`E9` rel32 call/jmp sites whose target == rva. Correct on the
+        // mapped image (file offset == rva); heuristic elsewhere, may include
+        // false positives from data (labeled best-effort in the UI). Capped.
+        self.xref_callers = self.compute_callers(rva);
+    }
+
+    /// Incoming-xref lookup; (re)builds a cached `E8`/`E9` rel32 call-site index
+    /// over the active image when it changes, then looks up `rva`. Best-effort
+    /// (may include data false positives); offsets are correct on the mapped
+    /// image (file offset == rva). Capped at 500 sites per target.
+    fn compute_callers(&mut self, rva: u32) -> Vec<u32> {
+        let is_funcs = self.nav == Nav::Functions && !self.clean_bytes.is_empty();
+        let blen = if is_funcs {
+            self.clean_bytes.len()
+        } else if !self.mapped.is_empty() {
+            self.mapped.len()
+        } else {
+            self.clean_bytes.len()
+        };
+        let key = (is_funcs, blen);
+        if key != self.caller_index_key {
+            let bytes: &[u8] = if is_funcs {
+                &self.clean_bytes
+            } else if !self.mapped.is_empty() {
+                &self.mapped
+            } else {
+                &self.clean_bytes
+            };
+            let mut idx: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+            if bytes.len() >= 5 {
+                for i in 0..=(bytes.len() - 5) {
+                    let op = bytes[i];
+                    if op == 0xE8 || op == 0xE9 {
+                        let rel = i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]) as i64;
+                        let t = i as i64 + 5 + rel;
+                        if (0..=u32::MAX as i64).contains(&t) {
+                            let v = idx.entry(t as u32).or_default();
+                            if v.len() < 500 {
+                                v.push(i as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            self.caller_index = idx;
+            self.caller_index_key = key;
+        }
+        self.caller_index.get(&rva).cloned().unwrap_or_default()
+    }
+
+    /// Select from the program tree: records history, then loads.
+    fn select(&mut self, label: &str, rva: u32) {
+        self.push_history(rva);
+        self.load_at(label, rva);
+    }
+
+    /// Follow a branch/call/xref target: records history, then loads.
+    fn navigate_to(&mut self, rva: u32) {
+        let label = self.label_for(rva);
+        self.push_history(rva);
+        self.load_at(&label, rva);
+    }
+
+    /// A display label for `rva` from the loaded model / corpus.
+    fn label_for(&self, rva: u32) -> String {
+        if let Some(n) = self.names.get(&rva) {
+            return n.clone();
+        }
+        if let Some(m) = &self.model {
+            if m.vm_entries.iter().any(|e| e.rva == rva) {
+                return format!("vm_{rva:08x}");
+            }
+            if let Some(s) = m.sections.iter().find(|s| s.rva == rva) {
+                return s.name.clone();
+            }
+        }
+        if self.corpus.funcs.iter().any(|f| f.rva == rva) {
+            return format!("native_{rva:08x}");
+        }
+        format!("sub_{rva:08x}")
+    }
+
+    /// Open the rename/comment editor for an address, seeded with its value.
+    fn begin_edit(&mut self, e: Edit) {
+        self.edit_buf = match e {
+            Edit::Rename(a) => self.names.get(&a).cloned().unwrap_or_default(),
+            Edit::Comment(a) => self.comments.get(&a).cloned().unwrap_or_default(),
+        };
+        self.edit = Some(e);
+    }
+
+    /// Commit the open editor (an empty value clears the annotation).
+    fn commit_edit(&mut self) {
+        let v = self.edit_buf.trim().to_owned();
+        match self.edit {
+            Some(Edit::Rename(a)) => {
+                if v.is_empty() {
+                    self.names.remove(&a);
+                } else {
+                    self.names.insert(a, v);
+                }
+                if self.sel_addr == Some(a) {
+                    self.sel_label = self.label_for(a);
+                }
+            }
+            Some(Edit::Comment(a)) => {
+                if v.is_empty() {
+                    self.comments.remove(&a);
+                } else {
+                    self.comments.insert(a, v);
+                }
+            }
+            None => {}
+        }
+        self.edit = None;
+    }
+
+    fn push_history(&mut self, rva: u32) {
+        if let Some(i) = self.hist_idx {
+            if self.history.get(i) == Some(&rva) {
+                return; // already here; don't duplicate
+            }
+            self.history.truncate(i + 1); // a new nav drops the forward list
+        }
+        self.history.push(rva);
+        self.hist_idx = Some(self.history.len() - 1);
+    }
+
+    fn can_back(&self) -> bool {
+        self.hist_idx.is_some_and(|i| i > 0)
+    }
+
+    fn can_forward(&self) -> bool {
+        self.hist_idx.is_some_and(|i| i + 1 < self.history.len())
+    }
+
+    fn go_back(&mut self) {
+        if let Some(i) = self.hist_idx {
+            if i > 0 {
+                let ni = i - 1;
+                self.hist_idx = Some(ni);
+                let rva = self.history[ni];
+                let lbl = self.label_for(rva);
+                self.load_at(&lbl, rva);
+            }
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(i) = self.hist_idx {
+            if i + 1 < self.history.len() {
+                let ni = i + 1;
+                self.hist_idx = Some(ni);
+                let rva = self.history[ni];
+                let lbl = self.label_for(rva);
+                self.load_at(&lbl, rva);
+            }
+        }
     }
 
     fn decode_listing(&mut self, rva: u32) {
         self.listing.clear();
+        self.listing_capped = false;
         // Functions view disassembles the clean devirt image; other views use the
         // packed target's mapped image.
         let bytes: &[u8] = if self.nav == Nav::Functions && !self.clean_bytes.is_empty() {
@@ -621,19 +878,18 @@ u64 native_17b0(u64 a0, u64 a1)\n{\n    u64 rax;\n    u64 g0 = *(u64 *)(0x140004
         let base = pe.optional.image_base.0;
         let mut factory = InstructionInfoFactory::new();
         let mut at = Rva(rva);
-        for _ in 0..256 {
+        for _ in 0..LISTING_CAP {
             let Ok(ins) = decode_one(&pe, at) else { break };
             let s = ins.summary(&mut factory);
-            self.listing.push(Line {
-                rva: at.0,
-                bytes: s.bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(""),
-                text: s.text.clone(),
-            });
+            let bytes_hex: String = s.bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+            let target = near_target(&bytes_hex, at.0);
+            self.listing.push(Line { rva: at.0, bytes: bytes_hex, text: s.text.clone(), target });
             match ins.next_rva() {
                 Some(n) => at = n,
                 None => break,
             }
         }
+        self.listing_capped = self.listing.len() >= LISTING_CAP;
         let _ = base;
     }
 
@@ -780,6 +1036,81 @@ impl eframe::App for App {
         // OS theme and washes it out to light gray).
         ctx.set_visuals(vscode_visuals());
         self.poll();
+        // Keyboard navigation: Alt+Left / Alt+Right = back / forward (BN/IDA).
+        let (nav_back, nav_fwd) = ctx.input(|i| {
+            (
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft),
+                i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if nav_back {
+            self.go_back();
+        }
+        if nav_fwd {
+            self.go_forward();
+        }
+        // Interactive editing: N = rename, ; = comment the selected address
+        // (suppressed while a text field has focus or an editor is already open).
+        if self.edit.is_none() {
+            if let Some(a) = self.sel_addr {
+                let typing = ctx.memory(|m| m.focused().is_some());
+                if !typing {
+                    let (rn, cm) = ctx.input(|i| {
+                        (i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::Semicolon))
+                    });
+                    if rn {
+                        self.begin_edit(Edit::Rename(a));
+                    } else if cm {
+                        self.begin_edit(Edit::Comment(a));
+                    }
+                }
+            }
+        }
+        // Rename / comment modal.
+        if let Some(e) = self.edit {
+            let (title, addr) = match e {
+                Edit::Rename(a) => ("Rename", a),
+                Edit::Comment(a) => ("Comment", a),
+            };
+            let header = format!("{title} \u{2014} {}  {addr:#010x}", self.label_for(addr));
+            let mut commit = false;
+            let mut cancel = false;
+            egui::Window::new(header)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    let hint = match e {
+                        Edit::Rename(_) => "new name (blank clears)",
+                        Edit::Comment(_) => "comment (blank clears)",
+                    };
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_buf).desired_width(340.0).hint_text(hint),
+                    );
+                    r.request_focus();
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                    ui.input(|i| {
+                        if i.key_pressed(egui::Key::Enter) {
+                            commit = true;
+                        }
+                        if i.key_pressed(egui::Key::Escape) {
+                            cancel = true;
+                        }
+                    });
+                });
+            if commit {
+                self.commit_edit();
+            } else if cancel {
+                self.edit = None;
+            }
+        }
         if let Some(act) = self.menu_action.take() {
             match act {
                 "load" => self.start_load(ctx),
@@ -962,6 +1293,57 @@ impl eframe::App for App {
                 });
             });
 
+        // ---- Xrefs panel (callees / callers) ----
+        egui::TopBottomPanel::bottom("xrefs").resizable(true).default_height(118.0)
+            .frame(egui::Frame::none().fill(VSC_SIDE).inner_margin(egui::Margin::symmetric(10.0, 4.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("XREFS").color(C_FG).size(11.0).strong());
+                    if let Some(a) = self.sel_addr {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(format!("{a:#010x}  {}", self.sel_label)).color(C_FG_DIM).size(11.0));
+                    }
+                });
+                ui.add_space(2.0);
+                let nav = std::cell::Cell::new(None::<u32>);
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new(format!("Callees \u{2192} ({})", self.xref_callees.len())).color(C_FG_DIM).size(11.0));
+                    ScrollArea::vertical().id_salt("xref_callees").auto_shrink([false, false]).show(&mut cols[0], |ui| {
+                        if self.xref_callees.is_empty() {
+                            ui.weak("  none");
+                        } else {
+                            for &t in &self.xref_callees {
+                                let lbl = format!("  {:08x}  {}", t, self.label_for(t));
+                                if ui.add(egui::Label::new(RichText::new(lbl).monospace().size(12.0).color(C_CALL)).sense(egui::Sense::click()))
+                                    .on_hover_text("click to follow").clicked()
+                                {
+                                    nav.set(Some(t));
+                                }
+                            }
+                        }
+                    });
+                    let more = if self.xref_callers.len() >= 500 { "+" } else { "" };
+                    cols[1].label(RichText::new(format!("Callers \u{2190} ({}{more})", self.xref_callers.len())).color(C_FG_DIM).size(11.0));
+                    ScrollArea::vertical().id_salt("xref_callers").auto_shrink([false, false]).show(&mut cols[1], |ui| {
+                        if self.xref_callers.is_empty() {
+                            ui.weak("  none (best-effort rel32 scan)");
+                        } else {
+                            for &t in &self.xref_callers {
+                                let lbl = format!("  {:08x}  {}", t, self.label_for(t));
+                                if ui.add(egui::Label::new(RichText::new(lbl).monospace().size(12.0).color(C_CALL)).sense(egui::Sense::click()))
+                                    .on_hover_text("best-effort caller (rel32 scan) \u{2014} click to follow").clicked()
+                                {
+                                    nav.set(Some(t));
+                                }
+                            }
+                        }
+                    });
+                });
+                if let Some(t) = nav.get() {
+                    self.navigate_to(t);
+                }
+            });
+
         // ---- Activity bar ----
         egui::SidePanel::left("activitybar").exact_width(48.0).resizable(false)
             .frame(egui::Frame::none().fill(VSC_ACTIVITY).inner_margin(egui::Margin::symmetric(0.0, 8.0)))
@@ -995,13 +1377,15 @@ impl eframe::App for App {
                     ui.label(RichText::new(format!("{} devirtualized functions", funcs.len())).color(C_FG_DIM).size(11.0));
                     let sel = self.sel_addr;
                     let grafts = &self.grafts;
+                    let names = &self.names;
                     ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 18.0, funcs.len(), |ui, range| {
                         for i in range {
                             let f = &funcs[i];
                             let marked = grafts.iter().any(|g| g.site_rva == f.rva);
-                            let lbl = format!("{}native_{:08x}  {}", if marked { "\u{25B8} " } else { "  " }, f.rva, f.category);
+                            let shown = names.get(&f.rva).cloned().unwrap_or_else(|| format!("native_{:08x}", f.rva));
+                            let lbl = format!("{}{}  {}", if marked { "\u{25B8} " } else { "  " }, shown, f.category);
                             if ui.selectable_label(sel == Some(f.rva), RichText::new(lbl).monospace().size(12.0).color(C_VM)).clicked() {
-                                pick = Some((format!("native_{:08x}", f.rva), f.rva));
+                                pick = Some((shown.clone(), f.rva));
                             }
                         }
                     });
@@ -1139,12 +1523,44 @@ impl eframe::App for App {
                         });
                     });
                 });
+                // Nav + view toggle: back/forward, then linear Listing <-> CFG graph.
+                egui::Frame::none().fill(VSC_BG).inner_margin(egui::Margin::symmetric(12.0, 3.0)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(self.can_back(), egui::Button::new("\u{2190}"))
+                            .on_hover_text("Back (Alt+Left)").clicked() { self.go_back(); }
+                        if ui.add_enabled(self.can_forward(), egui::Button::new("\u{2192}"))
+                            .on_hover_text("Forward (Alt+Right)").clicked() { self.go_forward(); }
+                        ui.separator();
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Listing, "Listing");
+                        ui.selectable_value(&mut self.view_mode, ViewMode::Graph, "Graph");
+                        if self.view_mode == ViewMode::Graph {
+                            if ui.button("Fit").clicked() {
+                                self.graph.request_fit();
+                            }
+                            ui.label(RichText::new("scroll = zoom   drag = pan   dbl-click target = follow").color(C_FG_DIM).size(11.0));
+                        } else {
+                            ui.label(RichText::new("dbl-click a call/jmp target = follow").color(C_FG_DIM).size(11.0));
+                        }
+                        if self.listing_capped {
+                            ui.label(RichText::new(format!("(truncated at {LISTING_CAP})")).color(C_VM).size(11.0));
+                        }
+                    });
+                });
+                if self.view_mode == ViewMode::Graph {
+                    if let Some(t) = self.graph.ui(ui, &self.listing, self.sel_addr, &self.names) {
+                        self.navigate_to(t);
+                    }
+                    return;
+                }
                 let model = self.model.clone();
                 let left_label = if self.nav == Nav::Functions {
                     "  DEVIRTUALIZED (native, from the clean image)"
                 } else {
                     "  DISASSEMBLY (protected)"
                 };
+                let follow = std::cell::Cell::new(None::<u32>);
+                let ren = std::cell::Cell::new(None::<u32>);
+                let com = std::cell::Cell::new(None::<u32>);
                 ui.columns(2, |cols| {
                     cols[0].add_space(2.0);
                     cols[0].label(RichText::new(left_label).color(C_FG_DIM).size(11.0));
@@ -1158,7 +1574,40 @@ impl eframe::App for App {
                                     ui.label(RichText::new(if relink { " \u{25B8}" } else { "  " }).color(VSC_GREEN).monospace().size(12.0));
                                     ui.label(RichText::new(format!("{:08x}", l.rva)).monospace().color(C_ADDR).size(12.0));
                                     ui.label(RichText::new(format!("{:<18}", l.bytes)).monospace().color(C_BYTES).size(12.0));
-                                    ui.label(asm_job(&l.text));
+                                    let resp = ui.add(egui::Label::new(asm_job(&l.text)).sense(egui::Sense::click()));
+                                    if let Some(t) = l.target {
+                                        if resp.double_clicked() {
+                                            follow.set(Some(t));
+                                        }
+                                        if let Some(n) = self.names.get(&t) {
+                                            ui.label(RichText::new(format!("\u{2192} {n}")).monospace().color(C_CALL).size(12.0));
+                                        }
+                                    }
+                                    if let Some(c) = self.comments.get(&l.rva) {
+                                        ui.label(RichText::new(format!("; {c}")).monospace().color(VSC_GREEN).size(12.0));
+                                    }
+                                    let (rva, tgt) = (l.rva, l.target);
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Rename address\u{2026}  (N)").clicked() {
+                                            ren.set(Some(rva));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("Comment\u{2026}  (;)").clicked() {
+                                            com.set(Some(rva));
+                                            ui.close_menu();
+                                        }
+                                        if let Some(t) = tgt {
+                                            ui.separator();
+                                            if ui.button(format!("Follow \u{2192} {t:08x}")).clicked() {
+                                                follow.set(Some(t));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Rename target\u{2026}").clicked() {
+                                                ren.set(Some(t));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                 });
                             }
                         }
@@ -1173,6 +1622,15 @@ impl eframe::App for App {
                         }
                     });
                 });
+                if let Some(t) = follow.get() {
+                    self.navigate_to(t);
+                }
+                if let Some(a) = ren.get() {
+                    self.begin_edit(Edit::Rename(a));
+                }
+                if let Some(a) = com.get() {
+                    self.begin_edit(Edit::Comment(a));
+                }
             });
     }
 }
