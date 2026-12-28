@@ -55,7 +55,8 @@ pub use equivalence::{
 pub use expr_codegen::ImportCall;
 pub use ir_semantics::{
     IrCondition, IrExit, IrPath, Readback, RecompileStats, RecompiledPair, Terminator, evaluate_ir,
-    evaluate_ir_paths, evaluate_ir_segments, normalize_expr, recompiled_cfg_pairs, recompiled_pair,
+    evaluate_ir_paths, evaluate_ir_segments, normalize_expr, optimize_function,
+    recompiled_cfg_pairs, recompiled_pair,
 };
 pub use expr_codegen::{
     ExpressionCodegenConfig, ExpressionCodegenError, ExpressionInput, LoweredExpression,

@@ -16,6 +16,23 @@ use crate::{
     recover_bootstrap_dispatch,
 };
 
+thread_local! {
+    /// The follower-recovered VSP (operand-stack-pointer) register, set by the
+    /// bootstrap prepass when the static native-frame analysis cannot find the
+    /// cursor. Consulted in `prepare_entry_stream` before the RSP fallback.
+    static FOLLOWER_VSP: std::cell::Cell<Option<iced_x86::Register>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record the follower-recovered VSP register (or clear it with `None`).
+pub(crate) fn set_follower_vsp(reg: Option<iced_x86::Register>) {
+    FOLLOWER_VSP.with(|c| c.set(reg));
+}
+
+fn follower_vsp() -> Option<iced_x86::Register> {
+    FOLLOWER_VSP.with(std::cell::Cell::get)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EntryProfileRecoveryLimits {
     pub trace: DirectJumpTraceLimits,
@@ -290,7 +307,7 @@ pub(crate) fn prepare_entry_stream(
                 .map(|target| last_rsp_capture(pe, target, limits.trace))
                 .transpose()?
                 .flatten();
-            match captured {
+            match captured.or_else(follower_vsp) {
                 Some(register) => register,
                 // No distinct VSP snapshot: a VM that pops/pushes its operand stack
                 // on RSP directly (`lea rsp,[rsp+8]`) uses RSP itself as the cursor.

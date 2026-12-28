@@ -4030,6 +4030,12 @@ impl Walker<'_, '_> {
                 }
             }
         };
+        if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() && block.instructions.is_empty() {
+            eprintln!(
+                "[walk] block vip={:#x} key={:#x} handler={:#x}: 0 instrs stop={:?} err={:?}",
+                item.start.vip.0, item.start.rolling_key, item.start.handler.0, block.stop, block.error
+            );
+        }
         // A handler recovered on one arm of its own conditional makes every
         // block decoded through it conditional on that arm. Cached recoveries
         // count too, so this reads the cache rather than the new recoveries.

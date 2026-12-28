@@ -64,6 +64,16 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 
+# The `smt-z3-bundled` feature is DEBUG-ONLY: the bundled z3 (built by z3-src via
+# cmake in Release mode) miscompiles on this mingw toolchain and aborts before
+# main (exit 127). It works in debug (z3 built at -O0). LTO level is not the
+# cause (both fat and thin fail). Plain `--release` (no z3) is the fast path;
+# build the SMT-gate (z3) features in debug.
+[profile.release.package.z3-src]
+opt-level = 0
+[profile.release.package.z3-sys]
+opt-level = 0
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

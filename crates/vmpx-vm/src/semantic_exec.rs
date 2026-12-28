@@ -18,6 +18,23 @@ use crate::{
 thread_local! {
     static SERVED_READ_AUDIT: std::cell::RefCell<Option<BTreeSet<(u64, u8)>>> =
         const { std::cell::RefCell::new(None) };
+    /// VAs of native call targets PROVEN pure (side-effect-free, reads only) by
+    /// the caller's static analysis. A VM native call to one of these is modeled
+    /// as a referentially-transparent `PureOpaque` result over read-only memory,
+    /// instead of the conservative opaque result that havocs tracked memory.
+    /// Per-thread and per-image: installed around one image's recovery.
+    static PURE_NATIVE_TARGETS: std::cell::RefCell<std::collections::HashSet<u64>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Install (replacing) the pure native-call target VAs for this thread. Pass an
+/// empty set to clear. See [`PURE_NATIVE_TARGETS`].
+pub fn set_pure_native_targets(targets: std::collections::HashSet<u64>) {
+    PURE_NATIVE_TARGETS.with(|s| *s.borrow_mut() = targets);
+}
+
+fn native_target_is_pure(va: u64) -> bool {
+    PURE_NATIVE_TARGETS.with(|s| s.borrow().contains(&va))
 }
 
 /// Image bytes served as constants, by provenance (audit only).
@@ -1287,17 +1304,35 @@ impl<'a> SymbolicMachine<'a> {
         } else {
             None
         };
+        // A direct call to a target the caller proved pure (side-effect-free)
+        // is modeled as a referentially-transparent read-only call instead of
+        // the conservative opaque havoc: the result is a function of target and
+        // args, and memory is preserved. This lets a pure math call inside an
+        // input-dependent loop summarize.
+        let pure_direct = match target.kind {
+            ExprKind::Const { value } => native_target_is_pure(value),
+            _ => false,
+        };
         let summary = match &import_resolution {
             Some(NativeCallImportResolution::Unique { import, .. }) => {
                 summarize_known_import(import, &arguments)
             }
             _ => None,
         }
-        .unwrap_or(NativeCallEffectSummary {
-            result: NativeCallResultEffect::Opaque {
-                width: BitWidth::W64,
-            },
-            memory: NativeCallMemoryEffect::Opaque,
+        .unwrap_or(if pure_direct {
+            NativeCallEffectSummary {
+                result: NativeCallResultEffect::PureOpaque {
+                    width: BitWidth::W64,
+                },
+                memory: NativeCallMemoryEffect::ProvenReadOnly,
+            }
+        } else {
+            NativeCallEffectSummary {
+                result: NativeCallResultEffect::Opaque {
+                    width: BitWidth::W64,
+                },
+                memory: NativeCallMemoryEffect::Opaque,
+            }
         });
         let call_epoch = self
             .native_call_epochs

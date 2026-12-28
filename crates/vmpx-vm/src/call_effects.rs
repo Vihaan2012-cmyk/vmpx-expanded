@@ -4,7 +4,7 @@ use serde::Serialize;
 use thiserror::Error;
 use vmpx_pe::{ImageBase, ImportModule, Rva};
 
-use crate::{BitWidth, Expr};
+use crate::{BitWidth, Expr, ExprKind};
 
 pub const OPAQUE_CALL_RETURN_INTRINSIC_PREFIX: &str = "native_call_return_epoch_";
 pub const FRESH_ALLOCATION_RETURN_INTRINSIC_PREFIX: &str = "fresh_allocation_return_epoch_";
@@ -248,6 +248,15 @@ impl NativeCallInvocationDescriptor {
 pub enum NativeCallResultEffect {
     /// Arbitrary value of the declared width.
     Opaque { width: BitWidth },
+    /// A pure (read-only, side-effect-free) call: the result is a deterministic
+    /// function of the call TARGET and the argument values, so it carries no
+    /// per-occurrence epoch. Referentially transparent -- two pure calls to the
+    /// same target with the same arguments produce the identical expression --
+    /// which is what lets a pure math call inside an input-dependent loop
+    /// summarize (every iteration applies the same uninterpreted function to its
+    /// phi-derived arguments) and lets the two sides of the differential compare
+    /// equal. Only ever paired with `ProvenReadOnly` memory.
+    PureOpaque { width: BitWidth },
     /// Pointer to an allocation proven fresh with respect to all existing
     /// tracked addresses.
     FreshAllocation {
@@ -336,6 +345,20 @@ fn result_expression(
             opaque_call_return_intrinsic_name(epoch),
             call_expression_arguments(invocation),
         )),
+        NativeCallResultEffect::PureOpaque { width } => {
+            // Key the result by the (constant) target address, not the epoch, so
+            // it is referentially transparent. `call_expression_arguments` already
+            // leads with the target value, so the name need only pin purity.
+            let name = match invocation.target.value.simplify().kind {
+                ExprKind::Const { value } => format!("fp_pure_call_{value:#x}"),
+                _ => opaque_call_return_intrinsic_name(epoch),
+            };
+            Ok(Expr::intrinsic(
+                *width,
+                name,
+                call_expression_arguments(invocation),
+            ))
+        }
         NativeCallResultEffect::FreshAllocation {
             pointer_width,
             size_argument,

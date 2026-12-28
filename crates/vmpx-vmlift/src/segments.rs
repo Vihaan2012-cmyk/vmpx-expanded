@@ -535,24 +535,42 @@ impl Walker<'_, '_> {
                 return Err(format!("block {key} instruction {index} ({semantic:?}): {reason}").into());
             }
             let boundary = match block.exit {
-                BlockExit::VmExit => VmHandlerSemantic::VmExit,
-                BlockExit::Branch => VmHandlerSemantic::UnconditionalBranch,
-                BlockExit::NativeCall => return Err(format!("block {key} makes a native call").into()),
+                BlockExit::VmExit => Some(VmHandlerSemantic::VmExit),
+                BlockExit::Branch => Some(VmHandlerSemantic::UnconditionalBranch),
+                // A native call is applied inline by the executor (vsp adjusted,
+                // result stored at the VM-stack top); the block then falls through
+                // to its `NativeCallReturn` successor, so it carries no
+                // control-flow boundary of its own.
+                BlockExit::NativeCall => None,
                 BlockExit::Stalled => return Err(format!("block {key} did not reach a boundary").into()),
             };
             let report = execute_symbolic_linear_block_with_initial_state(
                 &block.instructions,
-                Some(boundary),
+                boundary,
                 SymbolicExecutionLimits::default(),
                 &walk.state,
                 input.memory,
             )
             .map_err(|e| format!("block {key} symbolic execution failed: {e}"))?;
-            if !report.native_calls.is_empty()
-                || !report.fresh_allocations.is_empty()
+            // A benign native call (its result is modeled and stored in the VM
+            // state, memory preserved) no longer refuses the block: only genuine
+            // havoc -- an unbounded/aliasing external store, a fresh allocation or
+            // tainted memory -- does. The modeled call result flows out in the VM
+            // register/stack state, so the equivalence gate still compares it.
+            if !report.fresh_allocations.is_empty()
                 || report.memory_tainted
                 || !report.memory_havocs.is_empty()
             {
+                if std::env::var_os("VMPX_DIAG_VMCALL").is_some() {
+                    eprintln!("[vmcalldiag] block {key}: havocs={} allocs={} tainted={} native_calls={}",
+                        report.memory_havocs.len(), report.fresh_allocations.len(), report.memory_tainted, report.native_calls.len());
+                    for h in &report.memory_havocs {
+                        eprintln!("[vmcalldiag]   havoc: {}", h.cause);
+                    }
+                    for nc in &report.native_calls {
+                        eprintln!("[vmcalldiag]   native_call target={:?}", nc.invocation.target.value.simplify().kind);
+                    }
+                }
                 return Err(format!("block {key} havocs memory, calls natively or allocates").into());
             }
             for write in &report.external_writes {
@@ -693,7 +711,21 @@ impl Walker<'_, '_> {
                     }
                     return Ok(());
                 }
-                BlockExit::NativeCall | BlockExit::Stalled => unreachable!("rejected above"),
+                BlockExit::NativeCall => {
+                    // The call effect (vsp adjust, result at the VM-stack top,
+                    // opaque flags) is already in the continuation state; follow
+                    // the single `NativeCallReturn` edge to the block the VM
+                    // resumes at.
+                    walk.state = report.continuation_state();
+                    let next = cfg
+                        .edges
+                        .iter()
+                        .find_map(|e| (e.from == key && e.kind == CfgEdgeKind::NativeCallReturn).then_some(e.to))
+                        .ok_or_else(|| format!("block {key} native call has no NativeCallReturn successor"))?;
+                    key = next;
+                    continue;
+                }
+                BlockExit::Stalled => unreachable!("rejected above"),
             }
         }
     }

@@ -86,8 +86,303 @@ pub(crate) fn semantic_codec_summary(trace: &DirectJumpTrace, handler: Register)
     ))
 }
 
+/// Build a STRUCTURED, VERIFIED bootstrap dispatch recovery from the follower's
+/// faithful executed decode, when the architectural role-enumeration could not
+/// model the codec. Reads the delta decode chain off the trace (handler-update
+/// back to the VIP-indexed load), maps each native op to a `Transform`, folds
+/// constant register operands and identifies the rolling key from the follower's
+/// per-dispatch snapshots, then VERIFIES the reconstructed codec reproduces the
+/// observed handler deltas before returning it (unverified => `None`, never a
+/// guess). Unproven (the follower decides opaque arms by execution); gated.
+pub(crate) fn semantic_codec_recovery(
+    pe: &PeImage<'_>,
+    fb: &vmpx_disasm::FollowerBootstrap,
+    handler: Register,
+    entry: &crate::VmEntryCandidate,
+) -> Option<crate::BootstrapDispatchRecovery> {
+    use iced_x86::{InstructionInfoFactory, OpAccess};
+
+    use crate::{
+        BitWidth, BytecodeDirection, KeyOperation, Transform, TransformChain, TransformOp,
+    };
+
+    let base = pe.optional.image_base.0;
+    let ins: Vec<&DecodedInstruction> = fb.trace.instructions().collect();
+    if fb.dispatch_log.len() < 2 {
+        return None;
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let writes = |fac: &mut InstructionInfoFactory, di: &DecodedInstruction, r: Register| {
+        fac.info(&di.instruction).used_registers().iter().any(|u| {
+            u.register().full_register() == r.full_register()
+                && matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite)
+        })
+    };
+    // Handler update (`adc handler, delta`) and the delta register.
+    let upd_idx = (0..ins.len()).rev().find(|&i| writes(&mut factory, ins[i], handler))?;
+    let upd_va = ins[upd_idx].va.0;
+    let upd = &ins[upd_idx].instruction;
+    let delta = (0..upd.op_count())
+        .find(|&o| {
+            upd.op_kind(o) == OpKind::Register
+                && upd.op_register(o).full_register() != handler.full_register()
+        })
+        .map(|o| upd.op_register(o).full_register())?;
+    // Decode chain: delta-writing instructions back to the VIP-indexed load.
+    let mut chain: Vec<&DecodedInstruction> = Vec::new();
+    let mut load = None;
+    for i in (0..upd_idx).rev() {
+        if writes(&mut factory, ins[i], delta) {
+            chain.push(ins[i]);
+            if (0..ins[i].instruction.op_count())
+                .any(|o| ins[i].instruction.op_kind(o) == OpKind::Memory)
+            {
+                load = Some(ins[i]);
+                break;
+            }
+        }
+    }
+    chain.reverse();
+    let load = load?;
+    let load_va = load.va.0;
+    let li = &load.instruction;
+    let vip_base = li.memory_base();
+    let vip_index = li.memory_index();
+    let disp = li.memory_displacement64() as i64;
+    let width = BitWidth::W32;
+
+    let sval = |snap: &[(String, Option<u64>)], r: Register| -> Option<u64> {
+        let name = format!("{:?}", r.full_register()).to_lowercase();
+        snap.iter().find(|(n, _)| *n == name).and_then(|(_, v)| *v)
+    };
+    let varies = |r: Register| -> bool {
+        let vals: Vec<u64> = fb.dispatch_log.iter().filter_map(|(_, _, s)| sval(s, r)).collect();
+        vals.len() >= 2 && vals.iter().any(|v| *v != vals[0])
+    };
+
+    // Map the chain to an input-key op + a TransformChain. A register xor whose
+    // snapshot value VARIES is the rolling key; a constant register folds in.
+    let mut transforms: Vec<Transform> = Vec::new();
+    let mut key_reg: Option<Register> = None;
+    // (transform index, register) for a non-key register operand, resolved from
+    // the EXACT decode pre-state once a load event is found.
+    let mut const_regs: Vec<(usize, Register, u64)> = Vec::new();
+    for di in &chain {
+        if std::ptr::eq(*di, load) {
+            continue;
+        }
+        let m = &di.instruction;
+        let imm = (0..m.op_count()).find_map(|o| match m.op_kind(o) {
+            OpKind::Immediate8
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate32to64
+            | OpKind::Immediate64 => Some(m.immediate(o)),
+            _ => None,
+        });
+        let reg_src = (1..m.op_count()).find_map(|o| {
+            (m.op_kind(o) == OpKind::Register).then(|| m.op_register(o).full_register())
+        });
+        match m.mnemonic() {
+            Mnemonic::Xor => {
+                if let Some(v) = imm {
+                    transforms.push(Transform { op: TransformOp::Xor, width, operand: v });
+                } else if let Some(r) = reg_src {
+                    if varies(r) && key_reg.is_none() {
+                        key_reg = Some(r);
+                    } else {
+                        const_regs.push((transforms.len(), r, di.va.0));
+                        transforms.push(Transform { op: TransformOp::Xor, width, operand: 0 });
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Mnemonic::Sub => transforms.push(Transform { op: TransformOp::Sub, width, operand: imm? }),
+            Mnemonic::Add => transforms.push(Transform { op: TransformOp::Add, width, operand: imm? }),
+            Mnemonic::Rol => transforms.push(Transform { op: TransformOp::Rol, width, operand: imm? }),
+            Mnemonic::Ror => transforms.push(Transform { op: TransformOp::Ror, width, operand: imm? }),
+            Mnemonic::Bswap => transforms.push(Transform { op: TransformOp::Bswap, width, operand: 0 }),
+            Mnemonic::Neg => transforms.push(Transform { op: TransformOp::Neg, width, operand: 0 }),
+            Mnemonic::Not => transforms.push(Transform { op: TransformOp::Not, width, operand: 0 }),
+            // width moves / sign extend are modeled by the codec's width itself.
+            Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Mov | Mnemonic::Nop => {}
+            _ => return None,
+        }
+    }
+    if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[codec] pre-key: dispatches={} chain={} key_reg={:?} transforms={} base={:?} idx={:?}",
+            fb.dispatch_log.len(),
+            chain.len(),
+            key_reg,
+            transforms.len(),
+            vip_base,
+            vip_index,
+        );
+    }
+    let key_reg = key_reg?;
+
+    let read_u32 = |va: u64| -> Option<u32> {
+        let rva = u32::try_from(va.checked_sub(base)?).ok()?;
+        let s = pe
+            .sections
+            .iter()
+            .find(|s| s.contains_mapped_rva(Rva(rva)) && s.pointer_to_raw_data.0 != 0)?;
+        let off = (u64::from(s.pointer_to_raw_data.0)
+            + (u64::from(rva) - u64::from(s.virtual_address.0))) as usize;
+        let b = pe.data().get(off..off + 4)?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    };
+    // Extract EXACT per-decode samples from the FULL trace. At each execution of
+    // the bytecode-load instruction, read the concrete pre-state (VIP base+index
+    // -> load address, rolling key, handler), the encoded bytecode at that
+    // address, and the decoded delta the follower computed (the delta register
+    // captured at the next handler update). This has the right timing -- the
+    // dispatch snapshot is taken later, after the handler consumes operands and
+    // the VIP has moved. (encoded, key, decoded, handler_before, vip)
+    let mut samples: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    for i in 0..fb.full_trace.len() {
+        if fb.full_trace[i].va.0 != load_va {
+            continue;
+        }
+        let pre = &fb.trace_regs[i];
+        let (Some(b), Some(k), Some(h)) =
+            (sval(pre, vip_base), sval(pre, key_reg), sval(pre, handler))
+        else {
+            continue;
+        };
+        let idx = if vip_index == Register::None { 0 } else { sval(pre, vip_index).unwrap_or(0) };
+        let vip = b.wrapping_add(idx).wrapping_add(disp as u64);
+        let Some(enc) = read_u32(vip) else { continue };
+        let decoded = (i + 1..fb.full_trace.len())
+            .find(|&j| fb.full_trace[j].va.0 == upd_va)
+            .and_then(|j| sval(&fb.trace_regs[j], delta));
+        if let Some(d) = decoded {
+            samples.push((u64::from(enc), k, d, h, vip));
+        }
+    }
+    if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[codec] key={key_reg:?} base={vip_base:?} idx={vip_index:?} transforms={} samples={}",
+            transforms.len(),
+            samples.len(),
+        );
+        for s in samples.iter().take(3) {
+            eprintln!(
+                "[codec]   sample enc={:#x} key={:#x} decoded={:#x} vip={:#x}",
+                s.0, s.1, s.2, s.4
+            );
+        }
+    }
+    if samples.len() < 2 {
+        return None;
+    }
+    // Resolve each non-key register operand from the EXACT decode pre-state; it
+    // must be constant across every decode for the keyed-transform model to hold.
+    for &(tidx, r, iva) in &const_regs {
+        let vals: Vec<u64> = (0..fb.full_trace.len())
+            .filter(|&i| fb.full_trace[i].va.0 == iva)
+            .filter_map(|i| sval(&fb.trace_regs[i], r))
+            .collect();
+        let v = *vals.first()?;
+        if vals.iter().any(|x| *x != v) {
+            return None; // operand varies per decode: outside the modeled codec
+        }
+        transforms[tidx].operand = v;
+    }
+    let mk = |update: Option<KeyOperation>| crate::KeyedTransformCodec {
+        width,
+        input_key_operation: Some(KeyOperation::Xor),
+        input_key_on_left: false,
+        transforms: TransformChain { transforms: transforms.clone() },
+        update_key_operation: update,
+    };
+    if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[codec] resolved transforms={:?}",
+            transforms.iter().map(|t| (t.op, t.operand)).collect::<Vec<_>>()
+        );
+        for u in [None, Some(KeyOperation::Xor), Some(KeyOperation::Add), Some(KeyOperation::Sub)] {
+            let c = mk(u);
+            let got: Vec<String> = samples
+                .iter()
+                .map(|&(enc, key, dec, _, _)| {
+                    c.decode(enc, key)
+                        .map(|r| format!("{:#x}(want {:#x})", r.decoded as u32, dec as u32))
+                        .unwrap_or_else(|e| format!("err:{e:?}"))
+                })
+                .collect();
+            eprintln!("[codec]   update={u:?}: {got:?}");
+        }
+    }
+    // The rolling-key update is the executed instruction that writes the key
+    // register from the decoded value (`xor/add/sub key, delta`), not a guess.
+    let update = ins.iter().find_map(|di| {
+        let m = &di.instruction;
+        let op = match m.mnemonic() {
+            Mnemonic::Xor => KeyOperation::Xor,
+            Mnemonic::Add => KeyOperation::Add,
+            Mnemonic::Sub => KeyOperation::Sub,
+            _ => return None,
+        };
+        (m.op_count() >= 2
+            && m.op0_kind() == OpKind::Register
+            && m.op_register(0).full_register() == key_reg
+            && m.op1_kind() == OpKind::Register
+            && m.op_register(1).full_register() == delta)
+            .then_some(op)
+    });
+    // Verify the reconstructed DECODE reproduces every observed delta (the key
+    // update is taken from the trace, above).
+    let decode_ok = samples.iter().all(|&(enc, key, dec, _, _)| {
+        mk(update)
+            .decode(enc, key)
+            .map(|r| (r.decoded as u32) == (dec as u32))
+            .unwrap_or(false)
+    });
+    if !decode_ok {
+        return None;
+    }
+
+    let (_, k0, _, h0, v0) = samples[0];
+    let v1 = samples[1].4;
+    let direction = if v1 >= v0 {
+        BytecodeDirection::Ascending
+    } else {
+        BytecodeDirection::Descending
+    };
+    let _ = entry;
+    Some(crate::BootstrapDispatchRecovery {
+        roles: crate::HandlerRegisterRoles { vip: vip_base, rolling_key: key_reg, handler },
+        bytecode_direction: direction,
+        codec: crate::RelativeDispatchCodec { displacement: mk(update), table: None },
+        slice: crate::NativeBackwardSlice {
+            instructions: Vec::new(),
+            live_in_registers: Vec::new(),
+            live_in_rflags: 0,
+            retained_instructions: 0,
+            dead_instructions: 0,
+            structural_instructions: 0,
+            conservative_memory: false,
+            unknown_control_barriers: Vec::new(),
+        },
+        encoded_load: Rva(u32::try_from(load.va.0.checked_sub(base)?).ok()?),
+        initial_state: crate::RelativeDispatchState {
+            vip: Va(v0),
+            rolling_key: k0,
+            handler: Va(h0),
+        },
+        table_register: None,
+        confidence: 60,
+    })
+}
+
 /// Parse a GPR name (diagnostic seed knob) to its 64-bit register.
-fn parse_reg(name: &str) -> Option<Register> {
+pub(crate) fn parse_reg(name: &str) -> Option<Register> {
     Some(match name.to_ascii_lowercase().as_str() {
         "rax" => Register::RAX,
         "rbx" => Register::RBX,
@@ -164,13 +459,13 @@ impl<'a> Exec<'a> {
         // Concolic overrides win over every backing store, byte by byte, so a
         // patched opcode is seen even when it sits in the image.
         if !self.overrides.is_empty()
-            && (0..u64::from(size)).any(|i| self.overrides.contains_key(&(va + i)))
+            && (0..u64::from(size)).any(|i| self.overrides.contains_key(&va.wrapping_add(i)))
         {
             let mut v = 0u64;
             for i in 0..u64::from(size) {
-                let byte = self.overrides.get(&(va + i)).copied().unwrap_or_else(|| {
-                    let whole = self.image_read(va + i, 1).unwrap_or_else(|| {
-                        u64::from(*self.scratch.get(&(va + i)).unwrap_or(&0))
+                let byte = self.overrides.get(&va.wrapping_add(i)).copied().unwrap_or_else(|| {
+                    let whole = self.image_read(va.wrapping_add(i), 1).unwrap_or_else(|| {
+                        u64::from(*self.scratch.get(&va.wrapping_add(i)).unwrap_or(&0))
                     });
                     u8::try_from(whole & 0xff).unwrap_or(0)
                 });
@@ -183,14 +478,14 @@ impl<'a> Exec<'a> {
         }
         let mut v = 0u64;
         for i in 0..u64::from(size) {
-            v |= u64::from(*self.scratch.get(&(va + i)).unwrap_or(&0)) << (i * 8);
+            v |= u64::from(*self.scratch.get(&va.wrapping_add(i)).unwrap_or(&0)) << (i * 8);
         }
         v
     }
     fn write_mem(&mut self, va: u64, size: u32, val: u64) {
         for i in 0..u64::from(size) {
             self.scratch
-                .insert(va + i, u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
+                .insert(va.wrapping_add(i), u8::try_from((val >> (i * 8)) & 0xff).unwrap_or(0));
         }
     }
 
@@ -1274,7 +1569,17 @@ pub fn semantic_bootstrap_trace(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
         if steps > max_steps {
             return None;
         }
-        let (ins, bytes) = decode_at(pe, e.rip)?;
+        let Some((ins, bytes)) = decode_at(pe, e.rip) else {
+            if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                eprintln!(
+                    "[diag] semantic trace diverged: undecodeable rip={:#x} after {} instrs (last={:?})",
+                    e.rip,
+                    instructions.len(),
+                    instructions.last().map(|i| (i.va.0, i.instruction.mnemonic())),
+                );
+            }
+            return None;
+        };
         let rva = Rva(u32::try_from(e.rip.checked_sub(base)?).ok()?);
         instructions.push(DecodedInstruction {
             rva,
@@ -1284,33 +1589,51 @@ pub fn semantic_bootstrap_trace(pe: &PeImage<'_>, start_rva: Rva, max_steps: usi
         });
         let flow = ins.flow_control();
         let next = e.rip.wrapping_add(ins.len() as u64);
+        // Close the fragment at `rva` with the given terminal kind.
+        let close = |instructions, kind| {
+            Some(DirectJumpTrace {
+                entry: start_rva,
+                fragments: vec![DirectJumpFragment {
+                    start: start_rva,
+                    end: rva,
+                    instructions,
+                    next_fragment: None,
+                }],
+                stop: DirectJumpTraceStop {
+                    kind,
+                    at: rva,
+                    direct_target: None,
+                    fallthrough: None,
+                    detail: Some("semantic-bootstrap".to_owned()),
+                },
+                decoded_instructions: steps,
+                conditional_continuations: Vec::new(),
+            })
+        };
         match flow {
-            FlowControl::IndirectBranch | FlowControl::Return | FlowControl::IndirectCall => {
-                // dispatch terminal: close the fragment.
-                let stop_kind = match flow {
-                    FlowControl::Return => DirectJumpTraceStopKind::Return,
-                    _ => DirectJumpTraceStopKind::IndirectBranch,
+            FlowControl::IndirectBranch | FlowControl::IndirectCall => {
+                // Real register-indirect dispatch terminal (`jmp reg`).
+                return close(instructions, DirectJumpTraceStopKind::IndirectBranch);
+            }
+            FlowControl::Return => {
+                // `push reg ; ret` IS the dispatch -- an indirect jump through the
+                // handler register -- so it is a terminal. But VMProtect threads
+                // the bootstrap with `push <imm/mem> ; ret` COMPUTED JUMPS; traced
+                // naively each looks like a return and stops the trace early (133
+                // instrs, never reaching the real `jmp reg` at 3000+ steps). The
+                // concrete target is on the modeled stack, so FOLLOW it and carry on
+                // to the real dispatch, only stopping on a register-dispatch ret, an
+                // unresolved/zero target, or a back-edge (loop).
+                let dispatch_ret = instructions.len() >= 2 && {
+                    let prev = &instructions[instructions.len() - 2].instruction;
+                    prev.mnemonic() == Mnemonic::Push && prev.op0_kind() == OpKind::Register
                 };
-                let start = instructions.first().map_or(start_rva, |i| i.rva);
-                let end = rva;
-                return Some(DirectJumpTrace {
-                    entry: start_rva,
-                    fragments: vec![DirectJumpFragment {
-                        start,
-                        end,
-                        instructions,
-                        next_fragment: None,
-                    }],
-                    stop: DirectJumpTraceStop {
-                        kind: stop_kind,
-                        at: rva,
-                        direct_target: None,
-                        fallthrough: None,
-                        detail: Some("semantic-bootstrap".to_owned()),
-                    },
-                    decoded_instructions: steps,
-                    conditional_continuations: Vec::new(),
-                });
+                let target = e.read_mem(e.rsp, 8);
+                e.rsp = e.rsp.wrapping_add(8);
+                if dispatch_ret || target == 0 || visited.contains(&target) {
+                    return close(instructions, DirectJumpTraceStopKind::Return);
+                }
+                e.rip = target;
             }
             FlowControl::UnconditionalBranch => {
                 e.exec_data(&ins, next);

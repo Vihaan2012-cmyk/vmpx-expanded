@@ -345,6 +345,22 @@ pub(crate) fn set_seed_override(seed: Option<u64>) {
     SEED_OVERRIDE.set(seed);
 }
 
+thread_local! {
+    /// Per-entry wall-clock budget (seconds) override for this thread, taking
+    /// precedence over `VMPX_WALL_SECS` and the tight decompile default. `auto`
+    /// sets it for a *payload* export (the user's own virtualized function, which
+    /// needs far more budget than a small integrity guard) and clears it after.
+    static WALL_SECS_OVERRIDE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `secs` as this thread's per-entry wall budget. `None` → default.
+pub(crate) fn with_wall_secs_override<R>(secs: Option<u64>, f: impl FnOnce() -> R) -> R {
+    let previous = WALL_SECS_OVERRIDE.replace(secs);
+    let result = f();
+    WALL_SECS_OVERRIDE.set(previous);
+    result
+}
+
 pub(crate) fn with_entry_input<R>(
     pe: &PeImage<'_>,
     rva: Rva,
@@ -364,10 +380,14 @@ pub(crate) fn with_entry_input<R>(
     // Covers BOTH entry-stream recovery (via symbolic.deadline below) and the
     // CFG walk (via max_wall_time below, which recover_vm_cfg folds into its own
     // symbolic deadline).
-    let wall_secs = std::env::var("VMPX_WALL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s >= 1)
+    let wall_secs = WALL_SECS_OVERRIDE
+        .with(Cell::get)
+        .or_else(|| {
+            std::env::var("VMPX_WALL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|s| *s >= 1)
+        })
         .unwrap_or(20);
     let deadline = std::time::Instant::now()
         .checked_add(std::time::Duration::from_secs(wall_secs));

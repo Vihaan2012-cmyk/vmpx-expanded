@@ -115,6 +115,48 @@ pub(crate) struct Options {
     /// f(inputs). Experimental / unproven tier. Runs directly (does not require the
     /// parametric lift to fail first).
     pub wf: bool,
+    /// Pure VM->x86 translation lane (fast): per target entry, recover the VM CFG
+    /// (cfg-converge + indirect-on-unresolved, so loops close and unresolved
+    /// transfers lower to indirect dispatch) and run `translate_vm_cfg` +
+    /// `vmpx_recompile::compile`. Translates the dispatch MECHANISM rather than
+    /// resolving opaque targets, so a runtime-indexed VM access becomes faithful
+    /// x86 in-line instead of a static stall. No `auto` pipeline.
+    pub translate: bool,
+}
+
+/// Auto-detect and devirtualize every native FP island in `pe`, lifting each to
+/// clean C. Returns the concatenated C (one `fp_island_<rva>` per island) and a
+/// one-line summary, or `None` when no island is present.
+pub fn devirt_fp_islands(pe: &PeImage<'_>) -> Option<String> {
+    let (tramp, starts) = vmpx_disasm::find_fp_islands(pe);
+    let tramp = tramp?;
+    if starts.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "// {} native FP island(s); VM-reentry trampoline {:#x}\n",
+        starts.len(),
+        tramp
+    ));
+    for start in starts {
+        match vmpx_disasm::lift_fp_island(pe, start, 4000) {
+            Ok(r) => {
+                out.push_str(&format!(
+                    "\n// island @ {:#x}: modeled={} roundtrips={}{}\n",
+                    r.start.0,
+                    r.modeled,
+                    r.skipped_roundtrips,
+                    r.refused
+                        .as_ref()
+                        .map_or(String::new(), |(va, w)| format!(" REFUSED@{va:#x}:{w}"))
+                ));
+                out.push_str(&r.c_source);
+            }
+            Err(e) => out.push_str(&format!("\n// island @ {:#x}: lift error {e:?}\n", start.0)),
+        }
+    }
+    Some(out)
 }
 
 /// Import slots from the image's own import directory, so the decompiler can
@@ -214,6 +256,14 @@ fn go(o: &Options) -> Result<()> {
     for rva in &o.rvas {
         targets.push((format!("vm_{rva:x}"), format!("vm_{rva:x}"), *rva));
     }
+    // Translate lane also recovers the native FP islands: VMProtect keeps floating
+    // point NATIVE and threads it through VM round-trips, so the per-entry VM
+    // translation below never contains it. Emit the devirtualized FP math once.
+    if o.translate {
+        if let Some(c) = devirt_fp_islands(&pe) {
+            println!("// ==== native FP islands (the float computation)\n{c}");
+        }
+    }
     for (full, short, stub) in targets {
         // Keep the full mangled symbol in a comment; use the short readable name
         // as the function identifier.
@@ -221,6 +271,11 @@ fn go(o: &Options) -> Result<()> {
             println!("// ==== {short} [{stub:#x}]");
         } else {
             println!("// ==== {short} [{stub:#x}]  ({full})");
+        }
+        if o.translate {
+            translate_entry(&pe, &mapped, stub);
+            println!();
+            continue;
         }
         if o.wf {
             // Explicit whole-function devirt: run the engine directly.
@@ -249,9 +304,37 @@ fn whole_function_fallback(o: &Options, pe: &PeImage<'_>, short: &str, stub: u32
     if !o.wf && !vmpx_vm::symbolic_hook::multi_stage_codec_enabled() {
         return;
     }
+    // STATIC dispatch oracle: read VMProtect's stack-relative handler table with
+    // the follower and seed wf's `symbolic_hook` (the same channel a --dynamic
+    // detonation uses), so wf resolves dispatches it otherwise can't -- no run.
+    // Only when no detonation oracle is already installed.
+    let seeded_here = if vmpx_vm::symbolic_hook::has_dispatch_oracle() {
+        0
+    } else {
+        let opts = vmpx_disasm::FollowOptions {
+            collect_roles: true,
+            max_steps: 800_000,
+            ..Default::default()
+        };
+        let edges = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vmpx_disasm::resolve_dispatch_oracle(pe, pe.data(), stub, &opts)
+        }))
+        .unwrap_or_default();
+        let n = edges.len();
+        if n > 0 {
+            if std::env::var_os("VMPX_FOLLOW_DEBUG").is_some() {
+                eprintln!("[wf-seed] {short}: follower resolved {n} dispatch site(s) -> oracle");
+            }
+            vmpx_vm::symbolic_hook::set_dispatch_oracle(edges);
+        }
+        n
+    };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         vmpx_mutation::wholefn::devirt_whole_function_auto(pe, Rva(stub), None, 8_000)
     }));
+    if seeded_here > 0 {
+        vmpx_vm::symbolic_hook::clear_dispatch_oracle();
+    }
     match result {
         Ok(r) if !r.exits.is_empty() => {
             println!("// {short}: whole-function devirt fallback (experimental, unproven):");
@@ -265,6 +348,781 @@ fn whole_function_fallback(o: &Options, pe: &PeImage<'_>, short: &str, stub: u32
             print!("{}", r.pseudocode);
         }
         Err(_) => println!("// {short}: whole-function devirt fallback panicked"),
+    }
+}
+
+/// Fast pure VM->x86 translation of one entry: recover the VM CFG with the
+/// translation levers (cfg-converge so loops close on (VIP,key); indirect-on-
+/// unresolved so an unresolved/opaque transfer lowers to an indirect dispatch
+/// instead of stalling), then `translate_vm_cfg` + `compile`. No `auto`
+/// pipeline. Translates the dispatch MECHANISM, so a runtime-indexed VM access
+/// is emitted as faithful x86 rather than requiring static resolution.
+/// Writes a compact, human-readable listing of the recovered VM CFG: per block,
+/// its address/exit/boundary, any native-call selector layout, and the decoded
+/// handler stream (semantic, operand, vsp_delta, widths); then the edges.
+fn dump_vm_cfg(cfg: &vmpx_vm::VmCfg, path: &str) {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "VM CFG entry={:#x} blocks={} edges={} complete={} stalls={}",
+        cfg.entry.0,
+        cfg.blocks.len(),
+        cfg.edges.len(),
+        cfg.is_complete(),
+        cfg.stalls.len()
+    );
+    // Index blocks by address for stable L# labels matching recovery order.
+    let order: Vec<_> = cfg.blocks.keys().copied().collect();
+    let label = |va: vmpx_pe::Va| {
+        order
+            .iter()
+            .position(|k| *k == va)
+            .map_or_else(|| format!("{:#x}", va.0), |i| format!("L{i}"))
+    };
+    for (i, (va, b)) in cfg.blocks.iter().enumerate() {
+        let _ = writeln!(
+            s,
+            "\nL{i} @ {:#x}  exit={:?}  boundary={}  instrs={}",
+            va.0,
+            b.exit,
+            b.boundary_handler
+                .map_or_else(|| "-".to_owned(), |h| format!("{:#x}", h.0)),
+            b.instructions.len()
+        );
+        if let Some(nc) = &b.native_call {
+            let _ = writeln!(
+                s,
+                "   native_call: selector={} vsp_delta={} target@vsp+{} reg_args={:?} stack_args={:?}",
+                nc.selector,
+                nc.vsp_delta,
+                nc.target_stack_offset,
+                nc.register_argument_offsets,
+                nc.stack_argument_offsets
+            );
+        }
+        if let Some(ex) = &b.vm_exit {
+            let _ = writeln!(s, "   vm_exit: {ex:?}");
+        }
+        for (j, ins) in b.instructions.iter().enumerate() {
+            let op = ins
+                .operand
+                .map_or_else(String::new, |o| format!(" op={o:#x}"));
+            let vd = ins
+                .vsp_delta
+                .map_or_else(String::new, |d| format!(" vsp_delta={d}"));
+            let iw = ins
+                .input_width
+                .map_or_else(String::new, |w| format!(" iw={w:?}"));
+            let ow = ins
+                .operation_width
+                .map_or_else(String::new, |w| format!(" ow={w:?}"));
+            // Skip pure VM-internal dispatch noise to keep the listing readable.
+            if matches!(ins.semantic, vmpx_vm::VmHandlerSemantic::Dispatch) {
+                continue;
+            }
+            let _ = writeln!(s, "   {j:3} {:?}{op}{vd}{iw}{ow}", ins.semantic);
+        }
+    }
+    let _ = writeln!(s, "\nedges:");
+    for e in &cfg.edges {
+        let _ = writeln!(
+            s,
+            "   {} -> {}  ({:?})",
+            label(e.from),
+            label(e.to),
+            e.kind
+        );
+    }
+    for st in &cfg.stalls {
+        let _ = writeln!(s, "stall @ {:#x}: {}", st.block.0, st.reason);
+    }
+    let _ = std::fs::write(path, s);
+}
+
+/// Bridge a recovered `NativeExpr` to a `vmpx_vm::Expr` (what the SMT gate
+/// consumes). Returns `None` for an intrinsic (flag ops the gate does not model)
+/// or a construction error -- a conservative bail that just skips simplification.
+#[cfg(feature = "smt-z3")]
+fn bridge_expr(e: &vmpx_disasm::NativeExpr) -> Option<vmpx_vm::Expr> {
+    use vmpx_disasm::{BinOp, NativeNode, Resize, UnOp, Width};
+    use vmpx_vm::{BinaryOp, BitWidth, Expr, ResizeOp, UnaryOp};
+    let bw = |w: Width| match w {
+        Width::W8 => BitWidth::W8,
+        Width::W16 => BitWidth::W16,
+        Width::W32 => BitWidth::W32,
+        Width::W64 => BitWidth::W64,
+    };
+    Some(match e.node() {
+        NativeNode::Const { width, value } => Expr::constant(bw(*width), *value),
+        NativeNode::Input { width, name } => Expr::register(bw(*width), name.clone()),
+        NativeNode::Load { width, address } => Expr::load(bw(*width), bridge_expr(address)?),
+        NativeNode::Unary { op, value } => {
+            let o = match op {
+                UnOp::Not => UnaryOp::Not,
+                UnOp::Neg => UnaryOp::Neg,
+            };
+            Expr::unary(o, bridge_expr(value)?)
+        }
+        NativeNode::Binary { op, left, right } => {
+            let o = match op {
+                BinOp::Add => BinaryOp::Add,
+                BinOp::Sub => BinaryOp::Sub,
+                BinOp::Mul => BinaryOp::Mul,
+                BinOp::And => BinaryOp::And,
+                BinOp::Or => BinaryOp::Or,
+                BinOp::Xor => BinaryOp::Xor,
+                BinOp::Shl => BinaryOp::Shl,
+                BinOp::Shr => BinaryOp::Shr,
+                BinOp::Sar => BinaryOp::Sar,
+                BinOp::Rol => BinaryOp::Rol,
+                BinOp::Ror => BinaryOp::Ror,
+            };
+            Expr::binary(o, bridge_expr(left)?, bridge_expr(right)?).ok()?
+        }
+        NativeNode::Resize { kind, width, value } => {
+            let o = match kind {
+                Resize::Truncate => ResizeOp::Truncate,
+                Resize::ZeroExtend => ResizeOp::ZeroExtend,
+                Resize::SignExtend => ResizeOp::SignExtend,
+            };
+            Expr::resize(o, bw(*width), bridge_expr(value)?).ok()?
+        }
+        NativeNode::Intrinsic { .. } => return None,
+    })
+}
+
+/// SMT-verified algebraic collapse of a bitwise gate over up to 3 variables
+/// (VMProtect's per-byte NOR/NAND/XOR gates). A bitwise `f` equals its algebraic
+/// normal form `XOR_{s⊆vars} (coeff[s] & AND_{j∈s} var_j)`, with the per-bit
+/// coefficients recovered by a GF(2) Mobius transform over the `2^k` corner
+/// evaluations (exact `eval`). z3 then PROVES the candidate equivalent before we
+/// accept it, so the output stays sound: a non-bitwise or >3-var `f` fails the
+/// proof (or is skipped) and is left in CSE form.
+#[cfg(feature = "smt-z3")]
+fn smt_simplify(e: &vmpx_disasm::NativeExpr) -> Option<vmpx_disasm::NativeExpr> {
+    use vmpx_disasm::{Algebra, BinOp, NativeAlgebra, NativeExpr, NativeNode};
+    use vmpx_verify::{Verdict, smt::SmtGate};
+    // Collect distinct Input leaves; bail on Load/Intrinsic (not a pure bitwise
+    // function of registers/temps).
+    fn walk(e: &NativeExpr, names: &mut std::collections::BTreeSet<String>, ok: &mut bool) {
+        match e.node() {
+            NativeNode::Input { name, .. } => {
+                names.insert(name.clone());
+            }
+            NativeNode::Load { .. } | NativeNode::Intrinsic { .. } => *ok = false,
+            NativeNode::Const { .. } => {}
+            NativeNode::Unary { value, .. } | NativeNode::Resize { value, .. } => walk(value, names, ok),
+            NativeNode::Binary { left, right, .. } => {
+                walk(left, names, ok);
+                walk(right, names, ok);
+            }
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let mut ok = true;
+    walk(e, &mut names, &mut ok);
+    let vars: Vec<String> = names.into_iter().collect();
+    let k = vars.len();
+    if !ok || k == 0 || k > 3 {
+        return None;
+    }
+    let w = e.width();
+    let mask = w.mask();
+    // Evaluate f at every corner of the k-dim {0,mask} hypercube.
+    let corner = |c: usize| -> Option<u64> {
+        e.eval(
+            &|n: &str| {
+                vars.iter()
+                    .position(|v| v == n)
+                    .map_or(0, |j| if (c >> j) & 1 == 1 { mask } else { 0 })
+            },
+            &|_, _| 0,
+        )
+    };
+    let mut coeff: Vec<u64> = (0..(1usize << k)).map(corner).collect::<Option<_>>()?;
+    // GF(2) Mobius transform -> per-bit algebraic-normal-form coefficients: if f
+    // is bitwise, `f = XOR_s ( coeff[s] & AND_{j in s} var_j )` exactly.
+    for j in 0..k {
+        for s in 0..(1usize << k) {
+            if (s >> j) & 1 == 1 {
+                coeff[s] ^= coeff[s ^ (1 << j)];
+            }
+        }
+    }
+    let alg = NativeAlgebra;
+    let mut cand = alg.constant(w, coeff[0] & mask); // s = empty set: the constant term
+    for s in 1..(1usize << k) {
+        let m = coeff[s] & mask;
+        if m == 0 {
+            continue;
+        }
+        // AND of the variables in subset s.
+        let mut prod: Option<vmpx_disasm::NativeExpr> = None;
+        for (j, v) in vars.iter().enumerate() {
+            if (s >> j) & 1 == 1 {
+                let xe = alg.input(w, v);
+                prod = Some(match prod {
+                    Some(p) => alg.binary(BinOp::And, p, xe).ok()?,
+                    None => xe,
+                });
+            }
+        }
+        let term = alg.binary(BinOp::And, prod?, alg.constant(w, m)).ok()?;
+        cand = alg.binary(BinOp::Xor, cand, term).ok()?;
+    }
+    let (eo, co) = (bridge_expr(e)?, bridge_expr(&cand)?);
+    // max_bits=16: ≤16-bit var spaces verify by exhaustion, wider ones via z3.
+    matches!(SmtGate.verify_bounded(&eo, &co, 16), Verdict::Proven).then_some(cand)
+}
+
+#[cfg(not(feature = "smt-z3"))]
+fn smt_simplify(_e: &vmpx_disasm::NativeExpr) -> Option<vmpx_disasm::NativeExpr> {
+    None
+}
+
+/// Sanitize a recovered leaf name (`rdi_in`, `cf_in`, `t3`, …) to a valid C id.
+fn c_ident(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{s}")
+    } else {
+        s
+    }
+}
+
+/// Emit a recovered `NativeExpr` as readable three-address C: every operation
+/// becomes its own `uint64_t vN = …;` line (so no single unreadable mega-line),
+/// with a structural memo so a shared sub-expression is computed once. Constants
+/// and leaves stay inline. Width-sensitive ops use the prelude helpers so the C
+/// matches the IR's fixed-width semantics exactly. Returns the atom/var for `e`.
+fn render_c(
+    e: &vmpx_disasm::NativeExpr,
+    stmts: &mut Vec<String>,
+    memo: &mut std::collections::HashMap<vmpx_disasm::NativeExpr, String>,
+    ctr: &mut usize,
+    inputs: &mut std::collections::BTreeSet<String>,
+) -> String {
+    use vmpx_disasm::{BinOp, NativeNode, Resize, UnOp};
+    if let Some(v) = memo.get(e) {
+        return v.clone();
+    }
+    match e.node() {
+        NativeNode::Const { value, width } => return format!("UINT64_C(0x{:x})", width.truncate(*value)),
+        NativeNode::Input { name, .. } => {
+            let id = c_ident(name);
+            inputs.insert(id.clone());
+            return id;
+        }
+        _ => {}
+    }
+    let w = e.width().bits();
+    let rhs = match e.node() {
+        NativeNode::Load { width, address } => {
+            let a = render_c(address, stmts, memo, ctr, inputs);
+            format!("mem_read{}({a})", width.bits())
+        }
+        NativeNode::Unary { op, value } => {
+            let x = render_c(value, stmts, memo, ctr, inputs);
+            match op {
+                UnOp::Not => format!("not_({x}, {w})"),
+                UnOp::Neg => format!("neg_({x}, {w})"),
+            }
+        }
+        NativeNode::Binary { op, left, right } => {
+            let a = render_c(left, stmts, memo, ctr, inputs);
+            let b = render_c(right, stmts, memo, ctr, inputs);
+            match op {
+                BinOp::And => format!("({a} & {b})"),
+                BinOp::Or => format!("({a} | {b})"),
+                BinOp::Xor => format!("({a} ^ {b})"),
+                BinOp::Add => format!("add_({a}, {b}, {w})"),
+                BinOp::Sub => format!("sub_({a}, {b}, {w})"),
+                BinOp::Mul => format!("mul_({a}, {b}, {w})"),
+                BinOp::Shl => format!("shl_({a}, {b}, {w})"),
+                BinOp::Shr => format!("shr_({a}, {b}, {w})"),
+                BinOp::Sar => format!("sar_({a}, {b}, {w})"),
+                BinOp::Rol => format!("rol_({a}, {b}, {w})"),
+                BinOp::Ror => format!("ror_({a}, {b}, {w})"),
+            }
+        }
+        NativeNode::Resize { kind, width, value } => {
+            let from = value.width().bits();
+            let x = render_c(value, stmts, memo, ctr, inputs);
+            match kind {
+                Resize::Truncate => format!("trunc_({x}, {})", width.bits()),
+                Resize::ZeroExtend => format!("trunc_({x}, {from})"),
+                Resize::SignExtend => format!("sext_({x}, {from}, {})", width.bits()),
+            }
+        }
+        NativeNode::Intrinsic { name, args, .. } => {
+            let a: Vec<String> = args.iter().map(|g| render_c(g, stmts, memo, ctr, inputs)).collect();
+            format!("intrin(\"{}\", {})", name, if a.is_empty() { "0".into() } else { a.join(", ") })
+        }
+        NativeNode::Const { .. } | NativeNode::Input { .. } => unreachable!(),
+    };
+    let v = format!("v{}", *ctr);
+    *ctr += 1;
+    stmts.push(format!("  uint64_t {v} = {rhs};"));
+    memo.insert(e.clone(), v.clone());
+    v
+}
+
+/// The fixed-width-semantics C prelude the emitted code relies on. Matches the
+/// IR's `eval_binary`/`eval_resize` exactly (mathematical shifts: a count >=
+/// width yields 0; rotates taken mod width). Memory and unknown intrinsics are
+/// stubbed (the user keeps runtime VM-context reads as external): `mem_readN`
+/// and `intrin` are weak stubs to override with the real context.
+fn c_prelude() -> &'static str {
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdarg.h>\n\
+     static uint64_t MASK(unsigned w){return w>=64?~0ULL:((1ULL<<w)-1);}\n\
+     static uint64_t not_(uint64_t x,unsigned w){return (~x)&MASK(w);}\n\
+     static uint64_t neg_(uint64_t x,unsigned w){return ((uint64_t)(-(int64_t)x))&MASK(w);}\n\
+     static uint64_t add_(uint64_t a,uint64_t b,unsigned w){return (a+b)&MASK(w);}\n\
+     static uint64_t sub_(uint64_t a,uint64_t b,unsigned w){return (a-b)&MASK(w);}\n\
+     static uint64_t mul_(uint64_t a,uint64_t b,unsigned w){return (a*b)&MASK(w);}\n\
+     static uint64_t shl_(uint64_t a,uint64_t b,unsigned w){a&=MASK(w);return b>=w?0:((a<<b)&MASK(w));}\n\
+     static uint64_t shr_(uint64_t a,uint64_t b,unsigned w){a&=MASK(w);return b>=w?0:(a>>b);}\n\
+     static uint64_t sar_(uint64_t a,uint64_t b,unsigned w){a&=MASK(w);uint64_t s=(a>>(w-1))&1;uint64_t f=s?MASK(w):0;if(b>=w)return f;return ((a>>b)|(b?(f<<(w-b)):0))&MASK(w);}\n\
+     static uint64_t rol_(uint64_t a,uint64_t b,unsigned w){a&=MASK(w);b%=w;return b?(((a<<b)|(a>>(w-b)))&MASK(w)):a;}\n\
+     static uint64_t ror_(uint64_t a,uint64_t b,unsigned w){a&=MASK(w);b%=w;return b?(((a>>b)|(a<<(w-b)))&MASK(w)):a;}\n\
+     static uint64_t trunc_(uint64_t x,unsigned w){return x&MASK(w);}\n\
+     static uint64_t sext_(uint64_t x,unsigned from,unsigned to){x&=MASK(from);uint64_t s=(x>>(from-1))&1;if(s)x|=~MASK(from);return x&MASK(to);}\n\
+     /* runtime VM-context memory: OPAQUE (volatile) so an optimizer keeps every\n\
+        load and the computation around it instead of folding it to a constant --\n\
+        override these to run against real context. */\n\
+     uint64_t VMPX_CTX = 0;\n\
+     __attribute__((noinline)) uint64_t mem_read8(uint64_t a){ volatile uint64_t v=VMPX_CTX^a; return v&0xff; }\n\
+     __attribute__((noinline)) uint64_t mem_read16(uint64_t a){ volatile uint64_t v=VMPX_CTX^a; return v&0xffff; }\n\
+     __attribute__((noinline)) uint64_t mem_read32(uint64_t a){ volatile uint64_t v=VMPX_CTX^a; return v&0xffffffff; }\n\
+     __attribute__((noinline)) uint64_t mem_read64(uint64_t a){ volatile uint64_t v=VMPX_CTX^a; return v; }\n\
+     __attribute__((noinline)) uint64_t intrin(const char*n,...){ volatile uint64_t v=(uint64_t)(uintptr_t)n; return v&1; }\n"
+}
+
+/// Emit the whole recovered VM function as a standalone, readable C translation
+/// unit: prelude + the SSA temp definitions + the virtual-instruction stream
+/// (one computed `push` per line), each decomposed to three-address form.
+fn emit_c_function(fb: &vmpx_disasm::FollowerBootstrap, rva: u32, as_dll: bool) -> String {
+    let mut out = String::new();
+    out.push_str(c_prelude());
+    let mut memo: std::collections::HashMap<vmpx_disasm::NativeExpr, String> = std::collections::HashMap::new();
+    let mut inputs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut ctr = 0usize;
+    // Emit the temp definitions first (creation order == dependency order).
+    let mut temp_body = String::new();
+    for (name, def) in &fb.widen_defs {
+        let def = smt_simplify(def).unwrap_or_else(|| def.clone());
+        let mut stmts = Vec::new();
+        let v = render_c(&def, &mut stmts, &mut memo, &mut ctr, &mut inputs);
+        for s in &stmts {
+            temp_body.push_str(s);
+            temp_body.push('\n');
+        }
+        let id = c_ident(name);
+        temp_body.push_str(&format!("  uint64_t {id} = {v};\n"));
+        // Later exprs reference this temp as an `Input{{name: t_N}}`, which
+        // render_c already emits as the identifier `t_N` -- no memo needed.
+    }
+    // Emit the virtual-instruction stream, sinking every pushed value to the
+    // caller's `vm_out[]` (a volatile observable effect). Nothing is dead, so
+    // gcc -O2 keeps and optimizes the WHOLE program instead of DCE-ing all but
+    // the last push.
+    let mut prog_body = String::new();
+    for (i, (rva_i, expr)) in fb.push_exprs.iter().enumerate() {
+        let mut stmts = Vec::new();
+        let v = render_c(expr, &mut stmts, &mut memo, &mut ctr, &mut inputs);
+        for s in &stmts {
+            prog_body.push_str(s);
+            prog_body.push('\n');
+        }
+        prog_body.push_str(&format!("  vm_out[{i}] = {v}; // vip@{rva_i:#x}\n"));
+    }
+    let count = fb.push_exprs.len().max(1);
+    // `t{N}` ids are defined as locals, so drop them from the input set.
+    for (name, _) in &fb.widen_defs {
+        inputs.remove(&c_ident(name));
+    }
+    let mut params: Vec<String> = inputs.iter().map(|n| format!("uint64_t {n}")).collect();
+    params.push("volatile uint64_t *vm_out".to_string());
+    out.push_str(&format!("\n/* {} virtual instructions; writes each pushed value to vm_out[] */\n", fb.push_exprs.len()));
+    let export = if as_dll { "__declspec(dllexport) " } else { "" };
+    out.push_str(&format!("{export}void vm_{rva:x}({}) {{\n", params.join(", ")));
+    out.push_str("  // ---- recovered SSA temporaries ----\n");
+    out.push_str(&temp_body);
+    out.push_str("  // ---- virtual-instruction stream (observable pushes) ----\n");
+    out.push_str(&prog_body);
+    out.push_str("}\n");
+    if !as_dll {
+        // main() runs it and XOR-reduces the whole output array, so the entire
+        // recovered program is live end-to-end (gcc cannot fold any of it away).
+        let args: Vec<&str> = inputs.iter().map(|_| "0").collect();
+        let call_args = if args.is_empty() {
+            "out".to_string()
+        } else {
+            format!("{}, out", args.join(", "))
+        };
+        out.push_str(&format!(
+            "\nint main(void) {{\n  static volatile uint64_t out[{count}];\n  vm_{rva:x}({call_args});\n  \
+             uint64_t cksum = 0;\n  for (unsigned i = 0; i < {count}; i++) cksum ^= out[i];\n  \
+             printf(\"vm_{rva:x}: {} pushes, cksum=%016llx\\n\", (unsigned long long)cksum);\n  return 0;\n}}\n",
+            fb.push_exprs.len()
+        ));
+    }
+    out
+}
+
+/// The gcc-optimize round-trip pass the user asked for: emit the recovered C,
+/// compile it at gcc `-O<level>` (gcc does whole-function CSE / copy-prop / DCE /
+/// strength reduction / algebraic cleanup), then RE-DECOMPILE the optimized
+/// binary with our own native lifter in the requested `dialect`. gcc is the
+/// optimizer; `emit_direct` reads its work back as clean source.
+fn reopt_pass(c_source: &str, rva: u32, opt_level: u32, dialect: &str) -> Result<String, String> {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("vmpx_reopt_{}_{rva:x}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("tmpdir: {e}"))?;
+    let cfile = dir.join("vm.c");
+    let dll = dir.join("vm.dll");
+    std::fs::write(&cfile, c_source).map_err(|e| format!("write c: {e}"))?;
+    let out = Command::new("gcc")
+        .args(["-std=c11", &format!("-O{opt_level}"), "-w", "-shared", "-fno-asynchronous-unwind-tables", "-o"])
+        .arg(&dll)
+        .arg(&cfile)
+        .output()
+        .map_err(|e| format!("spawn gcc (is it on PATH?): {e}"))?;
+    if !out.status.success() {
+        return Err(format!("gcc -O{opt_level} failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let bytes = std::fs::read(&dll).map_err(|e| format!("read dll: {e}"))?;
+    let pe = vmpx_pe::PeImage::parse(&bytes).map_err(|e| format!("parse dll: {e:?}"))?;
+    let want = format!("vm_{rva:x}");
+    let sym_rva = pe
+        .report()
+        .exports
+        .and_then(|e| {
+            e.symbols
+                .iter()
+                .find(|s| s.name.as_deref() == Some(want.as_str()))
+                .map(|s| s.rva.0)
+        })
+        .ok_or_else(|| format!("export {want} not found in gcc dll"))?;
+    vmpx_decompile::readable::set_dialect(match dialect {
+        "" | "c" => None,
+        d => Some(d.to_owned()),
+    });
+    // Only the seed (vm_) function -- not the DLL's CRT/helper closure.
+    let opts = vmpx_decompile::direct::DirectOptions { closure_limit: 1, max_insns: 200_000, all: false };
+    let unit = vmpx_decompile::direct::emit_direct(&pe, &bytes, sym_rva, opts)?;
+    Ok(unit.text)
+}
+
+/// THREADED ENGINE: follow the VM by EXECUTION (the follower threads through the
+/// shared-dispatcher handlers the static walk cannot), recovering the virtual
+/// instruction stream one handler at a time. For VMs (VMProtect's own 3.12 GUI)
+/// whose handlers all return to one dispatcher via encrypted computed jumps --
+/// the structure the static `recover_vm_cfg` is not built for.
+fn threaded_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
+    use iced_x86::{Mnemonic, OpKind, Register};
+    let Some(fb) = vmpx_disasm::follower_bootstrap_trace(pe, data, stub, 4_000_000) else {
+        println!("// threaded: follower reached no VM dispatch from {stub:#x}");
+        return;
+    };
+    // VMPX_EMIT_C: emit the recovered function as readable three-address C.
+    // With VMPX_REOPT=<0-3> also run the gcc-optimize round-trip pass: compile
+    // the C at that -O level and re-decompile gcc's optimized output in
+    // VMPX_DIALECT (c|rust|pseudo). That IS the requested output -- stop here.
+    if std::env::var_os("VMPX_EMIT_C").is_some() {
+        if let Ok(lvl) = std::env::var("VMPX_REOPT") {
+            let level: u32 = lvl.trim().parse().unwrap_or(2).min(3);
+            let dialect = std::env::var("VMPX_DIALECT").unwrap_or_else(|_| "c".to_string());
+            let csrc = emit_c_function(&fb, stub, true);
+            match reopt_pass(&csrc, stub, level, &dialect) {
+                Ok(text) => {
+                    println!("// re-decompiled after gcc -O{level} ({dialect}):");
+                    print!("{text}");
+                }
+                Err(e) => println!("// reopt pass failed: {e}"),
+            }
+        } else {
+            print!("{}", emit_c_function(&fb, stub, false));
+        }
+        return;
+    }
+    let vsp_full = fb.vsp.clone().unwrap_or_default();
+    // The follower renders VSP as "rbp (0x..->0x..)"; keep just the register.
+    let vsp = vsp_full
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    println!(
+        "// ==== threaded VM @ {stub:#x}  ({} virtual instr(s) followed; VSP={})",
+        fb.dispatch_log.len(),
+        if vsp.is_empty() { "?" } else { &vsp }
+    );
+    // Classify one handler from its native body: the VM-stack memory effect
+    // (writes/reads at the VSP-relative operand stack) + the arithmetic it folds,
+    // skipping the key-schedule / VIP-advance / push-ret dispatch junk.
+    let classify = |handler: u64| -> String {
+        let Ok(hr) = u32::try_from(handler.wrapping_sub(pe.optional.image_base.0)) else {
+            return "?".to_owned();
+        };
+        let vspreg = vsp.to_ascii_uppercase();
+        let mut rva = vmpx_pe::Rva(hr);
+        let (mut loads, mut stores, mut ops) = (0u32, 0u32, Vec::new());
+        for _ in 0..64 {
+            let Ok(di) = vmpx_disasm::decode_one(pe, rva) else { break };
+            let ins = di.instruction;
+            if matches!(ins.flow_control(), iced_x86::FlowControl::Return) {
+                break;
+            }
+            let mem_on_vsp = ins.memory_base() != Register::None
+                && format!("{:?}", ins.memory_base()).to_ascii_uppercase() == vspreg;
+            if mem_on_vsp {
+                if ins.op0_kind() == OpKind::Memory {
+                    stores += 1;
+                } else {
+                    loads += 1;
+                }
+            }
+            match ins.mnemonic() {
+                Mnemonic::Add | Mnemonic::Sub | Mnemonic::Mul | Mnemonic::Imul | Mnemonic::And
+                | Mnemonic::Or | Mnemonic::Div | Mnemonic::Idiv
+                    if ops.len() < 4 =>
+                {
+                    ops.push(format!("{:?}", ins.mnemonic()).to_lowercase());
+                }
+                _ => {}
+            }
+            match di.next_rva() {
+                Some(n) => rva = n,
+                None => break,
+            }
+        }
+        format!(
+            "pop={loads} push={stores}{}",
+            if ops.is_empty() {
+                String::new()
+            } else {
+                format!(" alu=[{}]", ops.join(","))
+            }
+        )
+    };
+    let mut distinct = std::collections::BTreeSet::new();
+    for (i, (rva, dreg, snap)) in fb.dispatch_log.iter().enumerate() {
+        let handler = snap
+            .iter()
+            .find(|(n, _)| n == dreg)
+            .and_then(|(_, v)| *v);
+        if let Some(h) = handler {
+            distinct.insert(h);
+        }
+        // The value THIS handler pushes = the VM-stack top at the NEXT dispatch.
+        // That symbolic expression (its top-level op over the popped operands) is
+        // the handler's recovered semantic.
+        let pushed = fb
+            .stack_log
+            .get(i + 1)
+            .and_then(|(_, cells)| cells.first())
+            .filter(|s| !s.is_empty());
+        println!(
+            "//  [{i:3}] vip@{:#010x} -> handler {} : {}{}",
+            rva,
+            handler.map_or_else(|| "symbolic".to_owned(), |h| format!("{h:#x}")),
+            handler.map_or_else(String::new, classify),
+            pushed.map_or_else(String::new, |s| format!("  => push {s}")),
+        );
+    }
+    println!("// threaded: {} distinct handler(s)", distinct.len());
+    if !fb.widen_defs.is_empty() {
+        let mut collapsed = 0usize;
+        println!(
+            "// ---- SSA temp definitions ({} abstracted values; each `t{{N}}` above expands to) ----",
+            fb.widen_defs.len()
+        );
+        for (name, def) in &fb.widen_defs {
+            let rendered = match smt_simplify(def) {
+                Some(simple) => {
+                    collapsed += 1;
+                    vmpx_disasm::render_native_cse(&simple)
+                }
+                None => vmpx_disasm::render_native_cse(def),
+            };
+            println!("//   {name} = {rendered}");
+        }
+        if collapsed > 0 {
+            println!("// ---- {collapsed} gate(s) SMT-collapsed to minimal bitwise form ----");
+        }
+    }
+}
+
+fn translate_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
+    use vmpx_disasm::{FollowOptions, resolve_dispatch_oracle};
+    use vmpx_vm::{
+        EntryProfileRecoveryLimits, ObservedBranchTargets, ObservedRun, SymbolicExecutionLimits,
+        VmCfgLimits, VmDiscoveryLimits, analyze_vm_entry_at, recover_vm_cfg,
+        recover_vm_cfg_with_observed,
+    };
+    if std::env::var_os("VMPX_THREADED").is_some() {
+        threaded_entry(pe, data, stub);
+        return;
+    }
+    // Proper candidate with recovered bootstrap/seed (a bare literal fails
+    // bootstrap recovery -- "no direct call target").
+    let Some(entry) = analyze_vm_entry_at(pe, Rva(stub), VmDiscoveryLimits::default()) else {
+        println!("// translate: not a recognizable VM entry at {stub:#x}");
+        return;
+    };
+    println!(
+        "// entry: requested_rva={:#x} resolved_rva={:#x} va={:#x} seed={:?} call_target={:?} bootstrap={:?}",
+        stub, entry.rva.0, entry.va.0, entry.seed, entry.call_target, entry.bootstrap_rva
+    );
+    // Levers default ON (the converging/translation stance), each togglable
+    // OFF via env for controlled recovery experiments.
+    let off = |v: &str| std::env::var(v).as_deref() == Ok("0");
+    let b = VmCfgLimits::default();
+    let limits = VmCfgLimits {
+        max_wall_time: Some(std::time::Duration::from_secs(120)),
+        follow_cross_vm_section: !off("VMPX_X_CROSS"),
+        cfg_converge: !off("VMPX_X_CONVERGE"),
+        indirect_on_unresolved: !off("VMPX_X_INDIRECT"),
+        entry: EntryProfileRecoveryLimits {
+            symbolic: SymbolicExecutionLimits {
+                serve_read_only_when_suppressed: !off("VMPX_X_SERVE_RO"),
+                ..b.entry.symbolic
+            },
+            ..b.entry
+        },
+        ..b
+    };
+    // Recover the VM CFG. The proven static path first; if it CANNOT (the GUI's
+    // bootstrap dispatch is ambiguous to the static tracer) or comes back
+    // incomplete, let the FOLLOWER feed translate: execute the VM to resolve the
+    // real dispatch edges, seed them as observed branch targets, and re-drive the
+    // recovery -- replacing cfg-converge guesses with the follower's ground truth.
+    let proven = recover_vm_cfg(pe, &entry, limits.clone());
+    let cfg = match proven {
+        Ok(c) if c.is_complete() => c,
+        proven => {
+            let opts = FollowOptions { collect_roles: true, ..Default::default() };
+            let edges = resolve_dispatch_oracle(pe, data, entry.rva.0, &opts);
+            let fed = (!edges.is_empty()).then(|| {
+                let run = ObservedRun {
+                    branch_targets: ObservedBranchTargets::from_sites(edges),
+                    ..Default::default()
+                };
+                recover_vm_cfg_with_observed(pe, &entry, limits, &run)
+            });
+            match (fed, proven) {
+                (Some(Ok(c)), _) => {
+                    println!("// translate: follower-fed CFG (dispatch resolved by execution)");
+                    c
+                }
+                (_, Ok(c)) => c, // proven succeeded but was incomplete; still usable
+                (Some(Err(e2)), Err(e1)) => {
+                    println!("// translate: VM CFG recovery failed (proven: {e1:?}; follower-fed: {e2:?})");
+                    return;
+                }
+                (None, Err(e1)) => {
+                    println!("// translate: VM CFG recovery failed: {e1:?} (follower found no dispatch edges)");
+                    return;
+                }
+            }
+        }
+    };
+    println!(
+        "// translate: CFG blocks={} complete={}",
+        cfg.blocks.len(),
+        cfg.is_complete()
+    );
+    if let Ok(path) = std::env::var("VMPX_DUMP_CFG") {
+        dump_vm_cfg(&cfg, &path);
+        println!("// dumped recovered VM CFG to {path}");
+    }
+    let func = match vmpx_vmlift::translate_vm_cfg(&cfg) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("// translate: translate-refused: {e:?}");
+            return;
+        }
+    };
+    match vmpx_recompile::compile(&func, vmpx_recompile::CodeAddress(0x1000)) {
+        Ok(compiled) => println!(
+            "// translate: OK ops={} x86_bytes={}",
+            func.operations.len(),
+            compiled.bytes.len()
+        ),
+        Err(e) => println!("// translate: encode-refused: {e:?}"),
+    }
+    // DCE + fold the interpreter overhead away (the user's "then dce
+    // everything else, then optimise"). Observable effects stay volatile, so
+    // this collapses the VM dispatch machinery without touching the real work.
+    match vmpx_vmlift::optimize_function(&func) {
+        Ok((opt, stats)) => {
+            println!(
+                "// optimise: ops {}->{} ({} rewrites)",
+                stats.operations_before, stats.operations_after, stats.rewrites
+            );
+            match vmpx_recompile::compile(&opt, vmpx_recompile::CodeAddress(0x1000)) {
+                Ok(c) => println!("// optimise: OK x86_bytes={}", c.bytes.len()),
+                Err(e) => println!("// optimise: encode-refused: {e:?}"),
+            }
+        }
+        Err(e) => println!("// optimise: refused: {e:?}"),
+    }
+    // Static CFG-shape probe: is the translated function loop-free? `evaluate_ir`
+    // (whole-function symbolic thread, the real VM-dissolving lever) hangs on an
+    // unguarded back-edge, so measure before attempting it.
+    {
+        use vmpx_recompile::Operation;
+        let mut label_index = std::collections::HashMap::new();
+        for (i, op) in func.operations.iter().enumerate() {
+            if let Operation::Label(l) = op {
+                label_index.insert(l.0, i);
+            }
+        }
+        let (mut back_edges, mut branches, mut indirect) = (0usize, 0usize, 0usize);
+        for (i, op) in func.operations.iter().enumerate() {
+            match op {
+                Operation::Jump(l) | Operation::BranchIf { target: l, .. } => {
+                    if matches!(op, Operation::BranchIf { .. }) {
+                        branches += 1;
+                    }
+                    if label_index.get(&l.0).is_some_and(|&t| t <= i) {
+                        back_edges += 1;
+                    }
+                }
+                Operation::JumpToAddress(_) => indirect += 1,
+                _ => {}
+            }
+        }
+        println!(
+            "// shape: labels={} branches={} back_edges={} indirect_terminators={}",
+            label_index.len(),
+            branches,
+            back_edges,
+            indirect
+        );
+        // Back-edge target histogram: a few hot targets => leftover interpreter
+        // dispatcher loop (dispatch not resolved); many distinct targets =>
+        // genuine algorithm loops.
+        let mut hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        for (i, op) in func.operations.iter().enumerate() {
+            if let Operation::Jump(l) | Operation::BranchIf { target: l, .. } = op
+                && label_index.get(&l.0).is_some_and(|&t| t <= i)
+            {
+                *hist.entry(l.0).or_default() += 1;
+            }
+        }
+        let mut hist: Vec<_> = hist.into_iter().collect();
+        hist.sort_by(|a, b| b.1.cmp(&a.1));
+        print!("// back_edge_targets:");
+        for (lbl, n) in hist.iter().take(8) {
+            print!(" L{lbl}x{n}");
+        }
+        println!(" (distinct={})", hist.len());
     }
 }
 

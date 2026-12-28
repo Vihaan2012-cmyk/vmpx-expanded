@@ -139,6 +139,15 @@ fn print_report(rep: &FollowReport, start: u32, base: u64) {
     if let Some(d) = &rep.return_domain {
         println!("  return domain: {}", domain_str(d));
     }
+    if let Some(d) = &rep.xmm0_domain {
+        println!("  xmm0 domain: {}", domain_str(d));
+    }
+    if !rep.output_stores.is_empty() {
+        println!("  output stores ({}):", rep.output_stores.len());
+        for (addr, bits, dom) in &rep.output_stores {
+            println!("    *(u{bits})({addr}) = {}", domain_str(dom));
+        }
+    }
     for vm in &rep.vms {
         print_vm(vm);
     }

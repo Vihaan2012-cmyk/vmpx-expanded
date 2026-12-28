@@ -871,6 +871,36 @@ fn volatile_indices(function: &Function) -> std::collections::BTreeSet<usize> {
         .collect()
 }
 
+/// Runs the standard optimizer (DCE + folding + the full pipeline) over a
+/// translated function, keeping every observable effect (stores, loads, calls,
+/// flag restores, serializing ops) volatile so the collapse of the VM dispatch
+/// machinery never removes the real work. Returns the optimized function and
+/// the before/after/rewrite counts.
+///
+/// This is the "then DCE everything else, then optimise" half of the pure
+/// translation lane: `translate_vm_cfg` emits faithful-but-bloated per-op x86,
+/// and this folds the interpreter overhead away, leaving the routine's logic.
+///
+/// # Errors
+/// The optimizer rejected the IR (its `input_error`).
+pub fn optimize_function(function: &Function) -> Result<(Function, RecompileStats), String> {
+    let before = function.operations.len();
+    let options = OptimizeOptions {
+        volatile: volatile_indices(function),
+        ..OptimizeOptions::default()
+    };
+    let (optimized, report) = Optimizer::standard().run(function, &options);
+    if let Some(reason) = report.input_error {
+        return Err(reason);
+    }
+    let stats = RecompileStats {
+        operations_before: before,
+        operations_after: optimized.operations.len(),
+        rewrites: report.total_rewrites(),
+    };
+    Ok((optimized, stats))
+}
+
 /// One path's recovered exit and the same exit read back from the recompiled
 /// output, in one symbol universe, ready for `Obligation::from_exits`.
 #[derive(Debug)]

@@ -411,7 +411,49 @@ pub(crate) fn immediate_transform(instruction: &Instruction, width: BitWidth) ->
 /// is NOT the decoded destination itself (that would be a width/data op, not a
 /// constant mix) and whose value is const-folded from the trace prefix. Gated by
 /// the multi-stage flag and labeled unproven, like the other const-fold levers.
-fn const_folded_register_transform(
+thread_local! {
+    /// The follower's per-VA CONSISTENT concrete register values: a register whose
+    /// value is identical at every execution of that VA is a genuine constant,
+    /// even when the static const propagation lost it through dual-write
+    /// obfuscation (`xadd`, `btc`, carry chains). Keyed by instruction VA.
+    static FOLLOWER_CONSTS: std::cell::RefCell<
+        std::collections::HashMap<u64, std::collections::HashMap<Register, u64>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Seed the follower-executed per-VA constant register values (see above).
+pub(crate) fn set_follower_consts(
+    map: std::collections::HashMap<u64, std::collections::HashMap<Register, u64>>,
+) {
+    FOLLOWER_CONSTS.with(|c| *c.borrow_mut() = map);
+}
+
+/// Clear the follower constants (the caller does this after each recovery).
+pub(crate) fn clear_follower_consts() {
+    FOLLOWER_CONSTS.with(|c| c.borrow_mut().clear());
+}
+
+/// The follower's proven-constant value of `reg` at instruction VA `va`, if any.
+fn follower_const(va: u64, reg: Register) -> Option<u64> {
+    FOLLOWER_CONSTS.with(|c| c.borrow().get(&va).and_then(|m| m.get(&canonical(reg)).copied()))
+}
+
+/// `reg`'s constant value at `all_insns[position]`: the static const-propagation
+/// prefix first, then the follower's proven-constant execution value as a
+/// fallback (resolves obfuscation the static map cannot carry).
+fn const_value_at(
+    reg: Register,
+    all_insns: &[&DecodedInstruction],
+    position: usize,
+) -> Option<u64> {
+    let consts = const_map_upto(all_insns, 0, position);
+    consts
+        .get(&canonical(reg))
+        .copied()
+        .or_else(|| follower_const(all_insns.get(position)?.va.0, reg))
+}
+
+pub(crate) fn const_folded_register_transform(
     instruction: &Instruction,
     width: BitWidth,
     all_insns: &[&DecodedInstruction],
@@ -427,6 +469,10 @@ fn const_folded_register_transform(
         Mnemonic::Add => TransformOp::Add,
         Mnemonic::Sub => TransformOp::Sub,
         Mnemonic::Xor => TransformOp::Xor,
+        // Rotate by a register count (`ror dl,cl`) where the count is a provable
+        // constant -- VMProtect routes the fixed rotate through CL.
+        Mnemonic::Rol => TransformOp::Rol,
+        Mnemonic::Ror => TransformOp::Ror,
         _ => return None,
     };
     let source = instruction.op1_register();
@@ -434,14 +480,13 @@ fn const_folded_register_transform(
     if canonical(source) == canonical(instruction.op0_register()) {
         return None;
     }
-    let consts = const_map_upto(all_insns, 0, index);
-    let value = consts.get(&canonical(source)).copied()?;
-    let mask = reg_mask(usize::try_from(width.bytes()).ok()?);
-    Some(Transform {
-        op,
-        width,
-        operand: value & mask,
-    })
+    let value = const_value_at(source, all_insns, index)?;
+    let operand = match op {
+        // `Transform::apply` reduces the rotate count modulo the width itself.
+        TransformOp::Rol | TransformOp::Ror => value,
+        _ => value & reg_mask(usize::try_from(width.bytes()).ok()?),
+    };
+    Some(Transform { op, width, operand })
 }
 
 pub(crate) fn writes_register(
@@ -753,6 +798,35 @@ fn const_map_upto(
         }
     }
     consts
+}
+
+/// `lea VIP, [VIP + reg*scale + disp]` where `reg` is provably constant over the
+/// handler prefix is a CONSTANT VIP advance obfuscated through a register
+/// (VMProtect's GUI routes `+N` as `lea vip,[vip+rcx-K]` with `rcx` a folded
+/// constant, e.g. `mov ecx,C1; xor ecx,C2` then `lea r10,[r10+rcx-K]` = `+1`).
+/// Returns the folded signed delta when the instruction is this shape, else
+/// `None` (so the caller falls through to its unmodelled-write refusal).
+pub(crate) fn lea_const_vip_advance(
+    instruction: &Instruction,
+    vip: Register,
+    all_insns: &[&DecodedInstruction],
+    position: usize,
+) -> Option<i64> {
+    if instruction.mnemonic() != Mnemonic::Lea
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op0_register().size() != 8
+        || canonical(instruction.op0_register()) != canonical(vip)
+        || canonical(instruction.memory_base()) != canonical(vip)
+    {
+        return None;
+    }
+    let disp = instruction.memory_displacement64() as i64;
+    let index = instruction.memory_index();
+    if index == Register::None {
+        return Some(disp);
+    }
+    let iv = const_value_at(index, all_insns, position)? as i64;
+    Some(disp.wrapping_add(iv.wrapping_mul(i64::from(instruction.memory_index_scale()))))
 }
 
 fn is_exact_key_rebase(instruction: &Instruction, key: Register, vip: Register) -> bool {
@@ -1480,6 +1554,7 @@ fn attempt_table_indexed_candidate(
     let mut vip_delta = 0_i64;
     let mut table_load: Option<(Register, u32, BitWidth, usize)> = None;
     let mut handler_add_index = None;
+    let all_steps = decoded;
     for (position, decoded) in decoded
         .iter()
         .enumerate()
@@ -1509,6 +1584,12 @@ fn attempt_table_indexed_candidate(
                 _ => unreachable!(),
             }
             .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            continue;
+        }
+        if let Some(delta) = lea_const_vip_advance(instruction, roles.vip, all_steps, position) {
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {

@@ -20,7 +20,7 @@ fn cfg_of(code: &[u8]) -> vmpx_mutation::NativeCfg {
 }
 
 fn env() -> NativeEnv {
-    NativeEnv { image_base: IMAGE, readonly: vec![(IMAGE + 0x2000, IMAGE + 0x3000)] }
+    NativeEnv { image_base: IMAGE, readonly: vec![(IMAGE + 0x2000, IMAGE + 0x3000)], ..Default::default() }
 }
 
 fn name_of(e: &Expr) -> String {

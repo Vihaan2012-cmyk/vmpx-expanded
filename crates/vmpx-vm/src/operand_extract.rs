@@ -246,7 +246,7 @@ fn attempt_keyless_operand(
     };
     let mut factory = InstructionInfoFactory::new();
     let mut first_consumer = None;
-    for decoded in active.iter().skip(1) {
+    for (position, decoded) in active.iter().enumerate().skip(1) {
         let instruction = &decoded.instruction;
         if instruction.op0_kind() == OpKind::Register
             && canonical(instruction.op0_register()) == canonical(roles.vip)
@@ -268,6 +268,14 @@ fn attempt_keyless_operand(
                 _ => vip_delta.checked_sub(delta),
             }
             .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            continue;
+        }
+        if let Some(delta) =
+            crate::dispatch_extract::lea_const_vip_advance(instruction, roles.vip, active, position)
+        {
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
@@ -397,6 +405,14 @@ fn attempt_operand(
             .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
             continue;
         }
+        if let Some(delta) =
+            crate::dispatch_extract::lea_const_vip_advance(instruction, roles.vip, active, index)
+        {
+            vip_delta = vip_delta
+                .checked_add(delta)
+                .ok_or_else(|| "VIP adjustment overflows".to_owned())?;
+            continue;
+        }
         if writes_register(&mut factory, instruction, canonical(roles.vip)) {
             return Err(format!("VIP has an unmodelled write at {}", decoded.rva));
         }
@@ -423,6 +439,14 @@ fn attempt_operand(
                 continue;
             }
             let transform = immediate_transform(instruction, width)
+                .or_else(|| {
+                    crate::dispatch_extract::const_folded_register_transform(
+                        instruction,
+                        width,
+                        active,
+                        index,
+                    )
+                })
                 .ok_or_else(|| format!("unsupported operand-register write at {}", decoded.rva))?;
             transforms.push(transform);
             last_transform_index = Some(index);
@@ -647,20 +671,31 @@ pub fn extract_operand_codecs_mode(
         // write fails closed here. Scoped to the VIP role only.
         let mut prefix_vip_delta = 0_i64;
         let mut prefix_error = None;
-        for decoded in &decoded[prefix_start..source_index] {
+        for (local, step) in decoded[prefix_start..source_index].iter().enumerate() {
             if !dispositions
-                .get(&decoded.rva)
+                .get(&step.rva)
                 .copied()
                 .is_some_and(is_active)
                 || !writes_register(
                     &mut InstructionInfoFactory::new(),
-                    &decoded.instruction,
+                    &step.instruction,
                     canonical(roles.vip),
                 )
             {
                 continue;
             }
-            let Some(delta) = vip_self_offset_delta(&decoded.instruction, roles.vip) else {
+            // Pure-displacement self-offset, OR a `lea vip,[vip+reg-K]` whose
+            // register is a provable constant (VMProtect's GUI routes `+N`
+            // through a register), folded over the trace prefix.
+            let delta = vip_self_offset_delta(&step.instruction, roles.vip).or_else(|| {
+                crate::dispatch_extract::lea_const_vip_advance(
+                    &step.instruction,
+                    roles.vip,
+                    &decoded,
+                    prefix_start + local,
+                )
+            });
+            let Some(delta) = delta else {
                 prefix_error = Some(format!(
                     "{} VIP has an unmodelled pre-source write at {}",
                     if direction == BytecodeDirection::Descending {
@@ -668,7 +703,7 @@ pub fn extract_operand_codecs_mode(
                     } else {
                         "ascending"
                     },
-                    decoded.rva
+                    step.rva
                 ));
                 break;
             };

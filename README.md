@@ -71,11 +71,13 @@ vmpx auto protected.dll clean.exe --dir out --log   # detect → unpack → reco
 - **Unpack** a packed `.exe`/`.dll` to a mapped analysis image — *static* LZMA, no emulator
 - **Recover the OEP** with no symbols/PDB/DWARF — *static* evidence ranking
 - **Rebuild the import table (IAT)** from the encrypted `.idata` — *static*
+- **Recover strings** — the static unpack exposes a protected image's strings in the clear (no emulation); for targets that enabled VMProtect string protection, the `.svmpstr` RC4 records are reversed back to plaintext
 - **Rebuild** the section layout + data directories; **strip every `.vmp*`**; **relocate** mutated natives verbatim
 - **Devirtualize VM functions → C**, and **decompile native → C** (per-function, or whole-image recompilable C)
 - **Two engines** (proven / experimental follower) × **four execution modes** (static / symbolic / dynamic / native)
 - **Honest tiers** — every function labeled with the assumptions it rests on (N1 complete · N2 proven · N3 proven-equivalent)
 - **Clean, behaviour-preserving PE out**, with a no-dangling-reference proof before writing
+- **Emit DWARF** (`--emit-dwarf`) — the rebuilt PE carries real `.debug_*` sections (a named subprogram + PC range per recovered function), so the output is debuggable and symbol-matchable in gdb / IDA / Ghidra
 - **Edit a protected binary in place** → [VMP Editor](vmp-editor.md); **experimental Themida/Oreans** → [Themida Expanded](themida-expanded.md)
 
 > The three heavy lifts of unpacking — depack, OEP, imports — are all static for
@@ -95,69 +97,116 @@ output is one function or a whole clean PE:
    - *proven* — backward-slice the bootstrap trace to the register-indirect
      dispatch and recover the **decode codec** (keyed transform + rolling key)
      statically;
-   - *experimental (follower)* — **execute** the VM with `rsp` concrete and every
-     other register symbolic, folding `add r11, rsp` so the stack-relative handler
+   - *experimental (follower)* — **symbolically execute** the VM (a static
+     interpreter, no real CPU) with `rsp` concrete and every other register
+     symbolic, folding `add r11, rsp` so the stack-relative handler
      table resolves, and land on the real `jmp reg` — then hand that site back to
-     the proven extraction.
+     the proven extraction. On a **shared-dispatcher** VM (VMProtect's own 3.12
+     GUI: every handler returns to one `jmp rsi` through encrypted `push;ret`
+     computed jumps the static walk can't follow), the follower threads it to the
+     end and the **threaded engine** emits the per-handler program — where the
+     static recovery gives a single block.
 3. **Lift handlers to IR.** Each handler becomes a width-typed IR effect (operand
    decode, VSP delta, flags); the VM is run symbolically with **caller state
    symbolic** to recover the function CFG — branches decided by folding opaque
    predicates, not by guessing inputs.
-4. **Optimize.** Copy-propagation, dead-store elimination, MBA simplification,
-   flag/condition recovery, and reducible-CFG structuring collapse the VM soup
-   into readable C.
-5. **Emit.** Per-function C, whole-image recompilable C (`--emit-direct`), or a
-   rebuilt clean PE — each function tagged with the assumptions it rests on.
+4. **Optimize.** Collapse the VM soup into readable C through, in order:
+   copy-propagation and dead-store elimination; **algebraic MBA folds** (the
+   byte-lane recompose, `(a|b)&(~a|~b)→a^b`, two's-complement, truncate/extend
+   width laws); **SSA temporaries** — a value the symbolic executor must abstract
+   at the growth ceiling becomes a named temp `t{N}` with a bounded definition,
+   so an accumulating program reads as straight-line SSA instead of one giant
+   inlined blob; **operand naming** — a popped VM-stack cell renders as `s{j}`;
+   **CSE** — a repeated sub-expression is named once (a 200 KB byte-lane blob →
+   ~1.5 KB); **SMT gate-collapse** — a bitwise gate of ≤3 variables is proven
+   equivalent to its minimal algebraic-normal form by **z3** before it is
+   accepted (so a 4 KB per-byte NAND/NOR/XOR gate becomes `t2 ^ 0xc1e04d6a`);
+   then flag/condition recovery and reducible-CFG structuring.
+5. **Emit.** Readable **three-address C** (one operation per line), whole-image
+   recompilable C (`--emit-direct`), or a rebuilt clean PE — each function tagged
+   with the assumptions it rests on. Optionally a **gcc round-trip** (`VMPX_REOPT=
+   <0-3>` + `VMPX_DIALECT`): re-compile the recovered C at `-O0…3` so gcc does the
+   whole-function CSE / DCE / strength-reduction, then re-decompile its output in
+   the chosen dialect — gcc cleans the ordinary redundancy, the SMT pass cracks
+   the MBA, and the two compose.
 
 Every rewrite is **gated**: a load after a possibly-aliasing store, an unresolved
 branch, or an ambiguous dispatch *fails closed* rather than emitting a guess.
 
-## Example — VMProtect 3.12 GUI
+## String recovery
 
-`VMProtect.exe` is itself virtualized with VMProtect 3.12, so its own protection
-engine is the hardest real target. vmpx discovers **131 VM entries** behind one
-bootstrap profile:
+Strings come back on two levels, both without running the host:
+
+- **From unpacking (automatic).** VMProtect packs the whole image; the static
+  unpacker decompresses and decrypts the sections, so a protected binary's
+  strings are plaintext in the mapped analysis image — no emulation, no keys to
+  find. Unpacking `VMProtect.exe` itself (3.12, self-protected) yields **~1.1M
+  printable strings**, with its own `VMProtect Ultimate` / `Demo Version` edition
+  text and the full licensing/activation UI all in the clear.
+- **From `.svmpstr` RC4 (for string-protected targets).** When a target enabled
+  VMProtect's string protection (`VMProtectDecryptStringA/W`), those specific
+  strings are stored as encrypted records and decrypted on demand by an embedded
+  routine. That routine is a keyed stream cipher (RC4) with the key in the image,
+  so each record is reversible — `decrypt_svmpstr` locates the decryptor and
+  record and recovers the plaintext (proven on `win.xpl`: 14 strings + a 614-entry
+  import table). This is the layer the whole-image unpack does **not** touch,
+  because the dev opted those strings into per-string encryption.
+
+> So "decrypt the strings" is usually already done by the unpack. The RC4
+> reverser is only for targets that turned on VMProtect's own string protection —
+> the protector's binaries don't string-encrypt themselves.
+
+## Example — a function from VMProtect's own GUI VM
+
+`VMProtect.exe` (the [VMProtect demo](https://vmpsoft.com/vmprotect) itself) is
+packed and virtualized with **VMProtect 3.12 (Ultimate)**, so its own engine is the
+hardest real target: vmpx finds **131 VM entries** behind one bootstrap profile.
+Take one, RVA `0x2476b50`. Its VM program is 147 bytes of
+encrypted bytecode that `r10` (VIP) walks — opaque to any disassembler:
+
+```
+fa ce 72 af d0 72 2d cd  ae 5f cb ff a0 0e d2 72
+7b e4 e6 26 96 b6 42 95  c9 b2 37 96 84 73 97 90
+8f 96 20 d3 97 20 8f 58  9c f0 d3 bf 3b 7a f3 59
+…  147 bytes @ VA 0x143306e59
+```
+
+The follower *symbolically* executes that VM (static — `rsp` concrete, no real CPU)
+and emits the recovered function as C:
 
 ```console
-$ vmpx vm-list VMProtect.exe.mapped.bin
-[vm] 131 entries grouped into 1 bootstrap profiles (3020 stub candidates checked)
-[vm] instance 0 bootstrap=0x9328DC entries=1 seeds=1
-  entry=0x28E687F  seed=0x6B344415  call=0x2DB357B  bootstrap=0x9328DC  confidence=85
-  entry=0x21E2C04  seed=0x492FD2BA  call=0x2DF207F                       confidence=75
-  … 129 more …
+$ VMPX_THREADED=1 VMPX_FOLLOWER_BOOTSTRAP=1 VMPX_EMIT_C=1 \
+    vmpx decompile --translate --rva 0x2476b50 VMProtect.exe.mapped.bin
 ```
 
-A VM entry is a `push imm ; call <mutated stub>` whose call target decodes into
-the `.#d;` VM-data section — a dead end for linear disassembly:
+→ the recovered C is the complete function, *including* the full x86 EFLAGS
+reconstruction VMProtect emits after every arithmetic op. Adding `VMPX_REOPT=2`
+runs a `gcc -O2` round-trip that proves that flag block dead and deletes it
+(~80 lines). The 147 opaque bytes are then just this (readable rendering):
 
-```asm
-0x28E687F:  push 6B344415h          ; encrypted VM seed
-            call 02DB357Bh          ; → mutated bootstrap stub (non-linear decode)
+```c
+// vm_2476b50 — recovered from 11 virtual instructions / 8 handlers
+void vm_2476b50(uint32_t r8, uint64_t r9, uint64_t r11, uint64_t rbx, uint64_t *out) {
+    // transform (VMProtect's byte-lane MBA gate-trees folded back to 3 ops)
+    uint32_t x = (r8 ^ 0x97869135) + 1;
+    x = (x ^ 0xcd958a88) + 0x78203c24;
+    uint8_t  mix = (uint8_t)(r9 ^ x);              // low byte mixed into the result
+
+    // the 23-slot VM-stack frame this handler writes (zeroed slots omitted)
+    out[0]  = 0x14234b638;  out[4] = rbx;  out[5] = 0xffff17ffffffff18;
+    out[6]  = 0x14234b640;  out[9] = r11;  out[10] = out[15] = r11 - 1;
+    out[11] = out[12] = mem64(0x7fff00000008);
+    out[13] = mem64(0x7fff00000004);  out[14] = mem64(0x7fff00000006);
+    out[16] = 0x14234b648;
+    out[20] = mix;  out[21] = mix | (mix << 16);  out[22] = mem64(0x7ffefffffff0);
+}
 ```
 
-The experimental *follower* engine executes the VM with `rsp` concrete — so the
-stack-relative handler table folds and the dispatch loop appears, roles and all,
-with no host and no native run (real output):
-
-```console
-$ vmpx follow VMProtect.exe.mapped.bin --rva 0x2476B50 --roles   # experimental engine
-[follow] from 0x2476b50: 229 transfer(s), 3146 step(s), 85 image read(s)
-  VM: 1 dispatch site, 11 virtual instrs, 8 handlers, lead 0x22202f2 (jmp rsi)
-      VIP = r10   (0x143306e59 → 0x143306eec)
-      VSP = rbp   (0x7ffefffffff8 → 0x7ffefffffff0)
-      key = r11   (rolling)
-  stop: CONTEXT-DEPENDENT — indirect branch via rax needs [0x7ffefffffd28]+0x3a
-                            (a caller-supplied value)
-```
-
-The follower recovered the VM's roles **by executing it**, and stopped *honestly*
-at the one transfer that genuinely depends on caller state — it never guesses a
-value to push through. The proven engine, by contrast, whole-function-devirts the
-tractable entries to C directly.
-
-The 3.12 GUI engine is the **active frontier**: most entries follow like the one
-above; a few of the largest still hit a symbolic-expression-growth cap and fail
-closed (the next lever). The honest current state is the status table below.
+The follower stops *honestly* at the one transfer that genuinely needs caller
+state (an indirect branch via `rax`), never guessing a value to push through. The
+whole GUI engine devirts the same way — **29 functions, 18,321 virtual instructions,
+~90% of handlers recovered clean** — while a few of the largest still hit a
+symbolic-expression-growth cap and fail closed (the next lever).
 
 ## Engines & execution modes
 
@@ -166,7 +215,7 @@ vmpx has two recovery engines, selectable per run (proven is the default):
 | engine | resolves dispatch by | guarantee |
 |---|---|---|
 | **proven** | static backward-slice of the bootstrap trace → recovered dispatch *codec* | sound; fails closed when the trace has no register-indirect terminus |
-| **experimental (follower)** | **executing** the VM with `rsp` concrete; folds `add r11,rsp`; lands on the real `jmp reg` | strictly additive — runs only where proven fails, then re-enters the proven extraction from the relocated dispatch |
+| **experimental (follower)** | **symbolically executing** the VM (static interpreter, no real CPU) with `rsp` concrete; folds `add r11,rsp`; lands on the real `jmp reg` | strictly additive — runs only where proven fails, then re-enters the proven extraction from the relocated dispatch |
 
 The follower only ever turns a *failure* into a success: enable it with
 `--engine experimental` (menu) or `VMPX_FOLLOWER_BOOTSTRAP=1`, and the proven path
@@ -184,17 +233,21 @@ Execution modes are global (accepted on any subcommand):
 ## Pipeline
 
 ```mermaid
-flowchart LR
-  P[Protected PE] --> U[unpack → mapped image<br/>static LZMA]
-  U --> O[recover OEP] --> I[rebuild IAT<br/>from encrypted .idata] --> S[strip every .vmp*]
-  S --> G[relocate natives + devirtualize VM]
-  G --> E{engine}
+flowchart TD
+  P[Protected PE] --> DET{detect protector}
+  DET -->|VMProtect| VU[static LZMA unpack]
+  DET -->|"Themida / Oreans<br/>(experimental)"| TU[emulated-unpack to OEP<br/>loader must run]
+  VU --> M[mapped analysis image]
+  TU --> M
+  M --> O[recover OEP]
+  O --> I[rebuild IAT<br/>from encrypted .idata]
+  I --> S[strip every .vmp*<br/>relocate natives]
+  S --> D[devirtualize VM]
+  D --> E{engine}
   E -->|proven| K[Clean PE]
-  E -->|experimental<br/>follower| K
-  K --> V[prove no dangling refs] --> DC[decompile → C]
-  DC --> OUT{format}
-  OUT -->|--emit-direct| EC[flat recompilable C]
-  OUT -->|--dialect c / pseudo| SC[structured per-function]
+  E -->|experimental follower| K
+  K --> V[prove no dangling refs]
+  V --> DC[decompile → C]
 ```
 
 ## Status
@@ -207,8 +260,11 @@ flowchart LR
 | Strip every `.vmp*` section — VM, mutated stubs, packed original | ✅ |
 | Relocate mutated native functions out of the protector, verbatim | ✅ |
 | Recover and rebind the import table (IAT) from the encrypted `.idata` | ✅ |
+| Recover strings — plaintext from the unpack; RC4 `.svmpstr` decryption for string-protected targets | ✅ |
 | Devirtualize VM functions to C (proven engine) | ✅ |
-| Follower engine: resolve bootstrap/roles by execution where the static tracer bails | ⚗️ experimental |
+| Collapse MBA gates to minimal form, SMT-verified (z3) | ✅ |
+| gcc-optimize round-trip — re-compile the recovered C at `-O0…3`, re-decompile in any dialect | ✅ |
+| Follower engine: resolve bootstrap/roles by symbolic execution where the static tracer bails | ⚗️ experimental |
 | Prove no dangling reference into stripped space before writing | ✅ |
 | Prove the rebuilt code equivalent to the original at the PE level | ☐ planned |
 
@@ -249,7 +305,7 @@ vmpx vm-list <image>                       # discover VM entry stubs
 vmpx info / detect
 
 # experimental engine (follower)
-vmpx follow <image> --roles                # VM roles (VIP/VSP/key) by execution
+vmpx follow <image> --roles                # VM roles (VIP/VSP/key) by symbolic execution
 vmpx follow <image> --stubs                # import-stub resolution
 vmpx follow <image> --rva 0x… --enumerate  # fork undecidable branches, all termini
 

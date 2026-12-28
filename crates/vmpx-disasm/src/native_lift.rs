@@ -348,7 +348,19 @@ pub struct LiftOptions {
     /// For the readable/recompilable decompile only, never for an x86-equivalence
     /// proof against ground truth.
     pub plain_unprovable_load: bool,
+    /// Serve GS/FS (TEB/PEB) accesses from a synthetic thread-environment base
+    /// (`SYNTHETIC_TEB_BASE`) instead of ignoring the segment. VMProtect's VM is
+    /// woven with TEB-relative anti-analysis reads; serving a synthetic (mostly
+    /// zero) TEB lets them resolve so the follow proceeds. A devirt modeling
+    /// assumption, off by default.
+    pub serve_teb: bool,
 }
+
+/// Synthetic thread-environment (TEB) base for `serve_teb`: below the modeled
+/// stack region (0x7f00…) and above the image, so a GS/FS read lands in its own
+/// zone where unmodeled fields read 0 (e.g. PEB.BeingDebugged = 0 → "not
+/// debugged", the pass path for VMProtect's anti-debug probes).
+pub const SYNTHETIC_TEB_BASE: u64 = 0x7E00_0000_0000;
 
 /// Dynamic-assist: instruction VAs of loads a detonation observed to always read
 /// image memory (never the stack frame). Set once before a bulk decompile from a
@@ -367,6 +379,46 @@ pub fn set_observed_image_loads(vas: std::collections::HashSet<u64>) {
 
 fn observed_image_load(ip: u64) -> bool {
     OBSERVED_IMAGE_LOADS.get().is_some_and(|s| s.contains(&ip))
+}
+
+thread_local! {
+    /// Read-only image VA ranges `[lo, hi)` of the image currently being lifted
+    /// on this thread. Installed per-image by [`install_readonly_ranges`].
+    static READONLY_IMAGE_RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII guard that installs the read-only image VA ranges for the lifts that run
+/// on this thread while it is alive, restoring the previous set on drop.
+///
+/// A load from a *constant absolute address* inside one of these ranges is then
+/// proven disjoint from every store: the program never writes read-only memory
+/// (a store there faults), so no earlier store can have changed it and the load
+/// reads the image's own constant. This is a proof, not a modeling assumption,
+/// so a block that uses it is not marked as using an assumption.
+///
+/// Ranges are per-thread and per-image: lift a different image (or none) under
+/// its own guard (or no guard) and the rule stays conservative there, so one
+/// image's section permissions never leak into another's lift.
+#[must_use]
+pub struct ReadonlyRangesGuard(Vec<(u64, u64)>);
+
+/// Install `ranges` as the current thread's read-only image ranges until the
+/// returned guard is dropped. See [`ReadonlyRangesGuard`].
+pub fn install_readonly_ranges(ranges: Vec<(u64, u64)>) -> ReadonlyRangesGuard {
+    let prev = READONLY_IMAGE_RANGES.with(|r| r.replace(ranges));
+    ReadonlyRangesGuard(prev)
+}
+
+impl Drop for ReadonlyRangesGuard {
+    fn drop(&mut self) {
+        READONLY_IMAGE_RANGES.with(|r| *r.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+fn in_readonly_image(addr: u64) -> bool {
+    READONLY_IMAGE_RANGES
+        .with(|r| r.borrow().iter().any(|&(lo, hi)| addr >= lo && addr < hi))
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -898,6 +950,13 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             }
             other => return unsupported(format!("address index register {other:?}")),
         }
+        // Serve GS/FS (TEB/PEB) accesses from a synthetic base so VMProtect's
+        // TEB-relative anti-analysis reads resolve instead of aborting.
+        if self.options.serve_teb
+            && matches!(inst.memory_segment(), Register::GS | Register::FS)
+        {
+            disp = disp.wrapping_add(SYNTHETIC_TEB_BASE.cast_signed());
+        }
         if let Some(constant) = sym.as_ref().and_then(|s| self.alg.as_const(s)) {
             disp = disp.wrapping_add(constant.cast_signed());
             sym = None;
@@ -1069,6 +1128,24 @@ impl<'a, A: Algebra> Lifter<'a, A> {
     }
 
     fn load_at(&mut self, address: A::Expr, key: &MemKey<A::Expr>, width: Width) -> R<A::Expr> {
+        // A load from a constant absolute address in read-only image memory
+        // cannot alias ANY store: read-only memory is never written (a store
+        // there faults), so no earlier store reached it and the load reads the
+        // image's own constant. Sound (a proof, not an assumption), so it does
+        // not set `used_assumption`; scoped per-image by the caller via
+        // `install_readonly_ranges`. Unblocks f64/constant-pool loads
+        // (`movsd xmm, [rip+const]`) that otherwise refuse against a prior
+        // store through a pointer whose base cannot be related.
+        if key.sym.is_none() && key.clean && in_readonly_image(key.disp.cast_unsigned()) {
+            let read = MemoryRead {
+                address: address.clone(),
+                width,
+            };
+            if !self.reads.contains(&read) {
+                self.reads.push(read);
+            }
+            return Ok(self.alg.load(width, address));
+        }
         let assume = self.options.assume_stack_disjoint;
         let mut skipped_by_assumption = false;
         let mut deferred: Vec<DeferredAlias<A::Expr>> = Vec::new();
@@ -2222,6 +2299,17 @@ impl<'a, A: Algebra> Lifter<'a, A> {
                 )?;
                 self.write_reg(dst, fill)
             }
+            Mnemonic::Cpuid => {
+                // Anti-analysis / integrity probe inside VMProtect's VM. Model a
+                // fixed CPU identity (zeros) so the obfuscation wrapping it folds and
+                // the follow proceeds; a protected computation does not depend on the
+                // host CPUID. Writing a 32-bit reg zero-extends to the full 64.
+                Self::expect_ops(inst, 0)?;
+                for r in [Register::EAX, Register::EBX, Register::ECX, Register::EDX] {
+                    self.write_reg(r, self.k(Width::W32, 0))?;
+                }
+                Ok(())
+            }
             Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
                 self.exec_bit_test(inst, mnemonic)
             }
@@ -3257,6 +3345,27 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         self.write_operand(inst, 0, result)
     }
 
+    /// `v << n` (W64) with a constant count; a count >= 64 folds to 0 (the bits
+    /// leave the lane), since a hardware shift would mask the count to 63.
+    fn shl_const64(&mut self, v: A::Expr, n: u64) -> R<A::Expr> {
+        if n >= 64 {
+            Ok(self.k(Width::W64, 0))
+        } else {
+            let c = self.k(Width::W64, n);
+            self.bin(BinOp::Shl, v, c)
+        }
+    }
+
+    /// `v >> n` (W64) with a constant count; a count >= 64 folds to 0.
+    fn shr_const64(&mut self, v: A::Expr, n: u64) -> R<A::Expr> {
+        if n >= 64 {
+            Ok(self.k(Width::W64, 0))
+        } else {
+            let c = self.k(Width::W64, n);
+            self.bin(BinOp::Shr, v, c)
+        }
+    }
+
     fn exec_rotate_carry(&mut self, inst: &Instruction, left: bool) -> R<()> {
         Self::expect_ops(inst, 2)?;
         let width = Self::operand_width(inst, 0)?;
@@ -3277,8 +3386,36 @@ impl<'a, A: Algebra> Lifter<'a, A> {
             Width::W16 => Width::W32,
             Width::W32 => Width::W64,
             Width::W64 => {
-                let count = self.k(Width::W8, raw);
-                return self.rotate_carry_opaque(inst, left, width, count);
+                // 64-bit RCR/RCL with a constant count k in 1..=64: the 65-bit rotate
+                // of [CF:value] expressed directly over 64-bit ops (no wider host type).
+                // The old opaque punt here was the root of VMProtect's VIP growth, since
+                // its MBA leans on `rcr r64, imm`.
+                let value = self.read_operand(inst, 0, width)?;
+                let cin = self.flag_value(Flag::Cf)?;
+                let cin64 = self.resize(Resize::ZeroExtend, Width::W64, cin)?;
+                let k = u64::from(k);
+                let (main, wrap, carry, cf_sh);
+                if left {
+                    // RCL: (v<<k) | (v>>(65-k)) | (cin<<(k-1)); CF' = bit (64-k).
+                    main = self.shl_const64(value.clone(), k)?;
+                    wrap = self.shr_const64(value.clone(), 65 - k)?;
+                    carry = self.shl_const64(cin64, k - 1)?;
+                    cf_sh = self.shr_const64(value.clone(), 64 - k)?;
+                } else {
+                    // RCR: (v>>k) | (v<<(65-k)) | (cin<<(64-k)); CF' = bit (k-1).
+                    main = self.shr_const64(value.clone(), k)?;
+                    wrap = self.shl_const64(value.clone(), 65 - k)?;
+                    carry = self.shl_const64(cin64, 64 - k)?;
+                    cf_sh = self.shr_const64(value.clone(), k - 1)?;
+                }
+                let nv = self.bin(BinOp::Or, main, wrap)?;
+                let nv = self.bin(BinOp::Or, nv, carry)?;
+                self.write_operand(inst, 0, nv)?;
+                let one = self.k(Width::W64, 1);
+                let cf_bit = self.bin(BinOp::And, cf_sh, one)?;
+                let cf_out = self.resize(Resize::Truncate, Width::W8, cf_bit)?;
+                self.set_flag(Flag::Cf, cf_out);
+                return Ok(());
             }
         };
         let cin = self.flag_value(Flag::Cf)?;

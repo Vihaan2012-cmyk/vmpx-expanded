@@ -20,10 +20,16 @@ use vmpx_disasm::{Flag, FlagState, Gpr};
 use vmpx_pe::{ImageBase, PeImage, Rva, Va};
 use vmpx_vm::ExprKind;
 
-use crate::{BitWidth, Expr, lift_native_block};
+use crate::{BitWidth, CfgOptions, Expr, lift_native_block_with};
 
 /// Out-of-image caller return address; a `ret` to it is the VM function's exit.
 const EXIT_SENTINEL: u64 = 0x1337_0000;
+
+/// Lift options for the interpreter: the recovery default (stack-disjoint
+/// relaxation) PLUS the SSE/scalar-FP slice, so a virtualized FP routine's XMM
+/// computation is modeled into the block semantics instead of being silently
+/// dropped (which left every FP input a pass-through and the result a bare 0).
+const WF_LIFT: CfgOptions = CfgOptions { model_xmm: true, ..CfgOptions::ASSUME_STACK_DISJOINT };
 
 struct Img<'a> {
     data: &'a [u8],
@@ -56,31 +62,28 @@ impl Img<'_> {
 /// Byte-addressable guest memory: a concrete byte map (handles sub-word and
 /// overlapping accesses exactly, as VMProtect's stack mutation requires) plus a
 /// symbolic-write fallback for non-concrete addresses/values.
+/// Per-byte symbolic provenance: byte `idx` (0 = LSB) of the symbolic value `src`
+/// (`src_bits` wide). Byte granularity is what lets a wide symbolic spill be read
+/// back at ANY width or offset instead of zero-filling -- VMProtect pushes a
+/// symbolic arg as a qword and re-reads it as a sub-register / byte slice.
+#[derive(Clone)]
+struct SymByte {
+    src: Expr,
+    src_bits: u32,
+    idx: u8,
+}
+
 #[derive(Clone)]
 struct Mem {
     cmem: BTreeMap<u64, u8>,
-    /// Symbolic value stored at a CONCRETE address (addr -> (value, bits)); needed
-    /// so a symbolic VM-stack operand (e.g. a pushed symbolic arg) read back from a
-    /// concrete slot stays symbolic instead of zero-filling.
-    sym: BTreeMap<u64, (Expr, u32)>,
+    /// Symbolic bytes at CONCRETE addresses, one entry per byte, each tagged with
+    /// its source value + byte index so a spilled symbolic value survives a
+    /// width/offset-mismatched read back instead of zero-filling.
+    sym: BTreeMap<u64, SymByte>,
     /// Writes at symbolic addresses.
     smem: Vec<(Expr, Expr, u32)>,
 }
 impl Mem {
-    fn load_bytes(&self, addr: u64, bits: u32, img: &Img) -> u64 {
-        let n = u64::from(bits / 8);
-        let mut v = 0u64;
-        for i in 0..n {
-            let b = self
-                .cmem
-                .get(&(addr + i))
-                .copied()
-                .or_else(|| img.read(addr + i, 8).map(|x| x as u8))
-                .unwrap_or(0);
-            v |= u64::from(b) << (8 * i);
-        }
-        v
-    }
     fn store_bytes(&mut self, addr: u64, bits: u32, val: u64) {
         for i in 0..u64::from(bits / 8) {
             self.cmem.insert(addr + i, (val >> (8 * i)) as u8);
@@ -89,12 +92,7 @@ impl Mem {
     fn load(&self, addr: &Expr, width: BitWidth, img: &Img) -> Expr {
         let bits = width.bits();
         if let ExprKind::Const { value } = &addr.kind {
-            if let Some((v, w)) = self.sym.get(value)
-                && *w == bits
-            {
-                return v.clone();
-            }
-            return Expr::constant(width, self.load_bytes(*value, bits, img));
+            return self.load_concrete(*value, width, img);
         }
         for (saddr, sval, sw) in self.smem.iter().rev() {
             if *sw == bits && saddr == addr {
@@ -103,21 +101,86 @@ impl Mem {
         }
         Expr::load(width, addr.clone())
     }
+    /// Read `width` bits at concrete `a`, reassembling byte-granular symbolic
+    /// provenance. Fast path: every covered byte is the same symbolic source at
+    /// consecutive indices -> return the source (whole) or an aligned sub-extract.
+    /// Otherwise assemble little-endian from per-byte pieces (symbolic bytes as
+    /// 8-bit extracts, concrete/image bytes as constants).
+    fn load_concrete(&self, a: u64, width: BitWidth, img: &Img) -> Expr {
+        let bits = width.bits();
+        let n = u64::from(bits / 8);
+        if let Some(first) = self.sym.get(&a) {
+            let k = u32::from(first.idx);
+            let whole = (0..n).all(|i| {
+                self.sym.get(&(a + i)).is_some_and(|sb| {
+                    sb.src == first.src
+                        && sb.src_bits == first.src_bits
+                        && u32::from(sb.idx) == k + u32::from(u8::try_from(i).unwrap_or(u8::MAX))
+                })
+            });
+            if whole {
+                if k == 0 && first.src_bits == bits {
+                    return first.src.clone();
+                }
+                if let Ok(e) = Expr::extract(width, k * 8, first.src.clone()) {
+                    return e.simplify();
+                }
+            }
+        }
+        // Gather the n bytes (LSB first), then combine them with a BALANCED concat
+        // tree so every intermediate width is valid (W8+W8->W16, W16+W16->W32, ...);
+        // a linear fold would hit the invalid W24. `n` is always a power of two
+        // (load widths are 1/2/4/8 bytes).
+        let mut level: Vec<Expr> = (0..n)
+            .map(|i| {
+                let at = a + i;
+                if let Some(sb) = self.sym.get(&at) {
+                    Expr::extract(BitWidth::W8, u32::from(sb.idx) * 8, sb.src.clone())
+                        .unwrap_or_else(|_| Expr::constant(BitWidth::W8, 0))
+                } else {
+                    let b = self
+                        .cmem
+                        .get(&at)
+                        .copied()
+                        .or_else(|| img.read(at, 8).map(|x| x as u8))
+                        .unwrap_or(0);
+                    Expr::constant(BitWidth::W8, u64::from(b))
+                }
+            })
+            .collect();
+        while level.len() > 1 {
+            level = level
+                .chunks(2)
+                .map(|pair| Expr::concat(pair[1].clone(), pair[0].clone()).expect("balanced concat"))
+                .collect();
+        }
+        level.pop().map_or_else(|| Expr::constant(width, 0), |e| e.simplify())
+    }
     fn store(&mut self, addr: &Expr, val: &Expr, bits: u32) {
         if let ExprKind::Const { value } = &addr.kind {
             let a = *value;
             let n = u64::from(bits / 8);
-            // Clear any concrete/symbolic cell overlapping [a, a+n).
+            // Overwrite [a, a+n) byte-granular, clearing any prior concrete or
+            // symbolic byte so a partial overwrite leaves the untouched bytes intact.
             for i in 0..n {
                 self.cmem.remove(&(a + i));
+                self.sym.remove(&(a + i));
             }
-            self.sym.retain(|k, _| !(*k + 8 > a && *k < a + n));
             if let ExprKind::Const { value: v } = &val.kind {
                 for i in 0..n {
                     self.cmem.insert(a + i, (v >> (8 * i)) as u8);
                 }
             } else {
-                self.sym.insert(a, (val.clone(), bits));
+                for i in 0..n {
+                    self.sym.insert(
+                        a + i,
+                        SymByte {
+                            src: val.clone(),
+                            src_bits: bits,
+                            idx: u8::try_from(i).unwrap_or(u8::MAX),
+                        },
+                    );
+                }
             }
         } else {
             self.smem.push((addr.clone(), val.clone(), bits));
@@ -136,7 +199,7 @@ impl Mem {
             slots.insert(a & !7);
         }
         for a in self.sym.keys().chain(other.sym.keys()) {
-            slots.insert(*a);
+            slots.insert(a & !7);
         }
         for slot in slots {
             let sv = self.qword(slot, img);
@@ -145,10 +208,7 @@ impl Mem {
             }
             let top = Expr::register(BitWidth::W64, &format!("phm_{:x}_{:x}_{slot:x}", key.0, key.1));
             if sv != top {
-                for i in 0..8u64 {
-                    self.cmem.remove(&(slot + i));
-                }
-                self.sym.insert(slot, (top, 64));
+                self.store(&Expr::constant(BitWidth::W64, slot), &top, 64);
                 changed = true;
             }
         }
@@ -202,6 +262,9 @@ fn as_const(e: &Expr) -> Option<u64> {
 struct State {
     regs: BTreeMap<Gpr, Expr>,
     flags: BTreeMap<Flag, Expr>,
+    /// `(low, high)` 64-bit lanes of the 16 XMM registers, so SSE/FP computation
+    /// is modeled (not left opaque) and FP results reach the exit.
+    xmm: BTreeMap<u8, (Expr, Expr)>,
     mem: Mem,
 }
 
@@ -210,9 +273,20 @@ impl State {
         // Entry state. The (static, seed-derived) VM dispatch stays concrete so it
         // resolves; the function's DATA inputs are symbolized so the recovered
         // payload is a function of inputs rather than one concrete run.
+        // Under sym_args, seed every GPR as a symbolic input (not 0): the VIP's MBA
+        // mixes the entry context registers as obfuscation that cancels, and the
+        // Concat/Extract + byte-reconstruct simplifier folds it back -- whereas
+        // concrete-0 context drives a degenerate path that exits before the body.
         let mut regs: BTreeMap<Gpr, Expr> = Gpr::ALL
             .iter()
-            .map(|&g| (g, Expr::constant(BitWidth::W64, 0)))
+            .map(|&g| {
+                let e = if sym_args {
+                    Expr::register(BitWidth::W64, g.input_name())
+                } else {
+                    Expr::constant(BitWidth::W64, 0)
+                };
+                (g, e)
+            })
             .collect();
         let find = |n: &str| Gpr::ALL.iter().find(|g| g.input_name() == n).copied().unwrap();
         // Match the reference executor's stack base: the VM's internal pointers
@@ -230,7 +304,38 @@ impl State {
         // Caller return address at [rsp]: an out-of-image sentinel, so the VM's
         // final `ret` to the caller is detected as the VM exit.
         mem.store_bytes(0x7000_0000, 64, EXIT_SENTINEL);
-        State { regs, flags: BTreeMap::new(), mem }
+        if sym_args {
+            // Win64 home/shadow space + stack args. The caller homes the 4 integer
+            // register args to [rsp+8..0x20] and passes further args on the stack at
+            // [rsp+0x28..]. A virtualized function reads the sret pointer / args back
+            // from these slots; if they are left 0 the result's writeback goes to
+            // [0+off] (concrete, lost) and the sret return reads 0 -- the observed
+            // `rax=0, stores=0, return 0`. Seed them with the matching symbols.
+            for (off, name) in [(0x08u64, "arg0"), (0x10, "arg1"), (0x18, "arg2"), (0x20, "arg3")] {
+                mem.store(&Expr::constant(BitWidth::W64, 0x7000_0000 + off), &Expr::register(BitWidth::W64, name), 64);
+            }
+            for k in 0..6u64 {
+                mem.store(
+                    &Expr::constant(BitWidth::W64, 0x7000_0000 + 0x28 + 8 * k),
+                    &Expr::register(BitWidth::W64, &format!("stackarg{k}")),
+                    64,
+                );
+            }
+        }
+        let mut xmm: BTreeMap<u8, (Expr, Expr)> = (0..16u8)
+            .map(|n| (n, (Expr::constant(BitWidth::W64, 0), Expr::constant(BitWidth::W64, 0))))
+            .collect();
+        if sym_args {
+            // Win64 FP args: xmm0-3 low lanes become symbolic inputs, so an FP
+            // function is recovered as a function of its floating-point inputs.
+            for n in 0..4u8 {
+                xmm.insert(
+                    n,
+                    (Expr::register(BitWidth::W64, &format!("farg{n}")), Expr::constant(BitWidth::W64, 0)),
+                );
+            }
+        }
+        State { regs, flags: BTreeMap::new(), xmm, mem }
     }
 
     fn rsp_reg() -> Gpr {
@@ -242,6 +347,10 @@ impl State {
             Gpr::ALL.iter().map(|&g| (g.input_name(), self.regs[&g].clone())).collect();
         for (f, e) in &self.flags {
             repl.insert(format!("{}_in", f.name()), e.clone());
+        }
+        for (n, (lo, hi)) in &self.xmm {
+            repl.insert(format!("xmm{n}_lo_in"), lo.clone());
+            repl.insert(format!("xmm{n}_hi_in"), hi.clone());
         }
         let mut next = self.regs.clone();
         for (g, e) in &sem.regs {
@@ -263,8 +372,16 @@ impl State {
             let v = forward(&subst(&w.value, &repl), &self.mem, img);
             self.mem.store(&a, &v, w.width.bits());
         }
+        let mut next_xmm = self.xmm.clone();
+        for (n, (lo, hi)) in &sem.xmm {
+            next_xmm.insert(
+                *n,
+                (forward(&subst(lo, &repl), &self.mem, img), forward(&subst(hi, &repl), &self.mem, img)),
+            );
+        }
         self.regs = next;
         self.flags = nflags;
+        self.xmm = next_xmm;
     }
 
     /// Join another state into self at a merge point: a register/memory cell whose
@@ -288,6 +405,19 @@ impl State {
         for f in fkeys {
             if self.flags.get(&f) != other.flags.get(&f) && self.flags.remove(&f).is_some() {
                 changed = true;
+            }
+        }
+        let xkeys: Vec<u8> = self.xmm.keys().chain(other.xmm.keys()).copied().collect();
+        for n in xkeys {
+            if self.xmm.get(&n) != other.xmm.get(&n) {
+                let top = (
+                    Expr::register(BitWidth::W64, &format!("phx_{:x}_{:x}_{n}_lo", key.0, key.1)),
+                    Expr::register(BitWidth::W64, &format!("phx_{:x}_{:x}_{n}_hi", key.0, key.1)),
+                );
+                if self.xmm.get(&n) != Some(&top) {
+                    self.xmm.insert(n, top);
+                    changed = true;
+                }
             }
         }
         changed | self.mem.merge_from(&other.mem, img, key)
@@ -475,7 +605,25 @@ fn gpr_of(reg: iced_x86::Register) -> Option<Gpr> {
 pub struct WfExit {
     pub rip: u64,
     pub value: Expr,
+    /// xmm0 low lane at the exit -- the FP return for a function returning a
+    /// float/double in xmm0 (an integer-returning function leaves it trivial).
+    pub fp: Option<Expr>,
+    /// Stores through non-stack (pointer) addresses: the function's side effects
+    /// -- output-pointer and struct-return-slot writes -- each `(addr, value, bits)`.
+    pub stores: Vec<(Expr, Expr, u32)>,
     pub clean: bool,
+}
+
+/// Snapshot one VM exit from the emulator state: `rax`, the xmm0 FP return, and
+/// the pointer stores (the function's observable outputs).
+fn mk_exit(rip: u64, st: &State, rax_g: Gpr, clean: bool) -> WfExit {
+    WfExit {
+        rip,
+        value: st.regs[&rax_g].clone(),
+        fp: st.xmm.get(&0).map(|(lo, _)| lo.clone()),
+        stores: st.mem.smem.clone(),
+        clean,
+    }
 }
 
 /// Recovered whole-function devirt: the CFG size and, for each distinct VM exit,
@@ -534,12 +682,17 @@ fn probe_best_vip(pe: &PeImage, entry: Rva, node_cap: usize) -> Option<Register>
 }
 
 /// Devirtualize at `entry`, choosing the input mode that recovers the best exit.
-/// Symbolizing the Win64 args makes the recovered return a function of inputs, but
-/// it can also poison a VM dispatch that (incorrectly) reads an arg, dead-ending
-/// before the real exit; a concrete run keeps the dispatch resolvable. So: run
-/// concrete FIRST and keep it if it reaches a clean exit; otherwise run with
-/// symbolic args; report whichever found a clean exit, else the richer run
-/// (preferring symbolic args, which carry the input dependence).
+/// Symbolizing the Win64 args is the whole point: it makes the recovered body a
+/// function of its inputs (integer AND floating-point args), instead of one
+/// concrete run that folds every input to zero and returns a constant. So run the
+/// SYMBOLIC pass first and keep it whenever it reaches a clean exit. Symbolizing
+/// can occasionally poison a VM dispatch that (incorrectly) reads an arg,
+/// dead-ending before the real exit; in that case `clean_exits()` is 0 and the
+/// concrete run -- which keeps every dispatch resolvable -- is the fallback.
+///
+/// (A concrete-first heuristic looks cheaper but is wrong here: an FP function
+/// resolves its dispatch concretely and hits a clean exit returning a folded `0`,
+/// so concrete-first would discard the symbolic pass that recovers the real body.)
 ///
 /// When `vip` is None, the VIP register is auto-probed (the role that threads the
 /// VM dispatch deepest) instead of defaulting blindly to `r9`.
@@ -551,14 +704,17 @@ pub fn devirt_whole_function_auto(
     node_cap: usize,
 ) -> WholeFnResult {
     let vip = vip.or_else(|| probe_best_vip(pe, entry, node_cap));
+    let symbolic = devirt_whole_function(pe, entry, vip, true, node_cap);
+    if symbolic.clean_exits() > 0 {
+        return symbolic;
+    }
     let concrete = devirt_whole_function(pe, entry, vip, false, node_cap);
     if concrete.clean_exits() > 0 {
         return concrete;
     }
-    let symbolic = devirt_whole_function(pe, entry, vip, true, node_cap);
-    // Prefer a clean exit; else the run that surfaced more exits (ties -> symbolic,
-    // already the second arg of the max_by comparison).
-    if symbolic.clean_exits() > 0 || symbolic.exits.len() >= concrete.exits.len() {
+    // Neither reached a clean exit: report the richer run (ties -> symbolic,
+    // which carries the input dependence).
+    if symbolic.exits.len() >= concrete.exits.len() {
         symbolic
     } else {
         concrete
@@ -649,7 +805,7 @@ pub fn devirt_whole_function(
             let len = ins.len();
             match ins.flow_control() {
                 FlowControl::Next => {
-                    if let Ok(sem) = lift_native_block(&code[..len], rip) {
+                    if let Ok(sem) = lift_native_block_with(&code[..len], rip, WF_LIFT) {
                         st.apply(&sem, &img);
                     }
                     rip += len as u64;
@@ -685,7 +841,7 @@ pub fn devirt_whole_function(
                     match g.and_then(|g| as_const(&st.regs[&g])) {
                         Some(t) if img.in_image(t) => break (vec![t], "dispatch"),
                         Some(_) => {
-                            exits.push(WfExit { rip, value: st.regs[&rax_g].clone(), clean: true });
+                            exits.push(mk_exit(rip, &st, rax_g, true));
                             break (vec![], "exit-dispatch");
                         }
                         None => {
@@ -717,11 +873,7 @@ pub fn devirt_whole_function(
                             // restored native return) -- record it as the function's
                             // exit so detection doesn't silently drop it.
                             if targets.is_empty() {
-                                exits.push(WfExit {
-                                    rip,
-                                    value: st.regs[&rax_g].clone(),
-                                    clean: false,
-                                });
+                                exits.push(mk_exit(rip, &st, rax_g, false));
                             }
                             break (targets, "sym-dispatch");
                         }
@@ -738,16 +890,38 @@ pub fn devirt_whole_function(
                         // `ret` with a symbolic rsp: the restored stack pointer went
                         // non-concrete (VM-leave restoring the native frame). Treat it
                         // as the exit -- best-effort return value.
-                        exits.push(WfExit { rip, value: st.regs[&rax_g].clone(), clean: false });
+                        exits.push(mk_exit(rip, &st, rax_g, false));
                         break (vec![], "ret-symbolic-rsp");
                     };
-                    let t = st.mem.load_bytes(sp, 64, &img);
+                    // Read the return target through the SYMBOLIC-aware load. VMProtect's
+                    // ret-based dispatch pushes a computed next-handler address that the
+                    // byte map holds symbolically; `load_bytes` consulted only cmem/image
+                    // and zero-filled it, turning an internal ret-dispatch into a premature
+                    // clean exit (the body's result and sret return were discarded). Fold
+                    // it: follow a concrete in-image target, resolve a symbolic one like an
+                    // indirect dispatch, and only a concrete out-of-image target is a true
+                    // VM leave.
+                    let t_expr = st.mem.load(&Expr::constant(BitWidth::W64, sp), BitWidth::W64, &img);
                     st.regs.insert(rsp_g, Expr::constant(BitWidth::W64, sp.wrapping_add(8)));
-                    if img.in_image(t) {
-                        break (vec![t], "ret");
+                    match as_const(&t_expr) {
+                        Some(t) if img.in_image(t) => break (vec![t], "ret"),
+                        Some(_) => {
+                            exits.push(mk_exit(rip, &st, rax_g, true));
+                            break (vec![], "exit-ret");
+                        }
+                        None => {
+                            dispatches += 1;
+                            symbolic_dispatch += 1;
+                            let targets: Vec<u64> = enumerate_targets(&t_expr.simplify(), &st.mem, &img)
+                                .into_iter()
+                                .filter(|t| img.in_image(*t))
+                                .collect();
+                            if targets.is_empty() {
+                                exits.push(mk_exit(rip, &st, rax_g, false));
+                            }
+                            break (targets, "ret-dispatch");
+                        }
                     }
-                    exits.push(WfExit { rip, value: st.regs[&rax_g].clone(), clean: true });
-                    break (vec![], "exit-ret");
                 }
                 _ => break (vec![], "unhandled-flow"),
             }
@@ -803,15 +977,29 @@ pub fn devirt_whole_function(
         exits.len(),
     ));
     for e in &exits {
-        let pretty = render(&e.value.simplify());
-        if e.clean {
-            pseudo.push_str(&format!("//   exit @{:#x}:\nreturn {pretty};\n", e.rip));
+        pseudo.push_str(&if e.clean {
+            format!("//   exit @{:#x}:\n", e.rip)
         } else {
+            format!("//   exit @{:#x} (VM-leave; target not statically resolvable, best-effort):\n", e.rip)
+        });
+        // The function's observable writes: output-pointer and struct-return-slot
+        // stores, as a function of the inputs (its real effect for an FP / sret fn).
+        for (addr, val, bits) in &e.stores {
             pseudo.push_str(&format!(
-                "//   exit @{:#x} (VM-leave; target not statically resolvable, best-effort):\nreturn {pretty};\n",
-                e.rip
+                "*(u{bits} *)({}) = {};\n",
+                render(&addr.simplify()),
+                render(&val.simplify())
             ));
         }
+        // Return value: the xmm0 FP result when the integer return is a bare 0
+        // (a function that returns its result in xmm0), else rax.
+        let rax = render(&e.value.simplify());
+        let fp = e.fp.as_ref().map(|f| render(&f.simplify()));
+        let ret = match &fp {
+            Some(f) if rax == "0" && f != "0" && !f.starts_with("farg") => f.clone(),
+            _ => rax,
+        };
+        pseudo.push_str(&format!("return {ret};\n"));
     }
     if exits.is_empty() {
         pseudo.push_str("//   (no VM exit reached in the explored CFG)\n");

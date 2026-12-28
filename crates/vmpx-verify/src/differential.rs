@@ -114,6 +114,21 @@ fn arg_rooted(base: &Expr) -> bool {
         if [Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9].iter().any(|g| *name == entry_name(*g)))
 }
 
+/// The caller's outgoing-argument region: `native_rsp_entry + off` with `off >= 8`
+/// (past the return address). An ABI-conforming caller places its stack-passed
+/// arguments here and never makes it alias a pointer it passes as an argument, so
+/// a caller-arg-region access is disjoint from an argument-pointer access -- UNDER
+/// the frame-private assumption (an unusual caller could violate it, so this is a
+/// labeled assumption, never silently proven). `arg_vs_own_frame` stays conservative.
+fn caller_arg_vs_arg_pointer(a: &Expr, b: &Expr) -> bool {
+    let in_caller_args = |addr: &Expr| {
+        let (base, off) = split_offset(addr);
+        matches!(&base.kind, ExprKind::Register { name } if name == RSP_ENTRY) && off >= 8
+    };
+    let ((ab, _), (bb, _)) = (split_offset(a), split_offset(b));
+    (in_caller_args(a) && arg_rooted(&bb)) || (in_caller_args(b) && arg_rooted(&ab))
+}
+
 #[cfg(test)]
 mod disjoint_tests {
     use super::*;
@@ -176,16 +191,75 @@ fn frame_vs_entry_pointer(a: &Expr, a_bytes: u32, b: &Expr, b_bytes: u32) -> boo
         || (is_frame_slot(b, b_bytes) && is_entry_pointer(a))
 }
 
+/// True when `e` references the function's OWN frame: `native_rsp_entry` used as
+/// a value/pointer, or loaded from a NEGATIVE offset (below entry rsp -- the
+/// callee's own frame, matching [`is_frame_slot`]'s `off + bytes <= 0`).
+///
+/// A load from a NON-NEGATIVE `native_rsp_entry` offset is a caller-region access
+/// -- the return slot, the shadow space and the incoming stack arguments (args 5+
+/// of a Win64 call live at `[rsp_entry + 0x28]`, `+0x30`, ...). Its VALUE existed
+/// before this call, and a loop segment adds no store (see the module docs of
+/// `native_loops`), so the value is loop-invariant: such a load is an acceptable
+/// carried input and is NOT a frame reference. This is also correct for the
+/// frame-escape checks that use this predicate -- the *content* of an incoming
+/// argument is caller data, never a leaked frame pointer.
 fn mentions_frame(e: &Expr) -> bool {
-    e.dependencies().contains(RSP_ENTRY)
+    let rsp_entry = entry_symbol(Gpr::Rsp);
+    let mut seen: std::collections::HashSet<*const u8> = std::collections::HashSet::new();
+    let mut pending: Vec<&Expr> = vec![e];
+    while let Some(expr) = pending.pop() {
+        if !seen.insert(std::ptr::from_ref(expr).cast()) {
+            continue;
+        }
+        match &expr.kind {
+            ExprKind::Register { name } if name.as_str() == RSP_ENTRY => return true,
+            ExprKind::Register { .. } | ExprKind::Const { .. } => {}
+            ExprKind::Load { address } => {
+                // A caller-region load (`rsp_entry + off`, `off >= 0`) is a
+                // loop-invariant entry input: accept it without descending into
+                // its `rsp_entry` address. Any other load descends normally, so a
+                // read of the own frame (negative offset) is still a reference.
+                let (base, off) = split_offset(address);
+                if base == rsp_entry && off >= 0 {
+                    continue;
+                }
+                pending.push(address.as_ref());
+            }
+            ExprKind::Unary { value, .. }
+            | ExprKind::Extract { value, .. }
+            | ExprKind::Resize { value, .. } => pending.push(value.as_ref()),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Concat { high: left, low: right } => {
+                pending.push(left.as_ref());
+                pending.push(right.as_ref());
+            }
+            ExprKind::Intrinsic { arguments, .. } => pending.extend(arguments.iter()),
+        }
+    }
+    false
 }
 
 /// Context for resolving loads in one block.
 struct LoadCtx<'a> {
     after_call: Option<&'a NativeEnv>,
+    /// Read-only image ranges (same address space as a load's folded constant
+    /// address). A load from a constant inside one can never be written by a
+    /// store, so it never aliases -- true before any call, not just after one.
+    readonly: &'a [(u64, u64)],
     /// No frame address has escaped to memory or a call so far.
     private_frame: bool,
     used_frame_rule: std::cell::Cell<bool>,
+}
+
+/// A load from a constant address inside a read-only image range: no store can
+/// write there, so it never aliases an earlier store.
+fn is_readonly_const(address: &Expr, readonly: &[(u64, u64)], width: BitWidth) -> bool {
+    let (base, offset) = split_offset(address);
+    base == Expr::constant(BitWidth::W64, 0)
+        && readonly.iter().any(|(lo, hi)| {
+            let a = offset.cast_unsigned();
+            a >= *lo && a.saturating_add(u64::from(width.bytes())) <= *hi
+        })
 }
 
 /// A store `(address, value)` of `width`, as the memory model sees it.
@@ -257,6 +331,9 @@ fn load_against(
             return Ok(value.clone());
         }
         if !disjoint(address, width.bytes(), store_address, store_width.bytes()) {
+            if is_readonly_const(address, ctx.readonly, width) {
+                continue;
+            }
             if arg_vs_own_frame(address, width.bytes(), store_address, store_width.bytes()) {
                 ctx.used_frame_rule.set(true);
                 continue;
@@ -267,10 +344,17 @@ fn load_against(
                 ctx.used_frame_rule.set(true);
                 continue;
             }
+            // The caller-arg/arg-pointer non-alias is an ABI fact about the
+            // CALLER's outgoing-argument region, independent of whether this
+            // callee's own frame escaped -- so it is not gated on private_frame.
+            if caller_arg_vs_arg_pointer(address, store_address) {
+                ctx.used_frame_rule.set(true);
+                continue;
+            }
             return Err(format!(
                 "a load may alias an earlier store ({} bytes at {:?})",
                 width.bytes(),
-                address.simplify()
+                address.simplify(),
             ));
         }
     }
@@ -302,6 +386,23 @@ pub struct NativeEnv {
     pub image_base: u64,
     /// Virtual-address ranges of read-only sections (`[lo, hi)`).
     pub readonly: Vec<(u64, u64)>,
+    /// Virtual addresses of side-effect-free callees (libm math: `pow`, `exp`,
+    /// `sin`, ...). A call to one models its return as an opaque function of its
+    /// arguments (identically on both sides, so it compares equal) but writes no
+    /// caller memory -- so it never triggers the post-call memory havoc. Resolved
+    /// by symbol name; unmarked calls stay conservatively impure.
+    pub pure_fns: std::collections::BTreeSet<u64>,
+}
+
+/// Bit set on a pure call's recorded `iat_rva` so the post-call memory restriction
+/// skips it (above any real RVA, below the Direct-call `0x8000_0000` marker).
+pub(crate) const PURE_CALL_BIT: u32 = 0x4000_0000;
+
+/// Any recorded call whose callee may write caller memory (i.e. not a marked pure
+/// call). Only these impose the post-call "reads memory the callee may have
+/// written" restriction.
+pub(crate) fn has_impure_call(calls: &[CollectedCall]) -> bool {
+    calls.iter().any(|c| c.iat_rva & PURE_CALL_BIT == 0)
 }
 
 /// The original function as executed along its input-independent path.
@@ -680,7 +781,8 @@ fn run_segments(
                 env.insert(format!("xmm{n}_hi_in"), hi.clone());
             }
             let ctx = LoadCtx {
-                after_call: (!run.calls.is_empty()).then_some(native_env),
+                after_call: has_impure_call(&run.calls).then_some(native_env),
+                readonly: &native_env.readonly,
                 private_frame: !run.frame_escaped,
                 used_frame_rule: std::cell::Cell::new(false),
             };
@@ -727,7 +829,15 @@ fn run_segments(
                 };
                 new_stores.push((subst(&w.address)?, subst(&w.value)?, width));
             }
-            let escaping = new_stores.iter().any(|(_, value, _)| mentions_frame(value));
+            // A store of a frame-derived value escapes the frame ONLY if its
+            // destination is not the function's own frame: spilling a frame pointer
+            // into an own-frame slot (and later reloading it) keeps the frame
+            // private -- the address never leaves. A later register exposure at a
+            // call, or a store of a frame value to non-own-frame memory, is still
+            // caught (by exposes_frame / this same test), so this stays sound.
+            let escaping = new_stores
+                .iter()
+                .any(|(addr, value, w)| mentions_frame(value) && !is_frame_slot(addr, w.bytes()));
             for d in &sem.deferred_alias {
                 let (la, sa) = (subst(&d.load_address)?, subst(&d.store_address)?);
                 let ok = ctx.private_frame
@@ -934,20 +1044,21 @@ fn model_call(
     if native_env.image_base == 0 {
         return Err(format!("block {ip:#x} calls, but the image base is unknown"));
     }
-    let (label, iat_rva, computed) = match target {
+    let (label, iat_rva, computed, pure) = match target {
         CallTarget::Import(slot) => {
             let rva = u32::try_from(slot.wrapping_sub(native_env.image_base))
                 .map_err(|_| format!("import slot {slot:#x} outside the image"))?;
-            (format!("iat_{rva:#x}"), rva, None)
+            (format!("iat_{rva:#x}"), rva, None, false)
         }
         CallTarget::Direct(va) => {
             let rva = u32::try_from(va.wrapping_sub(native_env.image_base))
                 .map_err(|_| format!("call target {va:#x} outside the image"))?;
-            (format!("sub_{rva:#x}"), rva | 0x8000_0000, None)
+            (format!("sub_{rva:#x}"), rva | 0x8000_0000, None, native_env.pure_fns.contains(&va))
         }
         CallTarget::Indirect(t) => {
             let ctx = LoadCtx {
-                after_call: (!st.calls.is_empty()).then_some(native_env),
+                after_call: has_impure_call(st.calls).then_some(native_env),
+                readonly: &native_env.readonly,
                 private_frame: !*st.frame_escaped,
                 used_frame_rule: std::cell::Cell::new(false),
             };
@@ -964,12 +1075,15 @@ fn model_call(
                     "an indirect call target is a data-derived pointer; the callee is an uninterpreted function of that target and the argument registers (callee identity by address, as for direct calls)".to_owned(),
                 );
             }
-            ("indirect".to_owned(), INDIRECT_CALL_RVA, Some(value))
+            ("indirect".to_owned(), INDIRECT_CALL_RVA, Some(value), false)
         }
     };
     *st.frame_escaped |= exposes_frame(st.regs, st.xmm);
-    apply_call(st.regs, st.xmm, st.flags, st.calls, &label, iat_rva, computed);
-    if st.calls.len() == 1 {
+    apply_call(st.regs, st.xmm, st.flags, st.calls, &label, iat_rva, computed, pure);
+    // The post-call memory assumption applies only to impure callees; a pure
+    // math call writes no caller memory, so it adds no assumption (keeps a
+    // pure-only function N2-eligible).
+    if !pure && st.calls.iter().filter(|c| c.iat_rva & PURE_CALL_BIT == 0).count() == 1 {
         st.assumptions.push(
             "callee memory effects are not modeled; later loads are limited to read-only image bytes, the caller frame and the function's own stores".to_owned(),
         );
@@ -1054,6 +1168,7 @@ fn opaque(name: String, args: &[Expr]) -> Expr {
 }
 
 /// Applies the Win64 effect of one call site to the register state.
+#[allow(clippy::too_many_arguments)]
 fn apply_call(
     regs: &mut BTreeMap<Gpr, Expr>,
     xmm: &mut BTreeMap<u8, (Expr, Expr)>,
@@ -1062,16 +1177,32 @@ fn apply_call(
     label: &str,
     iat_rva: u32,
     computed_target: Option<Expr>,
+    pure: bool,
 ) {
     let mut args = call_arguments(regs, xmm);
     args.extend(computed_target);
-    let site = format!("{label}_c{}", calls.len());
+    // A pure call is referentially transparent: its result is a function of the
+    // target and the argument values ALONE, so it carries no occurrence counter
+    // and is not recorded as a replayable effect. This is what lets a pure math
+    // call inside an input-dependent loop summarize -- every iteration applies
+    // the SAME uninterpreted function to its (phi-derived) args, instead of
+    // inventing a fresh `_cN` opaque and growing the per-iteration call list.
+    // An impure call keeps the occurrence counter (counted over impure calls
+    // only, so this change does not shift impure site indices) and is recorded.
+    let site = if pure {
+        label.to_owned()
+    } else {
+        let impure = calls.iter().filter(|c| c.iat_rva & PURE_CALL_BIT == 0).count();
+        format!("{label}_c{impure}")
+    };
     let f64_result = format!("fp_call_{site}_f64");
-    calls.push(CollectedCall {
-        result_intrinsic: f64_result.clone(),
-        iat_rva,
-        arguments: args.clone(),
-    });
+    if !pure {
+        calls.push(CollectedCall {
+            result_intrinsic: f64_result.clone(),
+            iat_rva,
+            arguments: args.clone(),
+        });
+    }
     regs.insert(Gpr::Rax, opaque(format!("fp_call_{site}_rax_f64"), &args));
     for (g, tag) in [
         (Gpr::Rcx, "rcx"),

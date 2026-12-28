@@ -350,6 +350,13 @@ enum Command {
         /// parametric lift refuses. Experimental / unproven tier.
         #[arg(long)]
         wf: bool,
+        /// Pure VM->x86 translation (fast): per target entry, recover the VM CFG
+        /// (cfg-converge + indirect-on-unresolved) and run the per-op translator +
+        /// encoder, reporting CFG size, op count and x86 byte count. Translates the
+        /// dispatch mechanism rather than resolving opaque targets, so runtime-
+        /// indexed VM accesses lower to faithful x86 instead of stalling.
+        #[arg(long)]
+        translate: bool,
     },
     /// One command: analyse a mapped VMProtect image and produce a clean PE --
     /// strip, directory rebuild, OEP, native relocation, guard devirtualization,
@@ -1697,6 +1704,7 @@ fn main() -> Result<()> {
             dynamic,
             snapshot,
             wf,
+            translate,
         } => decompile_cmd::run(decompile_cmd::Options {
             input,
             only: function,
@@ -1719,6 +1727,7 @@ fn main() -> Result<()> {
             dynamic,
             snapshot,
             wf,
+            translate,
         })?,
         Command::Auto {
             input,

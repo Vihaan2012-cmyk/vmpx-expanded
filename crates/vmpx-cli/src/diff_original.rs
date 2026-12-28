@@ -57,12 +57,22 @@ fn is_push_imm(i: &iced_x86::Instruction) -> bool {
         )
 }
 
-/// Export -> (jmp ->)* `push seed; call wrapper` stub RVA.
+/// Export -> entry RVA to lift. Accepts either the classic `(jmp ->)* push seed;
+/// call wrapper` stub, OR a VMProtect-3.x virtualized entry: a short prologue
+/// (`sub rsp,imm; mov [rsp+..],reg; ... ; lea reg,[bytecode]`) that ends in an
+/// unconditional `jmp rel32` into the VM dispatcher. For the latter the function
+/// to lift is the export entry itself -- the unroller follows the dispatch jmp
+/// from there -- so the export RVA is returned.
 pub(crate) fn resolve_stub(
     pe: &PeImage<'_>,
     data: &[u8],
     export: u32,
 ) -> std::result::Result<u32, String> {
+    let bits = if pe.optional.kind == vmpx_pe::PeKind::Pe32Plus {
+        64
+    } else {
+        32
+    };
     let mut rva = export;
     for _ in 0..3 {
         let off = pe
@@ -70,17 +80,14 @@ pub(crate) fn resolve_stub(
             .map_err(|e| format!("unmapped {rva:#x}: {e}"))?
             .0 as usize;
         let end = (off + 32).min(data.len());
-        let bits = if pe.optional.kind == vmpx_pe::PeKind::Pe32Plus {
-            64
-        } else {
-            32
-        };
         let mut dec = Decoder::with_ip(bits, &data[off..end], u64::from(rva), DecoderOptions::NONE);
         let first = dec.decode();
         if matches!(
             first.code(),
             Code::Jmp_rel32_32 | Code::Jmp_rel32_64 | Code::Jmp_rel8_32 | Code::Jmp_rel8_64
         ) {
+            // A bare thunk jmp at the very entry: follow it. A jmp reached AFTER a
+            // prologue is the VM dispatch and is handled by the prologue scan below.
             rva = first.near_branch_target() as u32;
             continue;
         }
@@ -90,9 +97,47 @@ pub(crate) fn resolve_stub(
                 return Ok(rva);
             }
         }
+        // VMProtect 3.x virtualized entry: a non-jmp, non-push prologue that runs
+        // into a `jmp rel32` leaving the entry stub (into the VM section). Lift
+        // from the export entry; the unroller follows the dispatch jmp.
+        if is_vm_entry_prologue(pe, data, rva, bits) {
+            return Ok(export);
+        }
         return Err(format!("not a push-seed;call stub at {rva:#x}"));
     }
     Err("jmp chain too long".into())
+}
+
+/// A short straight-line prologue starting at `rva` that terminates in an
+/// unconditional `jmp rel32` whose target leaves the entry stub (the VMProtect
+/// VM dispatcher). No `call`/`ret`/conditional branch appears before the jmp.
+fn is_vm_entry_prologue(pe: &PeImage<'_>, data: &[u8], rva: u32, bits: u32) -> bool {
+    let Ok(off) = pe.rva_to_file_offset(Rva(rva)) else {
+        return false;
+    };
+    let off = off.0 as usize;
+    let end = (off + 64).min(data.len());
+    if off >= end {
+        return false;
+    }
+    let mut dec = Decoder::with_ip(bits, &data[off..end], u64::from(rva), DecoderOptions::NONE);
+    for _ in 0..16 {
+        if !dec.can_decode() {
+            return false;
+        }
+        let ins = dec.decode();
+        match ins.flow_control() {
+            FlowControl::UnconditionalBranch => {
+                let target = ins.near_branch_target();
+                // The dispatch jmp leaves the small entry stub (far forward/back).
+                return target != 0 && target.abs_diff(u64::from(rva)) > 0x40;
+            }
+            FlowControl::Next => {}
+            // A call/ret/conditional/interrupt before any jmp: not a VM entry stub.
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn verdict_word(o: &DiffOutcome) -> &'static str {
@@ -218,6 +263,61 @@ fn diff(o: &DiffOptions) -> Result<()> {
     Ok(())
 }
 
+/// Virtual addresses of side-effect-free libm callees in `pe`, resolved from its
+/// COFF symbol table. A call to one writes no caller memory, so the differential
+/// can model it as a pure opaque function of its arguments (see `NativeEnv::pure_fns`).
+/// VMProtect leaves these native CRT functions at their original RVAs, so the same
+/// set applies to the protected image.
+fn resolve_pure_fns(pe: &PeImage<'_>, image_base: u64) -> std::collections::BTreeSet<u64> {
+    const PURE: &[&str] = &[
+        "pow", "exp", "exp2", "log", "log2", "log10", "sin", "cos", "tan", "sqrt", "cbrt",
+        "atan", "atan2", "asin", "acos", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+        "hypot", "fmod", "expm1", "log1p", "fabs", "floor", "ceil", "round", "trunc",
+        "copysign", "scalbn", "ldexp", "frexp", "remainder", "nearbyint", "rint", "sincos",
+    ];
+    let mut out = std::collections::BTreeSet::new();
+    let data = pe.data();
+    let sym_off = usize::try_from(pe.coff.pointer_to_symbol_table.0).unwrap_or(0);
+    let n = pe.coff.number_of_symbols as usize;
+    if sym_off == 0 || n == 0 {
+        return out;
+    }
+    let strtab = sym_off + n * 18;
+    let mut i = 0usize;
+    while i < n {
+        let Some(rec) = data.get(sym_off + i * 18..sym_off + i * 18 + 18) else {
+            break;
+        };
+        let aux = rec[17] as usize;
+        let section_number = i16::from_le_bytes([rec[12], rec[13]]);
+        let value = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+        let name: String = if rec[0] == 0 && rec[1] == 0 && rec[2] == 0 && rec[3] == 0 {
+            let soff = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+            let start = strtab + soff;
+            let end = data.get(start..).map_or(start, |r| {
+                r.iter().position(|&b| b == 0).map_or(data.len(), |p| start + p)
+            });
+            String::from_utf8_lossy(data.get(start..end).unwrap_or(&[])).into_owned()
+        } else {
+            let end = rec[0..8].iter().position(|&b| b == 0).unwrap_or(8);
+            String::from_utf8_lossy(&rec[0..end]).into_owned()
+        };
+        if section_number > 0 {
+            let mut base = name.trim_start_matches('_');
+            if let Some(r) = base.strip_prefix("ieee754_") {
+                base = r;
+            }
+            if PURE.contains(&base) {
+                if let Some(s) = pe.sections.get(section_number as usize - 1) {
+                    out.insert(image_base + u64::from(s.virtual_address.0) + u64::from(value));
+                }
+            }
+        }
+        i += 1 + aux;
+    }
+    out
+}
+
 fn compare_one(
     o: &DiffOptions,
     protected: &PeImage<'_>,
@@ -237,26 +337,36 @@ fn compare_one(
         frame_stores_dropped: 0,
         fidelity: None,
     };
-    let cfg = match recover_native_cfg_pe_with(
-        original,
-        Rva(original_rva),
-        CfgOptions::DIFFERENTIAL_ENTRY_ARGS,
-    ) {
-        Ok(cfg) => cfg,
-        Err(e) => return timeout(format!("original CFG: {e}")),
-    };
     let image_base = original.optional.image_base.0;
+    let readonly_ranges: Vec<(u64, u64)> = original
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & 0x8000_0000 == 0)
+        .map(|s| {
+            let lo = image_base + u64::from(s.virtual_address.0);
+            (lo, lo + u64::from(s.virtual_size.max(s.size_of_raw_data)))
+        })
+        .collect();
+    // Install the original image's read-only ranges so lifting its blocks can
+    // prove a constant-address load into read-only memory (e.g. an f64 in
+    // `.rdata`) disjoint from every store. Scoped to the original-side lift; the
+    // guard drops before any protected-image work, so the protected image's own
+    // (different) layout never inherits these permissions.
+    let cfg = {
+        let _ro = vmpx_disasm::install_readonly_ranges(readonly_ranges.clone());
+        match recover_native_cfg_pe_with(
+            original,
+            Rva(original_rva),
+            CfgOptions::DIFFERENTIAL_ENTRY_ARGS,
+        ) {
+            Ok(cfg) => cfg,
+            Err(e) => return timeout(format!("original CFG: {e}")),
+        }
+    };
     let native_env = NativeEnv {
         image_base,
-        readonly: original
-            .sections
-            .iter()
-            .filter(|s| s.characteristics & 0x8000_0000 == 0)
-            .map(|s| {
-                let lo = image_base + u64::from(s.virtual_address.0);
-                (lo, lo + u64::from(s.virtual_size.max(s.size_of_raw_data)))
-            })
-            .collect(),
+        readonly: readonly_ranges,
+        pure_fns: resolve_pure_fns(original, image_base),
     };
     if std::env::var_os("VMPX_DIAG_RECOVERED").is_some() {
         match crate::native_chain::unroll_chained(
@@ -304,6 +414,14 @@ fn compare_one(
             for assumption in &l.assumptions {
                 println!("  assumption: {assumption}");
             }
+            // Tell the VM-side symbolic executor which native call targets are
+            // pure, so a VM block that exits to call one (a libm math helper the
+            // VM runs natively) summarizes as a referentially-transparent
+            // read-only call instead of refusing as a memory havoc. VMProtect
+            // leaves these CRT functions at their ORIGINAL RVAs, and the protected
+            // image is stripped of the COFF symbols the detector needs, so the
+            // set recovered from the (symbol-bearing) original image applies.
+            vmpx_vm::set_pure_native_targets(native_env.pure_fns.iter().copied().collect());
             let segmented = match crate::decoded_splice::with_entry_input(
                 protected,
                 Rva(stub),

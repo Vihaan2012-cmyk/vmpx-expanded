@@ -13,7 +13,7 @@ fn cfg_with(code: &[u8], options: CfgOptions) -> vmpx_mutation::NativeCfg {
 }
 
 fn env() -> NativeEnv {
-    NativeEnv { image_base: IMAGE, readonly: vec![(IMAGE + 0x2000, IMAGE + 0x3000)] }
+    NativeEnv { image_base: IMAGE, readonly: vec![(IMAGE + 0x2000, IMAGE + 0x3000)], ..Default::default() }
 }
 
 fn run(code: &[u8]) -> Result<vmpx_verify::differential::NativeFunction, String> {

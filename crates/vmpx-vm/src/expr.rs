@@ -1430,7 +1430,152 @@ fn fold_mul_const_reassoc(width: BitWidth, left: &Expr, right: &Expr) -> Option<
 /// weaves in. Every rule here is a pure bitwise identity, exhaustively verified
 /// per operand pair in the tests, so applying it is sound. These dominate the
 /// recovered output for Ultra-protected code (`a ^ (a | b)` and friends).
+/// Byte placement: byte `k` of base `X` at byte `k` — `ZeroExtend(Truncate8(X))`
+/// (k=0) or `Shl(ZeroExtend(Truncate8(Shr(X,8k))), 8k)` (k>0). Returns `(X, k)`.
+fn expr_byte_place(e: &Expr) -> Option<(Expr, u32)> {
+    let (core, shift) = match &e.kind {
+        ExprKind::Binary { op: BinaryOp::Shl, left, right } => {
+            let ExprKind::Const { value: s } = right.kind else { return None };
+            if s == 0 || s % 8 != 0 {
+                return None;
+            }
+            ((**left).clone(), u32::try_from(s).ok()?)
+        }
+        _ => (e.clone(), 0),
+    };
+    let ExprKind::Resize { op: ResizeOp::ZeroExtend, value: trunc } = &core.kind else {
+        return None;
+    };
+    let ExprKind::Resize { op: ResizeOp::Truncate, value: inner } = &trunc.kind else {
+        return None;
+    };
+    if trunc.width != BitWidth::W8 {
+        return None;
+    }
+    let k = shift / 8;
+    if k == 0 {
+        return Some(((**inner).clone(), 0));
+    }
+    let ExprKind::Binary { op: BinaryOp::Shr, left: x, right: amt } = &inner.kind else {
+        return None;
+    };
+    let ExprKind::Const { value: a } = amt.kind else { return None };
+    if a != u64::from(shift) {
+        return None;
+    }
+    Some(((**x).clone(), k))
+}
+
+fn expr_or_leaves(e: &Expr, out: &mut Vec<Expr>) {
+    if let ExprKind::Binary { op: BinaryOp::Or, left, right } = &e.kind {
+        expr_or_leaves(left, out);
+        expr_or_leaves(right, out);
+    } else {
+        out.push(e.clone());
+    }
+}
+
+/// `OR_k (byte k of X at byte k) == X` — VMProtect's byte-decompose/recompose of
+/// the VIP. Returns `X` when `left|right` reconstructs all bytes of one base.
+fn detect_byte_reconstruct(left: &Expr, right: &Expr, width: BitWidth) -> Option<Expr> {
+    let nbytes = width.bits() / 8;
+    if nbytes < 2 {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    expr_or_leaves(left, &mut leaves);
+    expr_or_leaves(right, &mut leaves);
+    if leaves.len() != nbytes as usize {
+        return None;
+    }
+    let mut base: Option<Expr> = None;
+    let mut seen = 0u32;
+    for leaf in &leaves {
+        let (x, k) = expr_byte_place(leaf)?;
+        if k >= nbytes || x.width != width {
+            return None;
+        }
+        match &base {
+            Some(b) if *b != x => return None,
+            None => base = Some(x),
+            _ => {}
+        }
+        if seen & (1 << k) != 0 {
+            return None;
+        }
+        seen |= 1 << k;
+    }
+    (seen == (1u32 << nbytes) - 1).then_some(base).flatten()
+}
+
+/// Flag-MBA solver (shared with the follower's `fold_data_independent`): a
+/// bitwise/flag expression over a few symbolic variables that evaluates to the
+/// SAME constant across a battery of test vectors is data-independent (VMProtect's
+/// flag-MBA obfuscation cancels), so fold it to that constant. Gated to
+/// flag-intrinsic-bearing expressions over <=3 variables and confirmed over
+/// {0, ~0, mixed} per variable, so it never collapses a genuinely variable value.
+fn fold_data_independent(candidate: &Expr) -> Option<Expr> {
+    let mut vars: BTreeMap<String, BitWidth> = BTreeMap::new();
+    let mut has_flag = false;
+    candidate.walk_distinct(&mut |x| match &x.kind {
+        ExprKind::Register { name } => {
+            vars.insert(name.clone(), x.width);
+        }
+        ExprKind::Intrinsic { name, .. }
+            if matches!(
+                name.as_str(),
+                "cf_add" | "of_add" | "af_add" | "cf_sub" | "of_sub" | "af_sub" | "pf" | "sf"
+                    | "zf" | "cf_adc" | "of_adc" | "af_adc" | "cf_sbb" | "of_sbb" | "af_sbb"
+            ) =>
+        {
+            has_flag = true;
+        }
+        _ => {}
+    });
+    if !has_flag || vars.is_empty() || vars.len() > 3 {
+        return None;
+    }
+    let width = candidate.width;
+    let vars: Vec<(String, BitWidth)> = vars.into_iter().collect();
+    let test_vals = [0u64, u64::MAX, 0x5555_5555_5555_5555, 0x0123_4567_89ab_cdef];
+    let total = test_vals.len().checked_pow(u32::try_from(vars.len()).ok()?)?;
+    let mut result: Option<u64> = None;
+    for i in 0..total {
+        let mut idx = i;
+        let mut repl = BTreeMap::new();
+        for (name, w) in &vars {
+            let raw = test_vals[idx % test_vals.len()];
+            idx /= test_vals.len();
+            repl.insert(name.clone(), Expr::constant(*w, raw & w.mask()));
+        }
+        let v = constant_value(&candidate.substitute(&repl).ok()?)?;
+        match result {
+            None => result = Some(v),
+            Some(r) if r != v => return None,
+            _ => {}
+        }
+    }
+    result.map(|v| Expr::constant(width, v))
+}
+
 fn simplify_mba(op: BinaryOp, left: &Expr, right: &Expr) -> Option<Expr> {
+    if op == BinaryOp::Or
+        && let Some(x) = detect_byte_reconstruct(left, right, left.width)
+    {
+        return Some(x);
+    }
+    // Flag-MBA data-independence fold, on the assembled binary expression.
+    let candidate = Expr {
+        width: left.width,
+        kind: ExprKind::Binary {
+            op,
+            left: ExprRef::new(left.clone()),
+            right: ExprRef::new(right.clone()),
+        },
+    };
+    if let Some(folded) = fold_data_independent(&candidate) {
+        return Some(folded);
+    }
     let as_bin = |e: &Expr| match &e.kind {
         ExprKind::Binary {
             op,

@@ -846,8 +846,76 @@ fn recover_bootstrap_dispatch_inner(
         .call_target
         .ok_or(BootstrapRecoveryError::MissingCallTarget)?;
     let dispatch_trace_start = entry.bootstrap_rva.unwrap_or(call_target);
-    let trace = bootstrap_trace(pe, dispatch_trace_start, limits)?;
-    let Some(handler) = terminal_handler_register(&trace) else {
+    let mut trace = bootstrap_trace(pe, dispatch_trace_start, limits)?;
+    let mut handler_reg = terminal_handler_register(&trace);
+    // Entry-seeded semantic trace. The call-target stub decodes against the seed
+    // the ENTRY pushes (`push imm ; call stub`); traced from the stub alone that
+    // seed is absent, so a heavily mutated bootstrap (VMProtect.exe's own GUI)
+    // never reaches its `jmp reg`. Re-run the semantic trace from the ENTRY, where
+    // the push puts the concrete seed on the stack and the whole bootstrap
+    // executes to the dispatch. Unproven (the semantic trace decides opaque arms);
+    // gated behind the experimental follower bootstrap, strictly a failure-path
+    // rescue.
+    let mut follower_fb: Option<vmpx_disasm::FollowerBootstrap> = None;
+    if handler_reg.is_none() && allow_follower {
+        let ft = vmpx_disasm::follower_bootstrap_trace(pe, pe.data(), entry.rva.0, 2_000_000);
+        if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+            eprintln!(
+                "[diag] follower bootstrap prepass @ {:#x}: {} instrs, handler={:?}",
+                entry.rva.0,
+                ft.as_ref().map_or(0, |t| t.trace.instructions().count()),
+                ft.as_ref().map(|t| &t.trace).and_then(terminal_handler_register),
+            );
+        }
+        if let Some(fbr) = ft
+            && let Some(h) = terminal_handler_register(&fbr.trace)
+        {
+            trace = fbr.trace.clone();
+            handler_reg = Some(h);
+            // Hand the follower-classified VSP to prepare_entry_stream: the static
+            // native-frame analysis cannot find the operand-stack cursor for the
+            // GUI, and the RSP fallback is wrong (real VSP = RBP), stalling every
+            // handler. Cleared after the recovery by the caller.
+            crate::entry_profile::set_follower_vsp(
+                fbr.vsp.as_deref().and_then(crate::semantic_bootstrap::parse_reg),
+            );
+            // Seed per-VA constant register values from the follower's execution so
+            // the handler recovery can fold obfuscation (xadd/btc/carry chains) the
+            // static const-propagation drops. A register whose value is identical at
+            // EVERY execution of a VA is a genuine constant.
+            {
+                let mut per_va: std::collections::HashMap<
+                    u64,
+                    std::collections::HashMap<Register, Vec<u64>>,
+                > = std::collections::HashMap::new();
+                for (i, di) in fbr.full_trace.iter().enumerate() {
+                    let Some(regs) = fbr.trace_regs.get(i) else { continue };
+                    for (name, val) in regs {
+                        if let (Some(reg), Some(v)) =
+                            (crate::semantic_bootstrap::parse_reg(name), val)
+                        {
+                            per_va.entry(di.va.0).or_default().entry(reg).or_default().push(*v);
+                        }
+                    }
+                }
+                let consts = per_va
+                    .into_iter()
+                    .map(|(va, regs)| {
+                        let m = regs
+                            .into_iter()
+                            .filter_map(|(r, vals)| {
+                                vals.iter().all(|v| *v == vals[0]).then_some((r, vals[0]))
+                            })
+                            .collect();
+                        (va, m)
+                    })
+                    .collect();
+                crate::dispatch_extract::set_follower_consts(consts);
+            }
+            follower_fb = Some(fbr);
+        }
+    }
+    let Some(handler) = handler_reg else {
         // EXPERIMENTAL follower fallback (gated, failure-only). The static trace
         // found no register-indirect terminus -- e.g. the 3.12 GUI engine's
         // push-imm/call construction that threads through mutated stubs. Execute
@@ -1090,6 +1158,19 @@ fn recover_bootstrap_dispatch_inner(
             diagnostics.push(format!("semantic-codec (executed decode): {summary}"));
         }
     }
+    // PROMOTE the follower-executed decode to a structured, VERIFIED recovery when
+    // the architectural enumeration models no codec. This is what lets translate
+    // consume the GUI bootstrap the proven matcher cannot.
+    let mut promoted = None;
+    if recovered.is_empty() && allow_follower {
+        if let Some(fb) = &follower_fb {
+            promoted = crate::semantic_bootstrap::semantic_codec_recovery(pe, fb, handler, entry);
+            if promoted.is_some() {
+                diagnostics
+                    .push("follower-executed codec promoted to structured recovery (verified against observed handler deltas)".to_owned());
+            }
+        }
+    }
     if recovered.is_empty() && crate::symbolic_hook::symbolic_decode_enabled() {
         let key_candidates: Vec<Register> =
             X64_GPRS.into_iter().filter(|register| *register != handler).collect();
@@ -1110,7 +1191,7 @@ fn recover_bootstrap_dispatch_inner(
             eprintln!("[bootstrap-debug] reject: {s}");
         }
     }
-    let selected = (recovered.len() == 1).then(|| recovered.remove(0));
+    let selected = (recovered.len() == 1).then(|| recovered.remove(0)).or(promoted);
     Ok((
         BootstrapDispatchReport {
             schema_version: 1,

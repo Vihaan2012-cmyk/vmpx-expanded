@@ -551,6 +551,19 @@ pub fn recover_native_cfg_with(
     recover_native_cfg_opts(code, base_ip, entry, limits, CfgOptions::default())
 }
 
+/// Per-entry wall-clock deadline (seconds) for CFG recovery. A devirt tool must
+/// never hang, so recovery bails past this. The default (25s) keeps a batch of
+/// guards bounded; `VMPX_CFG_DEADLINE_SECS` raises it for a large *payload*
+/// function that is progressing but needs longer (e.g. a virtualized FP routine
+/// reached as an export).
+fn cfg_deadline_secs() -> u64 {
+    std::env::var("VMPX_CFG_DEADLINE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(25)
+}
+
 /// [`recover_native_cfg_with`] with explicit [`CfgOptions`].
 ///
 /// # Errors
@@ -577,9 +590,10 @@ pub fn recover_native_cfg_opts(
     // A devirt tool must never hang: bail on pathological control flow
     // (branch/cmove-dense dispatch trees) rather than spinning.
     let deadline = std::time::Instant::now();
+    let deadline_secs = cfg_deadline_secs();
 
     while let Some(leader) = work.pop() {
-        if deadline.elapsed().as_secs() >= 25 {
+        if deadline.elapsed().as_secs() >= deadline_secs {
             return Err(CfgError::LimitExceeded);
         }
         let mut ip = leader;
@@ -640,7 +654,7 @@ pub fn recover_native_cfg_opts(
     let mut blocks = BTreeMap::new();
     let mut edges = Vec::new();
     for &start in &leaders {
-        if deadline.elapsed().as_secs() >= 25 {
+        if deadline.elapsed().as_secs() >= deadline_secs {
             return Err(CfgError::LimitExceeded);
         }
         let mut ip = start;

@@ -10,6 +10,7 @@ use vmpx_pe::{FileOffset, PeImage, PeKind, Rva, Va};
 
 mod dangling;
 mod dispatch_proof;
+mod fp_island;
 mod import_stubs;
 mod native_expr;
 mod native_lift;
@@ -26,22 +27,24 @@ pub use dangling::{
 pub use dispatch_proof::{
     RegisterDispatchProof, RegisterDispatchProofLimits, prove_register_dispatch_postlude,
 };
+pub use fp_island::{IslandLift, find_fp_islands, lift_fp_island};
 pub use import_stubs::{
     ImportStubReport, ResolvedImportSite, StubShape, UnresolvedImportSite, resolve_import_stubs,
 };
 pub use native_expr::{NativeAlgebra, NativeExpr, NativeNode};
 pub use native_lift::{
     Algebra, AlgebraError, BinOp, BlockSemantics, DeferredAlias, Flag, FlagState, Gpr, LiftError, LiftOptions,
-    MemoryRead, MemoryWrite, Resize, UnOp, Width, lift_block, lift_block_with, lift_bytes,
-    lift_bytes_with, set_observed_image_loads,
+    MemoryRead, MemoryWrite, ReadonlyRangesGuard, Resize, UnOp, Width, install_readonly_ranges,
+    lift_block, lift_block_with, lift_bytes, lift_bytes_with, set_observed_image_loads,
 };
 pub use static_iat::{
     BoundModule, RecoveredImport, StaticImportReport, bind_names, rebuild_import_table,
     recover_static_imports,
 };
 pub use sym_follow::{
-    FollowOptions, FollowOutcome, FollowReport, FunctionSummary, OutputDomain, VmInstance,
-    enumerate_functions, follow, follow_enumerate, follow_with_summaries, summarize_function,
+    FollowOptions, FollowOutcome, FollowReport, FollowerBootstrap, FunctionSummary, OutputDomain,
+    VmInstance, enumerate_functions, follow, follow_enumerate, follow_with_summaries,
+    follower_bootstrap_trace, render_native_cse, resolve_dispatch_oracle, summarize_function,
 };
 pub use trace::{
     DirectJumpFragment, DirectJumpTrace, DirectJumpTraceLimits, DirectJumpTraceStop,
