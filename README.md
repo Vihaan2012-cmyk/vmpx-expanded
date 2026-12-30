@@ -133,6 +133,33 @@ output is one function or a whole clean PE:
 Every rewrite is **gated**: a load after a possibly-aliasing store, an unresolved
 branch, or an ambiguous dispatch *fails closed* rather than emitting a guess.
 
+## Translation engine
+
+The five stages above are **fold-first** — they recover a function as *expressions*,
+and the symbolic fold is what collapses the VM. The **translation engine**
+(`vmpx_vmlift::translate_vm_cfg`) is the complementary emitter: a faithful per-op
+**binary translator** that lowers the VM to x86 directly, degrading toward faithful
+x86 instead of dropping a function that won't fold.
+
+- **Per-op lowering.** Each VM op becomes x86/C against a concrete VSP stack machine
+  — operand decode, VSP delta and flags emitted literally, no symbolic recovery
+  required. It still **fails closed**: an unsupported handler semantic or width
+  combination is *refused*, never approximated.
+- **Indirect on unresolved.** The CFG pass resolves the branches it can into
+  **direct** edges; a dispatch target it can't concretize is emitted as a faithful
+  indirect branch (`indirect_on_unresolved`) and the function is still accepted,
+  rather than dropped for one unresolved edge.
+- **gcc finishes it.** The translated unit rides the same **gcc round-trip** — `-O2`
+  collapses the VSP push/pop stack machine into registers and DCEs the dead flags —
+  then re-decompiles to clean structured C. gcc can't de-flatten a dispatch loop, so
+  the direct edges resolved above are the ones it can structure.
+
+`auto` runs translation as a fallback lane: the floating-point islands VMProtect
+keeps native (it threads FP math through the VM but never virtualizes it) are lifted
+to clean `f64` C when the VM-dispatch recovery captures nothing, and
+`VMPX_EMIT_TRANSLATED` runs the full per-entry translator for an x86-coverage
+artifact.
+
 ## String recovery
 
 Strings come back on two levels, both without running the host:
