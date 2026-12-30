@@ -305,6 +305,143 @@ pub(crate) fn build_one(
     compile_one(&function, va)
 }
 
+// --- devirt engine phase profiling (VMPX_GUARD_PHASE) ---
+
+thread_local! {
+    /// Cumulative (decode, roll, fold, build) nanoseconds across
+    /// `build_one_function` calls on this thread, for the `profile-devirt`
+    /// harness. Written only when phase profiling is on.
+    static PHASE_TOTALS: std::cell::Cell<(u128, u128, u128, u128)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+/// Force phase profiling on without the `VMPX_GUARD_PHASE` env var (set by the
+/// `profile-devirt` harness, which runs in a non-`unsafe` crate).
+static PHASE_PROFILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_phase_profiling(on: bool) {
+    PHASE_PROFILING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn phase_profiling_on() -> bool {
+    std::env::var_os("VMPX_GUARD_PHASE").is_some()
+        || PHASE_PROFILING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn reset_phase_totals() {
+    PHASE_TOTALS.with(|c| c.set((0, 0, 0, 0)));
+}
+
+/// (decode, roll, fold, build) nanoseconds accumulated since the last reset.
+pub(crate) fn take_phase_totals() -> (u128, u128, u128, u128) {
+    PHASE_TOTALS.with(std::cell::Cell::get)
+}
+
+/// Time `f`, adding the elapsed nanoseconds to `acc`.
+fn timed<T>(acc: &std::cell::Cell<u128>, f: impl FnOnce() -> T) -> T {
+    let s = std::time::Instant::now();
+    let r = f();
+    acc.set(acc.get() + s.elapsed().as_nanos());
+    r
+}
+
+/// Prints and accumulates one function's phase breakdown on drop, so every
+/// return path from `build_one_function` is covered. `build` = total - roll - fold.
+struct PhaseGuard<'a> {
+    rva: u32,
+    t0: std::time::Instant,
+    decode_ns: u128,
+    roll_ns: u128,
+    fold: &'a std::cell::Cell<u128>,
+    on: bool,
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.on {
+            return;
+        }
+        let total = self.t0.elapsed().as_nanos();
+        let fold = self.fold.get();
+        let build = total
+            .saturating_sub(self.decode_ns)
+            .saturating_sub(self.roll_ns)
+            .saturating_sub(fold);
+        eprintln!(
+            "[phase {:#x}] decode={}ms roll={}ms fold={}ms build={}ms total={}ms",
+            self.rva,
+            self.decode_ns / 1_000_000,
+            self.roll_ns / 1_000_000,
+            fold / 1_000_000,
+            build / 1_000_000,
+            total / 1_000_000
+        );
+        PHASE_TOTALS.with(|c| {
+            let (d, r, f, b) = c.get();
+            c.set((d + self.decode_ns, r + self.roll_ns, f + fold, b + build));
+        });
+    }
+}
+
+/// Recover a VM function's native [`Function`] via the TRANSLATE lane (per-op
+/// VM->x86 with `indirect_on_unresolved`): the CFG pass resolves what branches it
+/// can and whatever it can't is emitted as a faithful indirect jump, so this
+/// produces a function even where the fold path ([`build_one_function`]) refuses.
+/// Used as the fold fallback in `auto`. Mirrors the `decompile --translate`
+/// recovery (proven CFG, follower-fed when incomplete) but returns the `Function`.
+///
+/// # Errors
+///
+/// Fails only when the entry is not a recognizable VM stub or CFG recovery
+/// itself fails (not on unresolved branches -- those become indirect dispatch).
+pub(crate) fn translate_one_function(
+    intact: &PeImage<'_>,
+    rva: u32,
+    instruction_limit: usize,
+) -> Result<vmpx_recompile::Function, String> {
+    use vmpx_disasm::{FollowOptions, resolve_dispatch_oracle};
+    use vmpx_vm::{
+        EntryProfileRecoveryLimits, ObservedBranchTargets, ObservedRun, VmCfgLimits,
+        VmDiscoveryLimits, analyze_vm_entry_at, recover_vm_cfg, recover_vm_cfg_with_observed,
+    };
+    let data = intact.data();
+    let entry = analyze_vm_entry_at(intact, Rva(rva), VmDiscoveryLimits::default())
+        .ok_or_else(|| "not a recognizable VM entry".to_owned())?;
+    let base = VmCfgLimits::default();
+    let limits = VmCfgLimits {
+        max_wall_time: Some(std::time::Duration::from_secs(120)),
+        cfg_converge: true,
+        indirect_on_unresolved: true,
+        entry: EntryProfileRecoveryLimits { instruction_limit, ..base.entry },
+        ..base
+    };
+    // Proven static CFG first; if incomplete, let the follower resolve the real
+    // dispatch edges by execution and re-drive (same as `decompile --translate`).
+    let proven = recover_vm_cfg(intact, &entry, limits.clone());
+    let cfg = match proven {
+        Ok(c) if c.is_complete() => c,
+        proven => {
+            let opts = FollowOptions { collect_roles: true, ..Default::default() };
+            let edges = resolve_dispatch_oracle(intact, data, entry.rva.0, &opts);
+            let fed = (!edges.is_empty()).then(|| {
+                let run = ObservedRun {
+                    branch_targets: ObservedBranchTargets::from_sites(edges),
+                    ..Default::default()
+                };
+                recover_vm_cfg_with_observed(intact, &entry, limits, &run)
+            });
+            match (fed, proven) {
+                (Some(Ok(c)), _) => c,
+                (_, Ok(c)) => c,
+                (Some(Err(e2)), Err(e1)) => {
+                    return Err(format!("cfg recovery failed (proven: {e1:?}; follower-fed: {e2:?})"));
+                }
+                (None, Err(e1)) => return Err(format!("cfg recovery failed: {e1:?}")),
+            }
+        }
+    };
+    vmpx_vmlift::translate_vm_cfg(&cfg).map_err(|error| format!("translate: {error:?}"))
+}
+
 /// Recover a guard's VA-independent native [`Function`] (everything but the
 /// final compile): roll the CFG, fold the checksum, lower the tree. The returned
 /// `Function` can be compiled at any address with [`compile_one`].
@@ -319,8 +456,9 @@ pub(crate) fn build_one_function(
     rva: u32,
     instruction_limit: usize,
 ) -> Result<vmpx_recompile::Function, String> {
-    let _phase = std::env::var_os("VMPX_GUARD_PHASE").is_some();
+    let _phase = phase_profiling_on();
     let _t0 = std::time::Instant::now();
+    let inner_roll = std::cell::Cell::new(0u128);
     let rolled =
         crate::decoded_splice::with_entry_input(intact, Rva(rva), instruction_limit, |input| {
             let resolver = vmpx_vmlift::PeNestedEntries {
@@ -330,11 +468,18 @@ pub(crate) fn build_one_function(
                     ..vmpx_vm::EntryProfileRecoveryLimits::default()
                 },
             };
-            vmpx_vmlift::roll_decoded_cfg_with_nested(input, Some(&resolver), 200_000)
+            let s = std::time::Instant::now();
+            let r = vmpx_vmlift::roll_decoded_cfg_with_nested(input, Some(&resolver), 200_000);
+            inner_roll.set(inner_roll.get() + s.elapsed().as_nanos());
+            r
         })??;
-    if _phase {
-        eprintln!("[phase {rva:#x}] roll={}ms", _t0.elapsed().as_millis());
-    }
+    // `with_entry_input` = decode the VM entry stream (decode) + the CFG roll
+    // (roll); split them so the profiler shows which dominates.
+    let setup_ns = _t0.elapsed().as_nanos();
+    let roll_ns = inner_roll.get();
+    let decode_ns = setup_ns.saturating_sub(roll_ns);
+    let fold_acc = std::cell::Cell::new(0u128);
+    let _pg = PhaseGuard { rva, t0: _t0, decode_ns, roll_ns, fold: &fold_acc, on: _phase };
     let mut has_loop = false;
     let mut paths = Vec::new();
     collect_legit_paths(&rolled.root, &mut Vec::new(), &mut has_loop, &mut paths);
@@ -354,19 +499,29 @@ pub(crate) fn build_one_function(
         ..vmpx_vm::ModuloImageTargetLimits::default()
     };
 
-    // A function with a back edge cannot collapse to one straight-line leg. Lower
-    // its structured tree to native code WITH control flow, folding every
-    // expression the same way the flat path folds each leg.
-    if has_loop {
-        let loop_fold = |expr: &Expr| -> Result<Expr, String> {
-            let timing = vmpx_vm::fold_timing_invariant_loads(intact, expr, modulo_limits)
-                .map_err(|error| format!("timing fold: {error}"))?;
-            let report = concretize_with_immutable_image(
-                intact,
-                &timing.expression,
-                &BTreeMap::new(),
-                limits,
-            )
+    // Memoize the fold. `concretize` is a pure function of (input expression,
+    // intact image), but it is called once per path, per exit register, per store
+    // -- and, in the CFG path, once per expression the lowerer visits. Collapsed
+    // paths and shared subexpressions feed it the SAME inputs repeatedly, and
+    // nothing cached it. One cache per function folds each distinct expression once.
+    // Keys are interned `Expr`s (O(1) hash + pointer eq), so the lookup is far
+    // cheaper than the fold. Sound: identical input -> identical fold. (A thread-
+    // persistent variant was measured slower -- top-level exit exprs are per-
+    // function-unique, so cross-function sharing did not materialize.)
+    let fold_memo: std::cell::RefCell<std::collections::HashMap<Expr, Result<Expr, String>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    let do_fold = |expr: &Expr| -> Result<Expr, String> {
+        if let Some(cached) = fold_memo.borrow().get(expr) {
+            return cached.clone();
+        }
+        let result = (|| {
+            let timing = timed(&fold_acc, || {
+                vmpx_vm::fold_timing_invariant_loads(intact, expr, modulo_limits)
+            })
+            .map_err(|error| format!("timing fold: {error}"))?;
+            let report = timed(&fold_acc, || {
+                concretize_with_immutable_image(intact, &timing.expression, &BTreeMap::new(), limits)
+            })
             .map_err(|error| format!("concretize: {error}"))?;
             report
                 .expression
@@ -376,11 +531,19 @@ pub(crate) fn build_one_function(
                 })
                 .map(|expression| expression.fold_reads_through_register("exception_context"))
                 .map_err(|error| format!("rewrite memory_load_epoch: {error}"))
-        };
+        })();
+        fold_memo.borrow_mut().insert(expr.clone(), result.clone());
+        result
+    };
+
+    // A function with a back edge cannot collapse to one straight-line leg. Lower
+    // its structured tree to native code WITH control flow, folding every
+    // expression the same way the flat path folds each leg.
+    if has_loop {
         // A fixed-iteration checksum loop collapses to a flat constant exit state
         // once its accumulator is bound to its constant init -- preferred, because
         // it reuses the proven flat emitter and leaves no runtime table read.
-        if let Some((registers, effects)) = try_fold_loop_to_constant(&rolled.root, &loop_fold) {
+        if let Some((registers, effects)) = try_fold_loop_to_constant(&rolled.root, &do_fold) {
             let config = ReplacementConfig {
                 inputs: replacement_inputs(),
                 max_expression_nodes: 400_000,
@@ -407,43 +570,17 @@ pub(crate) fn build_one_function(
             rflags: None,
             symbol_rewrites: BTreeMap::new(),
         };
-        return vmpx_vmlift::build_control_flow_function(&rolled.root, &config, &loop_fold);
+        return vmpx_vmlift::build_control_flow_function(&rolled.root, &config, &do_fold);
     }
 
     let mut folded = 0_usize;
     let mut unresolved = std::collections::BTreeSet::new();
+    // Flat-path fold: same memoized fold, keeping the counter/unresolved params the
+    // call sites pass (both are discarded downstream).
     let fold = |expr: &Expr,
-                folded: &mut usize,
-                unresolved: &mut std::collections::BTreeSet<String>|
-     -> Result<Expr, String> {
-        // A guard reads `.vmp` at an rdtsc-remainder-driven address and feeds it
-        // into a checksum pointer/length. Fold those loads to constants first --
-        // provably counter-independent when every residue reads the same image
-        // bytes -- so the checksum below can then pin its region and fold.
-        let timing = vmpx_vm::fold_timing_invariant_loads(intact, expr, modulo_limits)
-            .map_err(|error| format!("timing fold: {error}"))?;
-        *folded += timing.folded;
-        let report =
-            concretize_with_immutable_image(intact, &timing.expression, &BTreeMap::new(), limits)
-                .map_err(|error| format!("concretize: {error}"))?;
-        *folded += report.resolved_intrinsics;
-        // A `memory_load_epoch_N(addr)` concretize could not fold is a runtime
-        // read of a location no store on this path touched -- e.g. the caller's
-        // `*(u64*)(a15+0xb8)`. That is a legitimate Load, not something to bake,
-        // so rewrite the intrinsic to a plain `Load(addr)` the backend lowers.
-        // The `_N_version` form (byte-versioned) is the same shape.
-        let rewritten = report
-            .expression
-            .rewrite_intrinsics(&mut |width, name, args| {
-                (name.starts_with("memory_load_epoch_") && args.len() == 1)
-                    .then(|| Expr::load(width, args[0].clone()))
-            })
-            .map_err(|error| format!("rewrite memory_load_epoch: {error}"))?;
-        let _ = unresolved; // build_replacement is the judge of remaining intrinsics
-        // Neutralize anti-debug CONTEXT reads to their clean-run value so the
-        // function lowers instead of failing on the unmapped symbolic base.
-        Ok(rewritten.fold_reads_through_register("exception_context"))
-    };
+                _folded: &mut usize,
+                _unresolved: &mut std::collections::BTreeSet<String>|
+     -> Result<Expr, String> { do_fold(expr) };
 
     // Concretize every legit path. The forks here are checksum-tamper gates:
     // the "corrupted" arm weaves the WRONG checksum into its return, but after
@@ -525,25 +662,6 @@ pub(crate) fn build_one_function(
         // Genuinely input-dependent branches (a real user function, not a
         // checksum-tamper gate that collapses). Emit the recovered control flow
         // -- `Fork` -> compare/branch, `Exit` -> return -- instead of refusing.
-        let cf_fold = |expr: &Expr| -> Result<Expr, String> {
-            let timing = vmpx_vm::fold_timing_invariant_loads(intact, expr, modulo_limits)
-                .map_err(|error| format!("timing fold: {error}"))?;
-            let report = concretize_with_immutable_image(
-                intact,
-                &timing.expression,
-                &BTreeMap::new(),
-                limits,
-            )
-            .map_err(|error| format!("concretize: {error}"))?;
-            report
-                .expression
-                .rewrite_intrinsics(&mut |width, name, args| {
-                    (name.starts_with("memory_load_epoch_") && args.len() == 1)
-                        .then(|| Expr::load(width, args[0].clone()))
-                })
-                .map(|expression| expression.fold_reads_through_register("exception_context"))
-                .map_err(|error| format!("rewrite memory_load_epoch: {error}"))
-        };
         let config = ReplacementConfig {
             inputs: replacement_inputs(),
             max_expression_nodes: 400_000,
@@ -555,7 +673,7 @@ pub(crate) fn build_one_function(
             rflags: None,
             symbol_rewrites: BTreeMap::new(),
         };
-        return vmpx_vmlift::build_control_flow_function(&rolled.root, &config, &cf_fold);
+        return vmpx_vmlift::build_control_flow_function(&rolled.root, &config, &do_fold);
     }
     let (registers, effects) = (first.registers.clone(), first.effects.clone());
     // A region exit emits a `Computed` continuation: the replacement stages the

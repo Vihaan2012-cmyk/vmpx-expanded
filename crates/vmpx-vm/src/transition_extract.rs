@@ -627,6 +627,7 @@ fn recover_dispatch(
             update_key_operation: Some(update.operation),
         },
         table: None,
+        absolute_base: None,
     })
 }
 

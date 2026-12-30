@@ -9,6 +9,7 @@
 
 mod bvutil;
 pub mod cfg_recovery;
+pub mod composed_lift;
 pub mod dead_code;
 pub mod dictionary;
 pub mod gate;

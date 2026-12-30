@@ -91,6 +91,13 @@ pub struct RelativeDispatchCodec {
     /// dispatch whose token is read and keyed directly at `[vip]`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<TableIndexedDispatch>,
+    /// Absolute-base dispatch: the next handler is `absolute_base + signed(disp)`
+    /// recomputed from a FIXED base each step, not `handler += disp` accumulated.
+    /// Set when the native tail resets the handler register to a constant before
+    /// adding the decoded token (voices38: `lea rbx,[K]; adc rbx,rbp; add rax,rbx;
+    /// jmp rax` with a constant rax). `None` keeps the accumulating relative model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_base: Option<Va>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -532,7 +539,8 @@ impl RelativeDispatchCodec {
             });
         }
         let disp_width = self.displacement.width;
-        let signed = i64::try_from(i128::from(target_handler.0) - i128::from(state.handler.0))
+        let dispatch_base = self.absolute_base.unwrap_or(state.handler);
+        let signed = i64::try_from(i128::from(target_handler.0) - i128::from(dispatch_base.0))
             .map_err(|_| BytecodeDecodeError::Address { va: target_handler, message: "handler delta exceeds i64".to_owned() })?;
         let disp_value = disp_width.truncate(signed as u64);
         if sign_extend_to_i64(disp_value, disp_width) != signed {
@@ -588,11 +596,14 @@ impl RelativeDispatchCodec {
             .displacement
             .decode(displacement_value, state.rolling_key)?;
         let signed_displacement = sign_extend_to_i64(displacement.decoded, self.displacement.width);
-        let handler = state
-            .handler
+        // Absolute-base dispatch recomputes the handler from a fixed base each step
+        // (the native tail reset the handler register to a constant); the default
+        // relative model accumulates from the current handler.
+        let dispatch_base = self.absolute_base.unwrap_or(state.handler);
+        let handler = dispatch_base
             .checked_add_signed(signed_displacement)
             .ok_or_else(|| BytecodeDecodeError::Address {
-                va: state.handler,
+                va: dispatch_base,
                 message: "relative handler target overflows".to_owned(),
             })?;
         Ok(DecodedDispatch {
@@ -1011,7 +1022,7 @@ mod tests {
         let displacement = mk(BitWidth::W16, Some(KeyOperation::Xor), true, Some(KeyOperation::Add), TransformOp::Add);
         let codec = RelativeThreadedCodec {
             operand: operand.clone(),
-            dispatch: RelativeDispatchCodec { displacement: displacement.clone(), table: None },
+            dispatch: RelativeDispatchCodec { displacement: displacement.clone(), table: None, absolute_base: None },
         };
         for &(handler, target) in &[
             (0x1_4000_5000u64, 0x1_4000_5040u64), // forward
@@ -1057,7 +1068,7 @@ mod tests {
         let displacement = mk(BitWidth::W16, TransformOp::Add);
         let codec = RelativeThreadedCodec {
             operand: operand.clone(),
-            dispatch: RelativeDispatchCodec { displacement: displacement.clone(), table: None },
+            dispatch: RelativeDispatchCodec { displacement: displacement.clone(), table: None, absolute_base: None },
         };
         let start = RelativeDispatchState { vip: Va(0x1_6000_0000), rolling_key: 0x0102_0304_0506_0708, handler: Va(0x1_4000_8000) };
         let steps = [(0x11u64, Va(0x1_4000_8010)), (0xDEAD, Va(0x1_4000_7FF0)), (0, Va(0x1_4000_8000))];

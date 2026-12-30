@@ -485,6 +485,31 @@ fn decode_measured(
     decode_into(properties, declared, payload, &mut sink).map(|()| sink.written)
 }
 
+/// Validate a candidate stream start at `payload` in a single decode, returning
+/// its `(decompressed length, compressed bytes consumed)` when it is a real raw
+/// LZMA1 stream ending in an end-of-stream marker at a `file_alignment`-multiple
+/// length within `max`. The compressed extent lets the enumerator skip the
+/// stream's interior (whose every zero byte is a non-starting candidate).
+fn stream_at(payload: &[u8], file_alignment: usize, max: usize) -> Option<(usize, usize)> {
+    if payload.first() != Some(&0) || file_alignment == 0 {
+        return None;
+    }
+    let (lc, lp, pb) = lzma_lclppb(VMPROTECT_LZMA_PROPERTIES);
+    // ONE decode with the crate's own LZMA1 decoder, which writes incrementally and
+    // stops AT the end-of-stream marker, returning the decompressed bytes and the
+    // compressed input it consumed. (lzma-rs buffers internally and reports neither
+    // on the EOS error, which is why the old path binary-searched the length.)
+    // A real section stream ends in an EOS marker at `length <= max`; a non-stream
+    // either faults (Err) or runs to the `cap` with no marker (`length > max`).
+    let (out, consumed) = decode_lzma1(payload, max.saturating_add(LZMA_PACKET_SLACK), lc, lp, pb).ok()?;
+    let length = out.len();
+    (length > 0
+        && length <= max
+        && length % file_alignment == 0
+        && section_stream_matches(VMPROTECT_LZMA_PROPERTIES, payload, length))
+    .then_some((length, consumed))
+}
+
 /// Structural test: does `payload` begin a raw LZMA1 stream whose EOS marker
 /// sits *exactly* at `size` bytes, i.e. a stream that reconstructs a section of
 /// exactly that size?
@@ -566,53 +591,6 @@ fn destination_capacity(pe: &PeImage<'_>, section: &Section) -> Option<u32> {
     next.checked_sub(section.virtual_address.0)
 }
 
-/// Natural decompressed length of the raw LZMA1 stream at `payload` — the file
-/// offset of its EOS marker, always a `file_alignment` multiple — or `None` when
-/// `payload` does not begin a clean EOS-terminated stream no longer than `max`.
-///
-/// `lzma-rs` decodes in multi-byte packets and buffers internally, so output
-/// caps cannot bound a decode and a prefix of a longer stream still decodes
-/// cleanly. The length is found from a monotone oracle: `decode(declared=n)`
-/// reports the EOS marker (`"end-of-stream marker"`) exactly when `n` exceeds the
-/// stream's true length, so the boundary is binary-searched and then confirmed
-/// with [`section_stream_matches`].
-fn stream_length(payload: &[u8], file_alignment: usize, max: usize) -> Option<usize> {
-    if payload.first() != Some(&0) || file_alignment == 0 {
-        return None;
-    }
-    let props = VMPROTECT_LZMA_PROPERTIES;
-    // Cheap prune: decoding the first `file_alignment` bytes must not fault on a
-    // corrupt LZ operation. Ok, a size overshoot, or an EOS all mark a real
-    // stream; only a distance/corruption fault rejects.
-    match decode_measured(props, file_alignment as u64, payload, file_alignment + LZMA_PACKET_SLACK)
-    {
-        Ok(_) => {}
-        Err(message)
-            if message.contains("decompressed to") || message.contains("end-of-stream marker") => {}
-        Err(_) => return None,
-    }
-    let past_end = |n: usize| {
-        matches!(
-            decode_measured(props, n as u64, payload, n + LZMA_PACKET_SLACK),
-            Err(message) if message.contains("end-of-stream marker")
-        )
-    };
-    if !past_end(max) {
-        // No EOS within `max`: either a full `max`-length stream, or not a stream.
-        return (decode_measured(props, max as u64, payload, max) == Ok(max)).then_some(max);
-    }
-    let (mut lo, mut hi) = (1usize, max / file_alignment);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if past_end(mid * file_alignment) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let length = lo.checked_sub(1)?.checked_mul(file_alignment)?;
-    (length > 0 && section_stream_matches(props, payload, length)).then_some(length)
-}
 
 /// Enumerates every genuine EOS-terminated raw LZMA1 stream (with its exact
 /// decompressed length) in the protector's raw-data sections.
@@ -621,29 +599,53 @@ fn enumerate_streams(
     file_alignment: usize,
     max: usize,
 ) -> Result<Vec<(usize, u32)>, UnpackError> {
-    use rayon::prelude::*;
     let data = pe.data();
-    // Every zero byte in the packed region is a candidate LZMA1 stream start
-    // (the range coder's ignored first byte), and probing one means trial-decoding
-    // it to its EOS -- millions of independent decodes, the dominant unpack cost.
-    // They have no data dependency, so fan them out across the cores.
-    let candidates: Vec<usize> = raw_data_ranges(pe)
-        .into_iter()
-        .flat_map(|(start, end)| (start..end).filter(|&o| data[o] == 0))
+    // A raw LZMA1 stream starts with a zero byte (the range coder's ignored first
+    // byte), so every zero byte in the packed region is a candidate start. The old
+    // path validated ALL of them (each a trial decode, re-decoding from the start
+    // in a binary search) -- and the overwhelming majority are zero bytes INSIDE a
+    // real stream's compressed data, which never validate but are expensive to
+    // reject. Instead, walk candidates in file order and, once a real stream
+    // validates, SKIP past its compressed extent: its interior zero bytes cannot
+    // start another (distinct streams do not overlap), so they need no probe. This
+    // turns ~N probes (N = every zero byte) into ~(number of streams) decodes.
+    let ranges = raw_data_ranges(pe);
+    let mut candidates: Vec<usize> = ranges
+        .iter()
+        .flat_map(|&(start, end)| (start..end).filter(|&o| data[o] == 0))
         .collect();
-    let mut streams: Vec<(usize, u32)> = candidates
-        .par_iter()
-        .filter_map(|&offset| {
-            stream_length(&data[offset..], file_alignment, max)
-                .and_then(|length| u32::try_from(length).ok().map(|l| (offset, l)))
-        })
-        .collect();
+    candidates.sort_unstable();
+    let n_candidates = candidates.len();
+
+    let mut streams: Vec<(usize, u32)> = Vec::new();
+    let mut skip_to = 0usize;
+    let mut probes = 0usize;
+    for &offset in &candidates {
+        if offset < skip_to {
+            continue;
+        }
+        probes += 1;
+        let Some((length, consumed)) = stream_at(&data[offset..], file_alignment, max) else {
+            continue;
+        };
+        let Ok(len32) = u32::try_from(length) else { continue };
+        streams.push((offset, len32));
+        // Skip this stream's compressed interior; a small margin guards against the
+        // range coder's few-byte lookahead so an abutting next stream is not missed.
+        skip_to = offset.saturating_add(consumed.saturating_sub(file_alignment));
+        if streams.len() > MAX_STREAMS {
+            return Err(UnpackError::Locate(
+                "too many candidate LZMA1 streams - layout is unrecoverable".to_owned(),
+            ));
+        }
+    }
     // Deterministic order (ties in the greedy matcher break by file offset).
     streams.sort_unstable();
-    if streams.len() > MAX_STREAMS {
-        return Err(UnpackError::Locate(
-            "too many candidate LZMA1 streams - layout is unrecoverable".to_owned(),
-        ));
+    if std::env::var_os("VMPX_PROFILE_UNPACK").is_some() {
+        eprintln!(
+            "[unpack] enumerate_streams: {n_candidates} zero-byte candidates, {probes} probed (rest skipped as stream interiors) -> {} streams",
+            streams.len()
+        );
     }
     Ok(streams)
 }
@@ -882,7 +884,10 @@ pub fn unpack_to_mapped_image(
     input: &[u8],
     limits: UnpackLimits,
 ) -> Result<UnpackResult, UnpackError> {
+    let prof = std::env::var_os("VMPX_PROFILE_UNPACK").is_some();
+    let t0 = std::time::Instant::now();
     let pe = PeImage::parse(input)?;
+    let t_parse = t0.elapsed();
     let image_size = usize::try_from(pe.optional.size_of_image)
         .map_err(|_| UnpackError::Reconstruct("SizeOfImage cannot be represented".to_owned()))?;
     if image_size == 0 || image_size > limits.max_image_size {
@@ -899,6 +904,7 @@ pub fn unpack_to_mapped_image(
         )));
     }
     let (packed, table, mut warnings) = locate_packer_table(&pe, limits)?;
+    let t_locate = t0.elapsed();
     let mut output = vec![0_u8; image_size];
     output[..header_size].copy_from_slice(&input[..header_size]);
 
@@ -970,10 +976,12 @@ pub fn unpack_to_mapped_image(
             .copy_from_slice(&section.virtual_address.0.to_le_bytes());
     }
 
+    let t_secmap = t0.elapsed();
     let destinations_by_rva: HashMap<_, _> = packed
         .iter()
         .map(|section| (section.virtual_address.0, section))
         .collect();
+    let n_blocks = table.entries.len();
     let mut blocks = Vec::with_capacity(table.entries.len());
     for (block_index, entry) in table.entries.iter().enumerate() {
         let section = destinations_by_rva
@@ -1037,9 +1045,25 @@ pub fn unpack_to_mapped_image(
         });
     }
 
+    let t_decomp = t0.elapsed();
     PeImage::parse(&output).map_err(|error| {
         UnpackError::Reconstruct(format!("mapped output failed in-memory reparse: {error}"))
     })?;
+    let t_reparse = t0.elapsed();
+    if prof {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        eprintln!(
+            "[unpack] parse={:.1}ms locate=+{:.1}ms section-map=+{:.1}ms decompress({n_blocks} blk)=+{:.1}ms reparse=+{:.1}ms  TOTAL={:.1}ms  (in={} MiB out={} MiB)",
+            ms(t_parse),
+            ms(t_locate - t_parse),
+            ms(t_secmap - t_locate),
+            ms(t_decomp - t_secmap),
+            ms(t_reparse - t_decomp),
+            ms(t_reparse),
+            input.len() >> 20,
+            output.len() >> 20,
+        );
+    }
     warnings.sort();
     let report = UnpackReport {
         schema_version: 2,

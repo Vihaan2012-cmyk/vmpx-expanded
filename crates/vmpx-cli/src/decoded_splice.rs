@@ -175,8 +175,13 @@ pub(crate) fn lift_entry(
         instruction_limit: 100_000,
         ..EntryProfileRecoveryLimits::default()
     };
+    let _stream_t = std::time::Instant::now();
     let stream = recover_entry_stream(pe, &candidate, entry_limits)
         .map_err(|error| format!("stream recovery failed: {error}"))?;
+    DECODE_STATS.with(|c| {
+        let (s, g) = c.get();
+        c.set((s + _stream_t.elapsed().as_nanos(), g));
+    });
     let (frame, top_offset) = recover_entry_frame(
         pe,
         candidate.rva,
@@ -361,6 +366,20 @@ pub(crate) fn with_wall_secs_override<R>(secs: Option<u64>, f: impl FnOnce() -> 
     result
 }
 
+thread_local! {
+    /// (entry-stream recovery, VM CFG recovery) nanoseconds, for engine profiling.
+    static DECODE_STATS: Cell<(u128, u128)> = const { Cell::new((0, 0)) };
+}
+
+/// (stream, cfg) nanoseconds accumulated in `with_entry_input` on this thread.
+pub(crate) fn decode_stats() -> (u128, u128) {
+    DECODE_STATS.with(Cell::get)
+}
+
+pub(crate) fn reset_decode_stats() {
+    DECODE_STATS.with(|c| c.set((0, 0)));
+}
+
 pub(crate) fn with_entry_input<R>(
     pe: &PeImage<'_>,
     rva: Rva,
@@ -408,8 +427,13 @@ pub(crate) fn with_entry_input<R>(
         },
         ..EntryProfileRecoveryLimits::default()
     };
+    let _stream_t = std::time::Instant::now();
     let stream = recover_entry_stream(pe, &candidate, entry_limits)
         .map_err(|error| format!("stream recovery failed: {error}"))?;
+    DECODE_STATS.with(|c| {
+        let (s, g) = c.get();
+        c.set((s + _stream_t.elapsed().as_nanos(), g));
+    });
     let (frame, top_offset) = recover_entry_frame(
         pe,
         candidate.rva,
@@ -425,6 +449,13 @@ pub(crate) fn with_entry_input<R>(
         entry: entry_limits,
         // The decompile path's own tight default, not cfg_limits' 400s report net.
         max_wall_time: Some(std::time::Duration::from_secs(wall_secs)),
+        // CFG-only loop convergence: close a loop re-entry at the same (VIP,key)
+        // immediately instead of widening the symbolic state to a fixpoint -- the
+        // single most expensive part of the walk. Verified byte-identical recovered
+        // output vs the widening path over the systems.xpl corpus (profile-devirt
+        // --fingerprint A/B), for a ~2.7x speedup. Opt out with VMPX_NO_CFG_CONVERGE
+        // if a target ever regresses.
+        cfg_converge: std::env::var_os("VMPX_NO_CFG_CONVERGE").is_none(),
         ..crate::report_cmd::cfg_limits(
             entry_limits.instruction_limit,
             std::env::var_os("VMPX_DECOMPILE_SERVE_RO").is_some()
@@ -435,8 +466,13 @@ pub(crate) fn with_entry_input<R>(
     let observed = ObservedRun::default();
     let seeded = Cell::new(false);
     let overlay = ObservedImage::new(ReadOnlyImage(pe), &observed.memory, &seeded);
+    let _cfg_t = std::time::Instant::now();
     let cfg = recover_vm_cfg_with_observed(pe, &candidate, limits, &observed)
         .map_err(|error| format!("cfg recovery failed: {error}"))?;
+    DECODE_STATS.with(|c| {
+        let (s, g) = c.get();
+        c.set((s, g + _cfg_t.elapsed().as_nanos()));
+    });
     let exits: BTreeMap<_, _> = stream
         .decode
         .handler_recoveries

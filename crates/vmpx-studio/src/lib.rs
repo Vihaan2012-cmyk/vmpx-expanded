@@ -126,25 +126,46 @@ pub struct Corpus {
     pub funcs: Vec<CorpusFn>,
 }
 
-/// Each function block begins with this marker line, e.g.
-/// `// ==== native_bb4770 [0xbb4770]`.
-const FN_MARKER: &str = "// ==== native_";
+/// If `line` is a function-header comment, return its RVA. Two header styles are
+/// accepted: the prepared grouped corpus (`// ==== native_bb4770 [0xbb4770]`, RVA
+/// in brackets) and vmpx's own `auto`/decompile output (`// payload @ 0xc4394a5
+/// [tag]` / `// guard @ 0x1234`, RVA after `@`).
+fn header_rva(line: &str) -> Option<u32> {
+    let line = line.trim_start();
+    if !line.starts_with("//") {
+        return None;
+    }
+    // Style A: RVA inside brackets, e.g. `[0xbb4770]`.
+    if let Some(rva) = line
+        .split('[')
+        .nth(1)
+        .and_then(|h| h.trim().trim_end_matches(']').strip_prefix("0x"))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+    {
+        return Some(rva);
+    }
+    // Style B: RVA right after ` @ `, e.g. `// payload @ 0xc4394a5  [symbolic]`.
+    line.split(" @ ")
+        .nth(1)
+        .and_then(|rest| rest.trim().split_whitespace().next())
+        .and_then(|tok| tok.strip_prefix("0x"))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+}
 
 /// Split one grouped `.c` file into per-function blocks keyed by RVA.
 fn parse_corpus_file(text: &str, category: &str, out: &mut Corpus) {
-    let starts: Vec<usize> = text.match_indices(FN_MARKER).map(|(i, _)| i).collect();
-    for (k, &start) in starts.iter().enumerate() {
-        let end = starts.get(k + 1).copied().unwrap_or(text.len());
+    // Byte offsets of each function-header line, with its RVA.
+    let mut heads: Vec<(usize, u32)> = Vec::new();
+    let mut off = 0usize;
+    for line in text.split_inclusive('\n') {
+        if let Some(rva) = header_rva(line) {
+            heads.push((off, rva));
+        }
+        off += line.len();
+    }
+    for (k, &(start, rva)) in heads.iter().enumerate() {
+        let end = heads.get(k + 1).map_or(text.len(), |&(s, _)| s);
         let block = &text[start..end];
-        let header = block.lines().next().unwrap_or("");
-        let Some(rva) = header
-            .split('[')
-            .nth(1)
-            .and_then(|h| h.trim().trim_end_matches(']').strip_prefix("0x"))
-            .and_then(|h| u32::from_str_radix(h, 16).ok())
-        else {
-            continue;
-        };
         out.funcs.push(CorpusFn { rva, category: category.to_owned(), lines: block.lines().count() });
         out.code.insert(rva, block.to_owned());
     }
@@ -248,4 +269,35 @@ pub fn program_model(bytes: &[u8]) -> Result<ProgramModel, String> {
         vm_entries,
         warnings: unpacked.report.warnings.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_rva_accepts_both_styles() {
+        // Style A: grouped corpus, RVA in brackets.
+        assert_eq!(header_rva("// ==== native_bb4770 [0xbb4770]"), Some(0x00bb_4770));
+        // Style B: vmpx auto/decompile output, RVA after `@`.
+        assert_eq!(header_rva("// payload @ 0xc4394a5  [symbolic f(inputs)]"), Some(0x0c43_94a5));
+        assert_eq!(header_rva("// guard @ 0x1234"), Some(0x1234));
+        // Non-headers.
+        assert_eq!(header_rva("u64 payload_c4394a5(void) {"), None);
+        assert_eq!(header_rva("    return a0 + 1;"), None);
+    }
+
+    #[test]
+    fn corpus_splits_vmpx_auto_output() {
+        let text = "// header\n\
+            // payload @ 0xc4394a5  [symbolic f(inputs)]\n\
+            u64 payload_c4394a5(void) { return 1; }\n\
+            // payload @ 0xc43d80e  [constant]\n\
+            u64 payload_c43d80e(void) { return 0x5; }\n";
+        let mut c = Corpus::default();
+        parse_corpus_file(text, "reconstructed", &mut c);
+        assert_eq!(c.funcs.len(), 2);
+        assert!(c.code.contains_key(&0x0c43_94a5));
+        assert!(c.code.get(&0x0c43_d80e).unwrap().contains("return 0x5"));
+    }
 }

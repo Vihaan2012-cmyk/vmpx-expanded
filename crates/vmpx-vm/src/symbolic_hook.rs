@@ -154,3 +154,39 @@ pub fn symbolic_codec(
     let provider = PROVIDER.get()?;
     provider(pe, entry, handler, key_candidates)
 }
+
+/// `(image, handler_rva, vsp_register, context_register) -> net composed effect`.
+/// Symbolically lifts an UNRECOGNIZED handler's own native body to its net VM
+/// stack/context writes + VSP delta, so a handler outside the hardcoded
+/// `VmHandlerSemantic` catalogue can still be executed/translated as a fused
+/// transform. Lives in `vmpx-mutation` (the native-lift algebra); installed here
+/// to avoid the dependency cycle. UNPROVEN (the composition follows a handler's
+/// conditional fallthrough and assumes stack-disjoint), so it is gated on the
+/// multi-stage opt-in and labeled, never fed into a proof.
+pub type ComposedTransformProvider = dyn for<'a, 'b> Fn(&'a PeImage<'b>, Rva, Register, Register) -> Option<crate::ComposedTransformMetadata>
+    + Send
+    + Sync;
+
+static COMPOSED_PROVIDER: OnceLock<Box<ComposedTransformProvider>> = OnceLock::new();
+
+/// Install the generic composed-transform lift. Idempotent (first install wins).
+pub fn set_composed_transform_provider(provider: Box<ComposedTransformProvider>) {
+    let _ = COMPOSED_PROVIDER.set(provider);
+}
+
+/// Consult the installed provider for an unrecognized handler's net effect. Only
+/// consulted under the multi-stage opt-in, so the default (proven) path is
+/// unchanged and a run without the provider behaves exactly as before.
+#[must_use]
+pub fn composed_transform(
+    pe: &PeImage,
+    handler: Rva,
+    vsp: Register,
+    context: Register,
+) -> Option<crate::ComposedTransformMetadata> {
+    if !multi_stage_codec_enabled() {
+        return None;
+    }
+    let provider = COMPOSED_PROVIDER.get()?;
+    provider(pe, handler, vsp, context)
+}

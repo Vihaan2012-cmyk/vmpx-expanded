@@ -393,6 +393,26 @@ fn handler_content_key(pe: &PeImage<'_>, entry: Rva) -> Option<u64> {
     Some(hash ^ u64::from(entry.0))
 }
 
+thread_local! {
+    /// (nanoseconds, count) in actual handler recovery (cache misses), for profiling.
+    static RECOVER_STATS: std::cell::Cell<(u128, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+/// Misses where the handler bytes WERE cached but under a different `config` --
+/// i.e. a re-recovery the cache key's config component forced.
+static CONFIG_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (recovery nanoseconds, recovery count, config-forced re-recoveries) on this thread.
+#[must_use]
+pub fn handler_recover_stats() -> (u128, u64, u64) {
+    let (ns, n) = RECOVER_STATS.with(std::cell::Cell::get);
+    (ns, n, CONFIG_MISS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn reset_handler_recover_stats() {
+    RECOVER_STATS.with(|c| c.set((0, 0)));
+    CONFIG_MISS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn recover_handler_codecs(
     pe: &PeImage<'_>,
     entry: Rva,
@@ -400,16 +420,30 @@ pub fn recover_handler_codecs(
 ) -> Result<HandlerCodecRecoveryReport, DisasmError> {
     let key = handler_content_key(pe, entry);
     let memo = HANDLER_CODEC_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(key) = key
-        && let Ok(cache) = memo.lock()
-        && let Some((cached_config, report)) = cache.get(&key)
-        && cached_config == config
-    {
-        codec_stat(true);
-        return Ok(report.clone());
+    if let Some(key) = key {
+        let cached = {
+            let cache = memo.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.get(&key) {
+                Some((cached_config, report)) if cached_config == config => Some(report.clone()),
+                Some(_) => {
+                    CONFIG_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(report) = cached {
+            codec_stat(true);
+            return Ok(report);
+        }
     }
     codec_stat(false);
+    let _rt = std::time::Instant::now();
     let report = recover_handler_codecs_inner(pe, entry, config)?;
+    RECOVER_STATS.with(|c| {
+        let (ns, n) = c.get();
+        c.set((ns + _rt.elapsed().as_nanos(), n + 1));
+    });
     if let Some(key) = key
         && let Ok(mut cache) = memo.lock()
     {
@@ -1005,6 +1039,41 @@ fn recover_handler_codecs_once(
         }
         _ => None,
     };
+    // Generic handler lift: the semantic is outside the hardcoded catalogue (so
+    // the match above produced no spec), but the DISPATCH recovered -- so the walk
+    // can still advance if we supply the handler's EFFECT. Consult the installed
+    // composed-transform provider (it symbolically lifts the handler's own native
+    // body). The spec carries `ComposedTransform` metadata, which the symbolic
+    // executor and the translator apply in place of a recognized semantic. Gated
+    // on the multi-stage opt-in inside `composed_transform`; UNPROVEN, so low
+    // confidence and labeled.
+    if decode_spec.is_none()
+        && codec_status == RecoveryStatus::Recovered
+        && !dispatch_rebases_vip
+        && let Some(dispatch) = &dispatch
+        && let Some(effect_roles) = config.effect_roles
+        && let Some(ct) = crate::symbolic_hook::composed_transform(
+            pe,
+            entry,
+            effect_roles.vsp,
+            effect_roles.context_base,
+        )
+    {
+        let vsp_delta = i32::try_from(ct.vsp_delta).ok();
+        decode_spec = Some(VmHandlerDecodeSpec {
+            semantic: VmHandlerSemantic::Unknown,
+            semantic_metadata: Some(VmSemanticMetadata::ComposedTransform(ct)),
+            input_width: None,
+            operation_width: None,
+            resize: None,
+            operand: operand.clone(),
+            dispatch: dispatch.clone(),
+            handler_base: dispatch_analysis.candidates[0].handler_rebase,
+            vsp_delta,
+            flags_effect: EffectKnowledge::Unknown,
+            confidence: 20,
+        });
+    }
     let boundary_spec = if native_call_semantic {
         match (&operand, &dispatch, &native_call) {
             (Some(operand), Some(dispatch), Some(report))
@@ -1537,6 +1606,35 @@ pub fn recover_and_decode_linear_vm_stream_cached(
             cache.recoveries.insert(state.handler, recovery.clone());
             handler_recoveries.insert(state.handler, recovery);
             let Some(spec) = spec else {
+                if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                    let r = &handler_recoveries[&state.handler];
+                    eprintln!(
+                        "[walk] NO SPEC handler={:#x} status={:?} disp_cands={} op_cands={} op_rej={} sem={:?}",
+                        state.handler.0, r.status,
+                        r.dispatch_analysis.candidates.len(),
+                        r.operand_analysis.candidates.len(),
+                        r.operand_analysis.rejected_sources.len(),
+                        r.handler_analysis.as_ref().map(|a| a.semantic),
+                    );
+                    for d in r.dispatch_analysis.rejected_sources.iter().take(6) {
+                        eprintln!("    [disp-rej] {d:?}");
+                    }
+                    eprintln!("    [stop] {:?}", r.trace_stop);
+                    if let Ok(hr) = u32::try_from(state.handler.0.wrapping_sub(pe.optional.image_base.0)) {
+                        let mut rva = Rva(hr);
+                        for _ in 0..40 {
+                            let Ok(di) = vmpx_disasm::decode_one(pe, rva) else { break };
+                            eprintln!("    [h] {:#x}: {}", di.va.0, di.instruction);
+                            let fc = di.instruction.flow_control();
+                            if matches!(fc, iced_x86::FlowControl::Return
+                                | iced_x86::FlowControl::IndirectBranch
+                                | iced_x86::FlowControl::UnconditionalBranch) {
+                                break;
+                            }
+                            rva = Rva(rva.0 + di.instruction.len() as u32);
+                        }
+                    }
+                }
                 cache.unspecced.insert(state.handler, control_boundary);
                 return Ok(linear_report(
                     instructions,
@@ -1554,6 +1652,16 @@ pub fn recover_and_decode_linear_vm_stream_cached(
             cache.specs.insert(state.handler, spec.clone());
             spec
         };
+        if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+            let d = &spec.dispatch.displacement;
+            eprintln!(
+                "[walk] handler={:#x} vip={:#x} key={:#x} disp_w={:?} inkey={:?} tf={:?} upd={:?} abs={:?} tbl={}",
+                state.handler.0, state.vip.0, state.rolling_key, d.width,
+                d.input_key_operation,
+                d.transforms.transforms.iter().map(|t| (t.op, t.operand)).collect::<Vec<_>>(),
+                d.update_key_operation, spec.dispatch.absolute_base, spec.dispatch.table.is_some(),
+            );
+        }
         let instruction = match spec.decode_direction(pe, state, config.bytecode_direction) {
             Ok(instruction) => instruction,
             Err(source) => {

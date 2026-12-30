@@ -4763,13 +4763,37 @@ impl Walker<'_, '_> {
     }
 
     fn resolve_readonly_image_table(&self, bound_target: &Expr) -> Option<Vec<u64>> {
+        // A read-only image jump table is indexed by a bytecode value that the
+        // domain inference often can only bound to its full width (e.g. a 16-bit
+        // index -> 65536). The generic branch enumerator caps the cross-product at
+        // 4096 for cost, but reading an image table is just `count` definitive
+        // image-byte loads: raise the cap so a wide-indexed table resolves. Still
+        // sound -- every load is folded from read-only image, and `max_targets`
+        // bounds the distinct result set (a sparse switch maps most indices to a
+        // few handlers; an index that genuinely has too many targets is rejected).
+        let mut domain = self.limits.domain;
+        let table_cap = std::env::var("VMPX_TABLE_MAX_COMBINATIONS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1 << 16);
+        domain.max_combinations = domain.max_combinations.max(table_cap);
         let limits = ImageTableBranchLimits {
             input_domain: self.limits.input_domain,
-            domain: self.limits.domain,
+            domain,
             ..ImageTableBranchLimits::default()
         };
-        recover_image_table_targets(self.pe, bound_target, limits)
-            .ok()
+        let raw = recover_image_table_targets(self.pe, bound_target, limits);
+        if std::env::var_os("VMPX_DIAG_BRANCH").is_some() {
+            match &raw {
+                Ok(report) => eprintln!(
+                    "[branch] image-table OK complete={} targets={}",
+                    report.complete,
+                    report.targets.len()
+                ),
+                Err(e) => eprintln!("[branch] image-table ERR: {e}"),
+            }
+        }
+        raw.ok()
             .filter(|report| {
                 report.complete
                     && !report.targets.is_empty()

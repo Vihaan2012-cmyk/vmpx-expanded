@@ -77,6 +77,7 @@ fn keyed_codec(width: BitWidth) -> RelativeDispatchCodec {
                 update_key_operation: None,
             }),
         }),
+        absolute_base: None,
     }
 }
 

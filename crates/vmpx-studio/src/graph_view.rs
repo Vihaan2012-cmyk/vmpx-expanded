@@ -280,10 +280,24 @@ impl GraphView {
                 }
             }
         }
-        let maxl = layer.iter().filter(|&&l| l != usize::MAX).copied().max().unwrap_or(0);
-        for l in layer.iter_mut() {
-            if *l == usize::MAX {
-                *l = maxl + 1;
+        // Blocks unreachable from the entry via resolved edges (common when the
+        // function uses indirect dispatch -- e.g. VMProtect's `jmp rbx` -- so the
+        // static successors can't be computed) would otherwise ALL collapse into
+        // one trailing layer and render as a single flat horizontal row. Chain them
+        // downward instead: each unreachable block sits one layer below its nearest
+        // resolved predecessor, else below the previous block in address order -- so
+        // a dispatch-heavy function reads as a vertical column, not a smear.
+        let mut maxl = layer.iter().filter(|&&l| l != usize::MAX).copied().max().unwrap_or(0);
+        for i in 0..n {
+            if layer[i] == usize::MAX {
+                let by_pred = pred[i]
+                    .iter()
+                    .filter(|&&p| layer[p] != usize::MAX)
+                    .map(|&p| layer[p] + 1)
+                    .max();
+                let lv = by_pred.unwrap_or(maxl + 1);
+                layer[i] = lv;
+                maxl = maxl.max(lv);
             }
         }
         let nl = layer.iter().copied().max().unwrap_or(0) + 1;

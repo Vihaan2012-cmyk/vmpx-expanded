@@ -645,10 +645,17 @@ pub fn fold_timing_invariant_loads(
         }
         return Ok(unchanged());
     }
-    let [high, _low, divisor] = first.as_slice() else {
+    let [_high, _low, divisor] = first.as_slice() else {
         return Ok(unchanged());
     };
-    if first.iter().any(|argument| argument.width != BitWidth::W32) || constant(high) != Some(0) {
+    // The dividend's high half need NOT be constant 0: VMProtect divides the full
+    // 64-bit rdtsc, so `high` is the symbolic counter high bits. The enumeration
+    // below substitutes the divide's OUTPUT remainder directly (not the dividend),
+    // so the dividend width/value is irrelevant; the quotient-independence and
+    // counter-escape checks that follow are what keep it sound, and the per-residue
+    // unanimity check is self-validating (it folds only when every remainder in
+    // [0,divisor) yields the same value, i.e. the checksum is counter-independent).
+    if first.iter().any(|argument| argument.width != BitWidth::W32) {
         return Ok(unchanged());
     }
     let Some(divisor) = constant(divisor).filter(|value| *value != 0) else {

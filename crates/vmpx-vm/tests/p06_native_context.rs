@@ -38,6 +38,7 @@ fn p06_context_scatter_codec() -> RelativeThreadedCodec {
         ),
         dispatch: RelativeDispatchCodec {
             table: None,
+            absolute_base: None,
             displacement: keyed(
                 BitWidth::W32,
                 &[

@@ -164,7 +164,7 @@ mod tests {
             operation_width: None,
             resize: None,
             operand: has_operand.then(|| codec(BitWidth::W32, TransformOp::Xor)),
-            dispatch: RelativeDispatchCodec { displacement: codec(BitWidth::W16, TransformOp::Add), table: None },
+            dispatch: RelativeDispatchCodec { displacement: codec(BitWidth::W16, TransformOp::Add), table: None, absolute_base: None },
             handler_base: None,
             vsp_delta: None,
             flags_effect: EffectKnowledge::Unknown,

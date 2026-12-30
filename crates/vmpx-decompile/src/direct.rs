@@ -2253,6 +2253,9 @@ fn translate_fp_simd(
         }
         "ffreep" => "fpop();".to_owned(),
         "ffree" => format!("/* {m} (x87 tag, no-op) */"),
+        // x87 stack-pointer rotates: TOP-/+1, no value transfer (exact).
+        "fdecstp" => "fptop=(fptop-1)&7; /* fdecstp */".to_owned(),
+        "fincstp" => "fptop=(fptop+1)&7; /* fincstp */".to_owned(),
         "reservednop" => format!("/* {m} */"),
         // ---- extra x87 constants / ops ----
         "fldl2t" => "fpush(3.32192809488736234787L);".to_owned(),

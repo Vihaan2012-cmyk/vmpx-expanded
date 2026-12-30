@@ -23,6 +23,28 @@ fn init_mem_cap() {
         .unwrap_or(6);
     vmpx_capalloc::set_cap_gb(gb);
 }
+
+/// Silence the `vmpx-capalloc` cap panic. It is an EXPECTED, caught signal that a
+/// pathological function was skipped -- the devirt worklist catches it per
+/// function -- so the default hook printing a full panic line per occurrence just
+/// floods the screen. All other panics print normally. VMPX_SHOW_CAP_PANICS keeps
+/// the noise if you are debugging the allocator.
+fn quiet_cap_panics() {
+    if std::env::var_os("VMPX_SHOW_CAP_PANICS").is_some() {
+        return;
+    }
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info
+            .payload()
+            .downcast_ref::<&str>()
+            .is_some_and(|s| s.contains("memory cap exceeded"))
+        {
+            return;
+        }
+        default(info);
+    }));
+}
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vmpx_detect::{ProtectionReport, detect_packer, detect_vmprotect};
@@ -537,6 +559,20 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         json: bool,
+    },
+    /// Profile the devirt engine over N VM entries single-threaded, with per-phase
+    /// timing (roll / fold / build). For engine performance work.
+    ProfileDevirt {
+        input: PathBuf,
+        /// How many functions to profile (from discovered VM entries).
+        #[arg(long, default_value_t = 50)]
+        count: usize,
+        /// Per-function instruction budget.
+        #[arg(long, default_value_t = 2048)]
+        limit: usize,
+        /// Explicit RVAs to profile (hex, repeatable); overrides discovery.
+        #[arg(long, value_parser = parse_rva)]
+        rva: Vec<u32>,
     },
     /// Rank module-entry evidence without assuming the protected header entry is original.
     Oep {
@@ -1252,6 +1288,7 @@ fn default_sweep_threads() -> usize {
 #[allow(clippy::too_many_lines)]
 fn main() -> Result<()> {
     init_mem_cap();
+    quiet_cap_panics();
     let cli = Cli::parse();
     // `--symex`: turn on symbolic-execution decode across every subcommand by
     // setting the env toggle the recovery engine already honors
@@ -1296,6 +1333,11 @@ fn main() -> Result<()> {
     // when it surfaces a recovered decode codec for entries the pattern-matcher
     // rejects (VMProtect's mutation-saturated handlers).
     vmpx_mutation::install_symbolic_codec_provider();
+    // The generic handler lift: an unrecognized / mutated / fused handler is
+    // composed from its own native body into a ComposedTransform, so the walk and
+    // the translator stop depending on the hardcoded `VmHandlerSemantic` catalogue.
+    // Idempotent and inert unless the multi-stage opt-in (`--symex`) is set.
+    vmpx_mutation::composed_lift::install_composed_transform_provider();
     // Bare `vmpx <input> [output]` (no subcommand) launches the guided menu.
     let Some(command) = cli.command else {
         let Some(input) = cli.input else {
@@ -2077,6 +2119,116 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print_vm_discovery(&report);
+            }
+        }
+        Command::ProfileDevirt { input, count, limit, rva } => {
+            let data = read_file(&input)?;
+            let rvas: Vec<u32> = if rva.is_empty() {
+                let pe = PeImage::parse(&data)
+                    .with_context(|| format!("{} is not a parseable PE", input.display()))?;
+                let report = discover_vm_entries(&pe, VmDiscoveryLimits::default())?;
+                report.entries.iter().map(|e| e.rva.0).take(count).collect()
+            } else {
+                rva.into_iter().take(count).collect()
+            };
+            if rvas.is_empty() {
+                anyhow::bail!("no VM entries discovered to profile");
+            }
+            // Phase timing on; the engine recurses deeply so run on a big stack.
+            devirt_cmd::set_phase_profiling(true);
+            let n = rvas.len();
+            let handle = std::thread::Builder::new()
+                .stack_size(1 << 30)
+                .spawn(move || {
+                    let pe = PeImage::parse(&data).expect("PE parse");
+                    devirt_cmd::reset_phase_totals();
+                    decoded_splice::reset_decode_stats();
+                    vmpx_vm::reset_handler_recover_stats();
+                    vmpx_vmlift::reset_nested_resolve_stats();
+                    // kind: 0 = fold recovered, 1 = translate-fallback recovered, 2 = failed.
+                    let mut per: Vec<(u32, u128, u8)> = Vec::new();
+                    // Fingerprint of each recovered function's compiled bytes, at a
+                    // fixed VA so two runs are comparable.
+                    let mut fp: Vec<(u32, Option<(usize, u64)>)> = Vec::new();
+                    let fp_of = |func: &vmpx_recompile::Function| {
+                        devirt_cmd::compile_one(func, 0x1_4000_0000).ok().map(|bytes| {
+                            let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+                            for b in &bytes {
+                                hash ^= u64::from(*b);
+                                hash = hash.wrapping_mul(0x100_0000_01b3);
+                            }
+                            (bytes.len(), hash)
+                        })
+                    };
+                    for &r in &rvas {
+                        let w = std::time::Instant::now();
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            devirt_cmd::build_one_function(&pe, r, limit)
+                        }));
+                        let (kind, h) = if let Ok(Ok(func)) = &res {
+                            (0u8, fp_of(func))
+                        } else {
+                            // Mirror auto's run_one: fold failed -> try translate lane.
+                            let t = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                devirt_cmd::translate_one_function(&pe, r, limit)
+                            }));
+                            match &t {
+                                Ok(Ok(func)) => (1u8, fp_of(func)),
+                                _ => (2u8, None),
+                            }
+                        };
+                        fp.push((r, h));
+                        per.push((r, w.elapsed().as_millis(), kind));
+                    }
+                    if std::env::var_os("VMPX_PROFILE_FINGERPRINT").is_some() {
+                        for (r, h) in &fp {
+                            match h {
+                                Some((len, hash)) => eprintln!("[fp] {r:#010x} len={len} hash={hash:016x}"),
+                                None => eprintln!("[fp] {r:#010x} <compile failed>"),
+                            }
+                        }
+                    }
+                    (
+                        per,
+                        devirt_cmd::take_phase_totals(),
+                        decoded_splice::decode_stats(),
+                        vmpx_vm::handler_recover_stats(),
+                    )
+                })
+                .context("spawn profile thread")?;
+            let (mut per, (decode, roll, fold, build), (stream_ns, cfg_ns), (hrec_ns, hrec_n, cfg_miss)) =
+                handle.join().map_err(|_| anyhow::anyhow!("profile thread panicked"))?;
+            let folded = per.iter().filter(|(_, _, k)| *k == 0).count();
+            let translated = per.iter().filter(|(_, _, k)| *k == 1).count();
+            let failed = per.iter().filter(|(_, _, k)| *k == 2).count();
+            let sum = decode + roll + fold + build;
+            let pc = |x: u128| if sum == 0 { 0.0 } else { x as f64 * 100.0 / sum as f64 };
+            let s = |x: u128| x as f64 / 1e9;
+            println!(
+                "profiled {n} function(s): {} recovered ({folded} fold + {translated} translate), {failed} failed",
+                folded + translated
+            );
+            println!(
+                "phase totals  decode {:.1}s ({:.0}%)   roll {:.1}s ({:.0}%)   fold {:.1}s ({:.0}%)   build {:.1}s ({:.0}%)   sum {:.1}s",
+                s(decode), pc(decode), s(roll), pc(roll), s(fold), pc(fold), s(build), pc(build), s(sum)
+            );
+            println!(
+                "  decode split: entry-stream {:.1}s ({:.0}%)   vm-cfg {:.1}s ({:.0}%)",
+                s(stream_ns), pc(stream_ns), s(cfg_ns), pc(cfg_ns)
+            );
+            println!(
+                "  handler recovery: {:.1}s ({:.0}% of total) over {hrec_n} recoveries, {cfg_miss} config-forced",
+                s(hrec_ns), pc(hrec_ns)
+            );
+            per.sort_by_key(|&(_, ms, _)| std::cmp::Reverse(ms));
+            println!("slowest functions:");
+            for (r, ms, k) in per.iter().take(12) {
+                let label = match k {
+                    0 => "fold",
+                    1 => "translate",
+                    _ => "FAIL",
+                };
+                println!("  {r:#010x}  {ms:>7} ms  {label}");
             }
         }
         Command::Imports { input, json } => {

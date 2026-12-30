@@ -35,7 +35,10 @@ pub use cfg_lift::{
     CfgProbe, DecodedCfgInput, LiftedCfgFunction, LoopInfo, PathCondition, PathTerminal, PhiInfo, RecoveredPath, SegmentKey, lift_decoded_cfg, lift_decoded_cfg_with_nested,
     probe_decoded_cfg,
 };
-pub use nested_entry::{NestedEntry, NestedEntryResolver, PeNestedEntries};
+pub use nested_entry::{
+    NestedEntry, NestedEntryResolver, PeNestedEntries, nested_resolve_stats,
+    reset_nested_resolve_stats,
+};
 pub use constant_dispatch::{
     ConstantDispatchConfig, ConstantDispatchError, compile_constant_dispatch,
 };

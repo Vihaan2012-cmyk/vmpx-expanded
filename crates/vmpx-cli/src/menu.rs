@@ -311,11 +311,19 @@ fn select_ops(s: &Style, o: &Options, interactive: bool) -> Result<Vec<u8>, Stri
         }
         return Ok(picks);
     }
-    print!("  {}>{} ", s.green, s.reset);
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).map_err(|e| format!("read selection: {e}"))?;
-    parse_selection(&line)
+    loop {
+        print!("  {}>{} ", s.green, s.reset);
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line).map_err(|e| format!("read selection: {e}"))?;
+        if n == 0 {
+            return Err("no operation selected".to_owned()); // EOF with nothing chosen
+        }
+        match parse_selection(&line) {
+            Ok(picks) => return Ok(picks),
+            Err(msg) => println!("    {}{msg} — try again{}", s.yellow, s.reset),
+        }
+    }
 }
 
 /// A single-choice step (engine, execution). Honors a non-interactive override,
@@ -323,33 +331,45 @@ fn select_ops(s: &Style, o: &Options, interactive: bool) -> Result<Vec<u8>, Stri
 fn pick(s: &Style, given: &Option<String>, interactive: bool, title: &str, choices: &[(&str, &str)], rec: &str) -> Result<String, String> {
     if let Some(v) = given {
         let v = v.trim().to_lowercase();
-        if choices.iter().any(|(k, _)| *k == v) {
-            return Ok(v);
+        if let Some(found) = resolve_choice(&v, choices) {
+            return Ok(found);
         }
         return Err(format!("unknown {title} {v:?} (choose: {})", choices.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")));
     }
     println!();
     println!("   {}{title}{}   ({}enter{} = {}{rec}{})", s.bold, s.reset, s.cyan, s.reset, s.green, s.reset);
-    for (k, blurb) in choices {
+    for (i, (k, blurb)) in choices.iter().enumerate() {
         let star = if *k == rec { format!("{}★{}", s.green, s.reset) } else { " ".to_owned() };
-        println!("    {star} {}{:<10}{} {}{}{}", s.bold, k, s.reset, s.dim, blurb, s.reset);
+        println!("    {star} {}{:>2}{}  {}{:<10}{} {}{}{}", s.cyan, i + 1, s.reset, s.bold, k, s.reset, s.dim, blurb, s.reset);
     }
     if !interactive {
         return Ok(rec.to_owned());
     }
-    print!("  {}>{} ", s.green, s.reset);
-    std::io::stdout().flush().ok();
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line).map_err(|e| format!("read {title}: {e}"))?;
-    let v = line.trim().to_lowercase();
-    if v.is_empty() {
-        return Ok(rec.to_owned());
+    loop {
+        print!("  {}>{} ", s.green, s.reset);
+        std::io::stdout().flush().ok();
+        let mut line = String::new();
+        let n = std::io::stdin().read_line(&mut line).map_err(|e| format!("read {title}: {e}"))?;
+        if n == 0 {
+            return Ok(rec.to_owned()); // EOF: take the recommended default
+        }
+        let v = line.trim().to_lowercase();
+        if v.is_empty() {
+            return Ok(rec.to_owned());
+        }
+        if let Some(found) = resolve_choice(&v, choices) {
+            return Ok(found);
+        }
+        println!("    {}not a choice — enter 1-{}, a name, or press enter for {rec}{}", s.yellow, choices.len(), s.reset);
     }
-    if choices.iter().any(|(k, _)| *k == v) {
-        Ok(v)
-    } else {
-        Err(format!("unknown {title} {v:?}"))
+}
+
+/// Resolve a single-choice entry by 1-based number or by (case-folded) name.
+fn resolve_choice(v: &str, choices: &[(&str, &str)]) -> Option<String> {
+    if let Ok(n) = v.parse::<usize>() {
+        return choices.get(n.checked_sub(1)?).map(|(k, _)| (*k).to_owned());
     }
+    choices.iter().find(|(k, _)| *k == v).map(|(k, _)| (*k).to_owned())
 }
 
 fn confirm_native(s: &Style, interactive: bool, assume_yes: bool) -> bool {
@@ -404,11 +424,13 @@ fn run_op(s: &Style, exe: &Path, op: &Op, engine: &str, exec: &str, o: &Options,
         // Devirt: vm-list -> whole-function decompile (follower fallback via env).
         return run_devirt(s, exe, mapped, dir, stem, &globals, experimental, produced);
     } else if op.kind == Kind::InOut {
-        // Input+output ops write their own file.
+        // Input+output ops write their own file. The subcommand token must come
+        // first: the bare `vmpx <input>` positional otherwise swallows it.
         let input = if matches!(op.cmd, "unpack" | "generic-unpack" | "auto") { &o.input } else { mapped };
-        let mut a = globals.clone();
+        let mut a: Vec<String> = Vec::new();
         if op.cmd == "auto" {
             a.push("auto".to_owned());
+            a.extend(globals.clone());
             a.push("--no-prompt".to_owned());
             a.push("--dir".to_owned());
             a.push(path(dir).to_owned());
@@ -416,14 +438,16 @@ fn run_op(s: &Style, exe: &Path, op: &Op, engine: &str, exec: &str, o: &Options,
             a.push(out.file_name().unwrap().to_string_lossy().into_owned());
         } else {
             a.push(op.cmd.to_owned());
+            a.extend(globals.clone());
             a.push(path(input).to_owned());
             a.push(path(&out).to_owned());
         }
         (a, false)
     } else {
-        // Mapped single-input ops: capture stdout.
-        let mut a = globals.clone();
+        // Mapped single-input ops: capture stdout. Subcommand first (see above).
+        let mut a: Vec<String> = Vec::new();
         a.push(op.cmd.to_owned());
+        a.extend(globals.clone());
         if op.cmd == "decompile" {
             a.push("--native".to_owned());
             a.push("--all".to_owned());
@@ -485,8 +509,11 @@ fn run_devirt(s: &Style, exe: &Path, mapped: &Path, dir: &Path, stem: &str, glob
     done(s, &format!("{} VM entries", entries.len()));
     let out = dir.join(format!("{stem}.devirt.c"));
     step(s, "Devirtualise", &format!("recovering → {}", disp(&out)));
-    let mut args: Vec<String> = globals.to_vec();
-    args.extend(["decompile", "--wf", "--symex", "--fast", "--instruction-limit", "40000"].iter().map(|x| (*x).to_owned()));
+    // Subcommand first, then globals: the bare `vmpx <input>` positional would
+    // otherwise capture the subcommand token.
+    let mut args: Vec<String> = vec!["decompile".to_owned()];
+    args.extend(globals.iter().filter(|g| *g != "--symex").cloned());
+    args.extend(["--wf", "--symex", "--fast", "--instruction-limit", "40000"].iter().map(|x| (*x).to_owned()));
     for e in &entries {
         args.push("--rva".to_owned());
         args.push(e.clone());
@@ -573,6 +600,17 @@ mod tests {
         ns.dedup();
         assert_eq!(ns.len(), OPS.len(), "duplicate op numbers");
         assert_eq!(ns, (1..=OPS.len() as u8).collect::<Vec<_>>(), "op numbers must be 1..=N");
+    }
+
+    #[test]
+    fn choice_resolves_by_number_or_name() {
+        let c = &[("proven", "a"), ("experimental", "b")];
+        assert_eq!(resolve_choice("1", c).as_deref(), Some("proven"));
+        assert_eq!(resolve_choice("2", c).as_deref(), Some("experimental"));
+        assert_eq!(resolve_choice("experimental", c).as_deref(), Some("experimental"));
+        assert_eq!(resolve_choice("0", c), None);
+        assert_eq!(resolve_choice("3", c), None);
+        assert_eq!(resolve_choice("nope", c), None);
     }
 
     #[test]

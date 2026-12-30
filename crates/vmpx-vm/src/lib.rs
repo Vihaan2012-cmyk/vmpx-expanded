@@ -95,7 +95,7 @@ pub use codec_recovery::{
     VmProfileRoleResolutionConfig, VmProfileRoleResolutionReport,
     recover_and_decode_linear_vm_stream, recover_and_decode_linear_vm_stream_cached,
     recover_and_decode_linear_vm_stream_with_table, recover_handler_codecs,
-    resolve_vm_profile_roles,
+    handler_recover_stats, reset_handler_recover_stats, resolve_vm_profile_roles,
 };
 pub use decoder::{
     BytecodeDecodeError, DecodedDispatch, DecodedOperandDispatch, DecodedVmInstruction,
@@ -232,9 +232,10 @@ pub use symbolic_domain::{
     enumerate_symbolic_value,
 };
 pub use symbolic_hook::{
-    multi_stage_codec_enabled, native_exec_enabled, set_aggressive_recovery, set_multi_stage_codec,
-    set_native_exec, set_symbolic_codec_provider, set_symbolic_decode, symbolic_decode_enabled,
-    SymbolicCodecProvider,
+    composed_transform, multi_stage_codec_enabled, native_exec_enabled, set_aggressive_recovery,
+    set_composed_transform_provider, set_multi_stage_codec, set_native_exec,
+    set_symbolic_codec_provider, set_symbolic_decode, symbolic_decode_enabled,
+    ComposedTransformProvider, SymbolicCodecProvider,
 };
 pub use transform::{BitWidth, Transform, TransformChain, TransformError, TransformOp};
 pub use transition_extract::{

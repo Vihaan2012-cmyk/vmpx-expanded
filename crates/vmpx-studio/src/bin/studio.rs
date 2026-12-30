@@ -20,12 +20,15 @@ mod graph_view;
 use graph_view::GraphView;
 
 // Binary Ninja-ish dark palette (bluish backgrounds; token colors stay VS Code Dark+).
-const VSC_BG: Color32 = Color32::from_rgb(0x1e, 0x21, 0x27); // editor
-const VSC_SIDE: Color32 = Color32::from_rgb(0x23, 0x26, 0x2d); // side bar
-const VSC_ACTIVITY: Color32 = Color32::from_rgb(0x2b, 0x2f, 0x38); // activity bar
-const VSC_TAB: Color32 = Color32::from_rgb(0x27, 0x2c, 0x34); // inactive tab strip
-const VSC_TITLE: Color32 = Color32::from_rgb(0x2a, 0x2e, 0x37); // title/menu bar
-const VSC_BLUE: Color32 = Color32::from_rgb(0x00, 0x7a, 0xcc); // status bar / accent
+// Binary Ninja-style dark theme: neutral charcoal chrome (no blue tint) + a teal
+// accent. Constant names are historical; the values are the BN palette.
+const VSC_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e); // editor / view
+const VSC_SIDE: Color32 = Color32::from_rgb(0x25, 0x25, 0x26); // side bar
+const VSC_ACTIVITY: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2e); // activity bar
+const VSC_TAB: Color32 = Color32::from_rgb(0x28, 0x28, 0x29); // inactive tab strip
+const VSC_TITLE: Color32 = Color32::from_rgb(0x2d, 0x2d, 0x2e); // title/menu bar
+const VSC_BLUE: Color32 = Color32::from_rgb(0x3b, 0xa6, 0x9e); // BN teal accent (buttons/marks)
+const VSC_SEL: Color32 = Color32::from_rgb(0x26, 0x3a, 0x38); // muted teal selection/active fill
 const VSC_GREEN: Color32 = Color32::from_rgb(0x89, 0xd1, 0x85);
 const C_FG: Color32 = Color32::from_rgb(0xcc, 0xcc, 0xcc); // ui foreground
 const C_FG_DIM: Color32 = Color32::from_rgb(0x85, 0x85, 0x85); // dim labels
@@ -223,16 +226,16 @@ fn vscode_visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = VSC_BG;
     v.window_fill = VSC_BG;
-    v.extreme_bg_color = Color32::from_rgb(0x30, 0x34, 0x3d); // input bg
+    v.extreme_bg_color = Color32::from_rgb(0x18, 0x18, 0x18); // input bg (neutral)
     v.override_text_color = Some(C_FG);
     v.widgets.noninteractive.bg_fill = VSC_SIDE;
-    v.widgets.inactive.bg_fill = Color32::from_rgb(0x3a, 0x3d, 0x41); // buttons
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x3a, 0x3d, 0x41);
-    v.widgets.hovered.bg_fill = Color32::from_rgb(0x4a, 0x4d, 0x51);
-    v.widgets.active.bg_fill = VSC_BLUE;
-    v.selection.bg_fill = Color32::from_rgb(0x09, 0x45, 0x71); // vscode selection
+    v.widgets.inactive.bg_fill = Color32::from_rgb(0x37, 0x37, 0x38); // buttons (neutral)
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x37, 0x37, 0x38);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(0x45, 0x45, 0x46);
+    v.widgets.active.bg_fill = VSC_SEL; // muted teal, not a glaring blue box
+    v.selection.bg_fill = VSC_SEL; // BN selection
     v.selection.stroke = egui::Stroke::new(1.0_f32, VSC_BLUE);
-    v.hyperlink_color = Color32::from_rgb(0x3b, 0x8e, 0xea);
+    v.hyperlink_color = VSC_BLUE; // BN teal accent
     // Flat VS Code look: no rounding anywhere.
     let r = egui::Rounding::ZERO;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
@@ -444,10 +447,14 @@ impl App {
             .to_owned();
         // Defaults point at the prepared systems/cl650 devirt artifacts.
         let devirt_dir = first_existing(&[
+            "out_systems",
+            "E:/VMPX/repo/out_systems",
             "E:/fun/out/cl650/systems/grouped",
             "e:/fun/out/cl650/systems/grouped",
         ]).unwrap_or_default();
         let clean_path = first_existing(&[
+            "out_systems/mapped.bin",
+            "E:/VMPX/repo/out_systems/mapped.bin",
             "E:/fun/out/cl650/systems/cl650_acf.bin",
             "e:/fun/out/cl650/systems/cl650_acf.bin",
         ]).unwrap_or_default();
@@ -1259,7 +1266,7 @@ impl eframe::App for App {
 
         // ---- Status bar (outermost bottom) ----
         egui::TopBottomPanel::bottom("statusbar").exact_height(22.0)
-            .frame(egui::Frame::none().fill(VSC_BLUE).inner_margin(egui::Margin::symmetric(8.0, 2.0)))
+            .frame(egui::Frame::none().fill(VSC_ACTIVITY).inner_margin(egui::Margin::symmetric(8.0, 2.0)))
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new(self.busy.clone().unwrap_or_else(|| "Ready".into())).color(Color32::WHITE).size(12.0));

@@ -119,7 +119,17 @@ pub(crate) fn semantic_codec_recovery(
         })
     };
     // Handler update (`adc handler, delta`) and the delta register.
-    let upd_idx = (0..ins.len()).rev().find(|&i| writes(&mut factory, ins[i], handler))?;
+    let Some(upd_idx) = (0..ins.len()).rev().find(|&i| writes(&mut factory, ins[i], handler))
+    else {
+        if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+            eprintln!(
+                "[codec] no handler-update (writes {handler:?}) in bootstrap trace; ins={} dispatch_log={}",
+                ins.len(),
+                fb.dispatch_log.len()
+            );
+        }
+        return None;
+    };
     let upd_va = ins[upd_idx].va.0;
     let upd = &ins[upd_idx].instruction;
     let delta = (0..upd.op_count())
@@ -128,11 +138,56 @@ pub(crate) fn semantic_codec_recovery(
                 && upd.op_register(o).full_register() != handler.full_register()
         })
         .map(|o| upd.op_register(o).full_register())?;
-    // Decode chain: delta-writing instructions back to the VIP-indexed load.
+    // Decode chain: the writers of the handler delta, back to the VIP-indexed
+    // load. VMProtect usually loads+decodes the delta straight from the VIP.
+    // voices38 splits it: `delta = const_base + vip_reg`, built by a const
+    // `lea delta,[const]` plus an `add/adc delta, vip_reg`. Detect that, trace the
+    // VIP register for the decode chain, and fold the const in as a final Add.
+    let const_mem = |m: &iced_x86::Instruction| -> bool {
+        matches!(m.mnemonic(), Mnemonic::Lea)
+            && (0..m.op_count()).any(|o| m.op_kind(o) == OpKind::Memory)
+            && matches!(m.memory_base(), Register::None | Register::RIP)
+            && m.memory_index() == Register::None
+    };
+    let vip_mem = |m: &iced_x86::Instruction| -> bool {
+        (0..m.op_count()).any(|o| m.op_kind(o) == OpKind::Memory) && !const_mem(m)
+    };
+    // Resolve which register's chain holds the VIP load, and any const base added
+    // on top of its decoded value.
+    let (chain_reg, const_base) = {
+        let (mut cb, mut additive, mut direct) = (0_u64, None, false);
+        for i in (0..upd_idx).rev() {
+            if !writes(&mut factory, ins[i], delta) {
+                continue;
+            }
+            let m = &ins[i].instruction;
+            if vip_mem(m) {
+                direct = true;
+                break;
+            }
+            if const_mem(m) {
+                cb = m.memory_displacement64();
+            } else if matches!(m.mnemonic(), Mnemonic::Add | Mnemonic::Adc)
+                && m.op_count() >= 2
+                && m.op0_kind() == OpKind::Register
+                && m.op_register(0).full_register() == delta
+                && m.op1_kind() == OpKind::Register
+            {
+                let s = m.op_register(1).full_register();
+                if s != delta {
+                    additive = Some(s);
+                }
+            }
+        }
+        match additive {
+            Some(s) if !direct && cb != 0 => (s, cb),
+            _ => (delta, 0),
+        }
+    };
     let mut chain: Vec<&DecodedInstruction> = Vec::new();
     let mut load = None;
     for i in (0..upd_idx).rev() {
-        if writes(&mut factory, ins[i], delta) {
+        if writes(&mut factory, ins[i], chain_reg) {
             chain.push(ins[i]);
             if (0..ins[i].instruction.op_count())
                 .any(|o| ins[i].instruction.op_kind(o) == OpKind::Memory)
@@ -143,11 +198,22 @@ pub(crate) fn semantic_codec_recovery(
         }
     }
     chain.reverse();
+    if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+        eprintln!(
+            "[codec] upd@{upd_va:#x} handler={handler:?} delta={delta:?} chain_reg={chain_reg:?} const_base={const_base:#x} chain_len={} load={}",
+            chain.len(),
+            load.is_some(),
+        );
+        for di in &chain {
+            eprintln!("    [chain] {:#x}: {}", di.va.0, di.instruction);
+        }
+    }
     let load = load?;
     let load_va = load.va.0;
     let li = &load.instruction;
     let vip_base = li.memory_base();
     let vip_index = li.memory_index();
+    let vip_scale = u64::from(li.memory_index_scale());
     let disp = li.memory_displacement64() as i64;
     let width = BitWidth::W32;
 
@@ -167,6 +233,9 @@ pub(crate) fn semantic_codec_recovery(
     // (transform index, register) for a non-key register operand, resolved from
     // the EXACT decode pre-state once a load event is found.
     let mut const_regs: Vec<(usize, Register, u64)> = Vec::new();
+    // (transform index, base immediate) for an sbb/adc whose carry-in is set by
+    // unmodeled junk flag ops; resolved empirically against the samples below.
+    let mut carry_ops: Vec<(usize, u64)> = Vec::new();
     for di in &chain {
         if std::ptr::eq(*di, load) {
             continue;
@@ -203,6 +272,19 @@ pub(crate) fn semantic_codec_recovery(
             }
             Mnemonic::Sub => transforms.push(Transform { op: TransformOp::Sub, width, operand: imm? }),
             Mnemonic::Add => transforms.push(Transform { op: TransformOp::Add, width, operand: imm? }),
+            Mnemonic::Inc => transforms.push(Transform { op: TransformOp::Add, width, operand: 1 }),
+            Mnemonic::Dec => transforms.push(Transform { op: TransformOp::Sub, width, operand: 1 }),
+            // sbb reg,imm = reg - imm - CF; adc reg,imm = reg + imm + CF. The
+            // carry-in is set by flag ops we don't model, so push the CF=0 form
+            // and let the carry search below try CF=1 (operand +/- 1) per op.
+            Mnemonic::Sbb => {
+                carry_ops.push((transforms.len(), imm?));
+                transforms.push(Transform { op: TransformOp::Sub, width, operand: imm? });
+            }
+            Mnemonic::Adc => {
+                carry_ops.push((transforms.len(), imm?));
+                transforms.push(Transform { op: TransformOp::Add, width, operand: imm? });
+            }
             Mnemonic::Rol => transforms.push(Transform { op: TransformOp::Rol, width, operand: imm? }),
             Mnemonic::Ror => transforms.push(Transform { op: TransformOp::Ror, width, operand: imm? }),
             Mnemonic::Bswap => transforms.push(Transform { op: TransformOp::Bswap, width, operand: 0 }),
@@ -210,8 +292,20 @@ pub(crate) fn semantic_codec_recovery(
             Mnemonic::Not => transforms.push(Transform { op: TransformOp::Not, width, operand: 0 }),
             // width moves / sign extend are modeled by the codec's width itself.
             Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Mov | Mnemonic::Nop => {}
-            _ => return None,
+            other => {
+                if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                    eprintln!("[codec] unhandled decode mnemonic {other:?} @ {:#x}", di.va.0);
+                }
+                return None;
+            }
         }
+    }
+    // Two-source dispatch: the handler advance is `const_base + decode(vip)`; the
+    // chain above decoded the VIP part, so fold the const base in as a final Add.
+    // (If the model is off -- e.g. an adc carry -- the decode_ok check below
+    // rejects it, so this can only add coverage, never wrong output.)
+    if const_base != 0 {
+        transforms.push(Transform { op: TransformOp::Add, width, operand: const_base });
     }
     if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
         eprintln!(
@@ -245,36 +339,47 @@ pub(crate) fn semantic_codec_recovery(
     // dispatch snapshot is taken later, after the handler consumes operands and
     // the VIP has moved. (encoded, key, decoded, handler_before, vip)
     let mut samples: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+    let (mut n_hit, mut n_pre, mut n_enc, mut n_dec) = (0u32, 0u32, 0u32, 0u32);
+    // Sample at the recovered decode load site. (voices38's VM is polymorphic in
+    // its decode -- the fetch/decode/dispatch tail is inlined per handler with a
+    // DIFFERENT base/index register form each time, so this exact site appears only
+    // a couple of times across the trace. That is enough to pin this codec; a full
+    // static walk would need per-handler codec recovery, which the dynamic follower
+    // already does.)
     for i in 0..fb.full_trace.len() {
         if fb.full_trace[i].va.0 != load_va {
             continue;
         }
+        n_hit += 1;
         let pre = &fb.trace_regs[i];
         let (Some(b), Some(k), Some(h)) =
             (sval(pre, vip_base), sval(pre, key_reg), sval(pre, handler))
         else {
             continue;
         };
+        n_pre += 1;
         let idx = if vip_index == Register::None { 0 } else { sval(pre, vip_index).unwrap_or(0) };
-        let vip = b.wrapping_add(idx).wrapping_add(disp as u64);
+        let vip = b.wrapping_add(idx.wrapping_mul(vip_scale)).wrapping_add(disp as u64);
         let Some(enc) = read_u32(vip) else { continue };
+        n_enc += 1;
         let decoded = (i + 1..fb.full_trace.len())
             .find(|&j| fb.full_trace[j].va.0 == upd_va)
             .and_then(|j| sval(&fb.trace_regs[j], delta));
         if let Some(d) = decoded {
+            n_dec += 1;
             samples.push((u64::from(enc), k, d, h, vip));
         }
     }
     if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
         eprintln!(
-            "[codec] key={key_reg:?} base={vip_base:?} idx={vip_index:?} transforms={} samples={}",
+            "[codec] key={key_reg:?} base={vip_base:?} idx={vip_index:?} transforms={} samples={} (hit={n_hit} pre={n_pre} enc={n_enc} dec={n_dec})",
             transforms.len(),
             samples.len(),
         );
         for s in samples.iter().take(3) {
             eprintln!(
-                "[codec]   sample enc={:#x} key={:#x} decoded={:#x} vip={:#x}",
-                s.0, s.1, s.2, s.4
+                "[codec]   sample enc={:#x} key={:#x} decoded={:#x} handler_before={:#x} vip={:#x}",
+                s.0, s.1, s.2, s.3, s.4
             );
         }
     }
@@ -288,11 +393,82 @@ pub(crate) fn semantic_codec_recovery(
             .filter(|&i| fb.full_trace[i].va.0 == iva)
             .filter_map(|i| sval(&fb.trace_regs[i], r))
             .collect();
-        let v = *vals.first()?;
+        let v = match vals.first() {
+            Some(v) => *v,
+            None => {
+                if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                    eprintln!("[codec] bail: const_reg {r:?}@{iva:#x} never observed");
+                }
+                return None;
+            }
+        };
         if vals.iter().any(|x| *x != v) {
+            if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                eprintln!("[codec] bail: const_reg {r:?}@{iva:#x} varies ({} distinct)", {
+                    let mut u = vals.clone();
+                    u.sort_unstable();
+                    u.dedup();
+                    u.len()
+                });
+            }
             return None; // operand varies per decode: outside the modeled codec
         }
         transforms[tidx].operand = v;
+    }
+    // The rolling-key update is the executed instruction that writes the key
+    // register from the decoded value (`xor/add/sub key, delta`), not a guess.
+    let update = ins.iter().find_map(|di| {
+        let m = &di.instruction;
+        let op = match m.mnemonic() {
+            Mnemonic::Xor => KeyOperation::Xor,
+            Mnemonic::Add => KeyOperation::Add,
+            Mnemonic::Sub => KeyOperation::Sub,
+            _ => return None,
+        };
+        (m.op_count() >= 2
+            && m.op0_kind() == OpKind::Register
+            && m.op_register(0).full_register() == key_reg
+            && m.op1_kind() == OpKind::Register
+            && m.op_register(1).full_register() == delta)
+            .then_some(op)
+    });
+    // Resolve each sbb/adc carry-in empirically: it is set by flag ops outside the
+    // modeled chain. Try CF=0 (base operand) and CF=1 (operand + 1 -- for sub the
+    // extra borrow is -(imm+1), for add the extra carry is +(imm+1)) across every
+    // carry op, keeping the assignment that reproduces ALL observed deltas. If none
+    // does, the carry is genuinely data-dependent -- reject (never emit wrong C).
+    if !carry_ops.is_empty() {
+        if carry_ops.len() > 4 {
+            return None;
+        }
+        let try_mask = |transforms: &mut Vec<Transform>, mask: u32| -> bool {
+            for (bit, &(tidx, base)) in carry_ops.iter().enumerate() {
+                let cf = (mask >> bit) & 1;
+                transforms[tidx].operand = if cf == 1 { base.wrapping_add(1) } else { base };
+            }
+            let c = crate::KeyedTransformCodec {
+                width,
+                input_key_operation: Some(KeyOperation::Xor),
+                input_key_on_left: false,
+                transforms: TransformChain { transforms: transforms.clone() },
+                update_key_operation: update,
+            };
+            samples.iter().all(|&(enc, key, dec, _, _)| {
+                c.decode(enc, key).map(|r| (r.decoded as u32) == (dec as u32)).unwrap_or(false)
+            })
+        };
+        let combos = 1u32 << carry_ops.len();
+        match (0..combos).find(|&m| try_mask(&mut transforms, m)) {
+            Some(m) => {
+                try_mask(&mut transforms, m);
+            }
+            None => {
+                if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                    eprintln!("[codec] bail: no carry mask fits (carry_ops={})", carry_ops.len());
+                }
+                return None;
+            }
+        }
     }
     let mk = |update: Option<KeyOperation>| crate::KeyedTransformCodec {
         width,
@@ -319,23 +495,6 @@ pub(crate) fn semantic_codec_recovery(
             eprintln!("[codec]   update={u:?}: {got:?}");
         }
     }
-    // The rolling-key update is the executed instruction that writes the key
-    // register from the decoded value (`xor/add/sub key, delta`), not a guess.
-    let update = ins.iter().find_map(|di| {
-        let m = &di.instruction;
-        let op = match m.mnemonic() {
-            Mnemonic::Xor => KeyOperation::Xor,
-            Mnemonic::Add => KeyOperation::Add,
-            Mnemonic::Sub => KeyOperation::Sub,
-            _ => return None,
-        };
-        (m.op_count() >= 2
-            && m.op0_kind() == OpKind::Register
-            && m.op_register(0).full_register() == key_reg
-            && m.op1_kind() == OpKind::Register
-            && m.op_register(1).full_register() == delta)
-            .then_some(op)
-    });
     // Verify the reconstructed DECODE reproduces every observed delta (the key
     // update is taken from the trace, above).
     let decode_ok = samples.iter().all(|&(enc, key, dec, _, _)| {
@@ -356,10 +515,32 @@ pub(crate) fn semantic_codec_recovery(
         BytecodeDirection::Descending
     };
     let _ = entry;
+    // Absolute-base dispatch: when the handler register holds the SAME value before
+    // every decoded-token add, the native tail reset it to a constant (it does not
+    // accumulate). The next handler is then `base + signed(displacement)` from that
+    // fixed base, not `handler += displacement`. A varying handler_before is the
+    // ordinary relative/accumulating model (None).
+    let absolute_base = {
+        let h0 = samples[0].3;
+        samples.iter().all(|s| s.3 == h0).then(|| Va(h0))
+    };
+    // The sampled `vip` is the address the token was READ from. The codec's
+    // descending `consume_vip` reads at `vip - width`, so the initial VIP must be
+    // offset by the displacement width for the first decode to land on that same
+    // token (ascending reads at `vip` directly). Without this the entry decodes a
+    // 4-byte-shifted token and routes to a garbage handler.
+    let dispw = u64::from(width.bytes());
+    let entry_vip = match direction {
+        BytecodeDirection::Descending => v0.wrapping_add(dispw),
+        _ => v0,
+    };
+    if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+        eprintln!("[codec] absolute_base={absolute_base:?} dir={direction:?} v0={v0:#x} entry_vip={entry_vip:#x}");
+    }
     Some(crate::BootstrapDispatchRecovery {
         roles: crate::HandlerRegisterRoles { vip: vip_base, rolling_key: key_reg, handler },
         bytecode_direction: direction,
-        codec: crate::RelativeDispatchCodec { displacement: mk(update), table: None },
+        codec: crate::RelativeDispatchCodec { displacement: mk(update), table: None, absolute_base },
         slice: crate::NativeBackwardSlice {
             instructions: Vec::new(),
             live_in_registers: Vec::new(),
@@ -372,7 +553,7 @@ pub(crate) fn semantic_codec_recovery(
         },
         encoded_load: Rva(u32::try_from(load.va.0.checked_sub(base)?).ok()?),
         initial_state: crate::RelativeDispatchState {
-            vip: Va(v0),
+            vip: Va(entry_vip),
             rolling_key: k0,
             handler: Va(h0),
         },

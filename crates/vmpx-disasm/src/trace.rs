@@ -626,6 +626,20 @@ pub fn trace_direct_jump_fragments(
                     );
                 }
                 FlowControl::ConditionalBranch => {
+                    // A `jcc` whose taken-target equals its fallthrough (VMProtect
+                    // `jcc +0` junk, often behind a one-byte junk prefix) makes no
+                    // real choice: both arms provably reach the same address. Follow
+                    // straight through -- it is not a branch, so no arm is picked and
+                    // nothing is assumed.
+                    if direct_target.is_some()
+                        && direct_target == next
+                        && let Some(target) =
+                            direct_target.filter(|rva| is_executable_rva(pe, *rva))
+                    {
+                        push_fragment(&mut fragments, fragment_start, instructions, Some(target));
+                        fragment_start = target;
+                        continue 'trace;
+                    }
                     // A predicate whose flags are all known is decided here, and
                     // the arm it selects is the ONLY reachable one -- so taking
                     // it is a proof and the other arm is dead. VMProtect builds

@@ -958,6 +958,46 @@ fn threaded_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
     }
 }
 
+/// Follower emission fallback for the translate path. Run the symbolic follower
+/// from `stub`; if it recovered MORE virtual instructions than the static walk
+/// did (`min_ops`), emit its program (through the gcc round-trip under VMPX_REOPT)
+/// and return true. Returns false when the follower found nothing better, so the
+/// caller keeps its static output / failure message. `VMPX_NO_FOLLOWER_FALLBACK`
+/// disables it. This is the translate-first degradation: a VM whose per-handler
+/// static extractor can't spec the handler forms (voices38's conditional /
+/// polymorphic decode, or a dispatch the static walk can't recover at all) still
+/// devirtualizes via execution, parameterized on its host live-ins.
+fn try_follower_emit(pe: &PeImage<'_>, data: &[u8], stub: u32, min_ops: usize) -> bool {
+    if std::env::var_os("VMPX_NO_FOLLOWER_FALLBACK").is_some() {
+        return false;
+    }
+    let Some(fb) = vmpx_disasm::follower_bootstrap_trace(pe, data, stub, 4_000_000) else {
+        return false;
+    };
+    if fb.push_exprs.len() <= min_ops {
+        return false;
+    }
+    println!(
+        "// translate: FOLLOWER fallback -> {} virtual instructions (static recovered {min_ops})",
+        fb.push_exprs.len()
+    );
+    if let Ok(lvl) = std::env::var("VMPX_REOPT") {
+        let level: u32 = lvl.trim().parse().unwrap_or(2).min(3);
+        let dialect = std::env::var("VMPX_DIALECT").unwrap_or_else(|_| "c".to_string());
+        let csrc = emit_c_function(&fb, stub, true);
+        match reopt_pass(&csrc, stub, level, &dialect) {
+            Ok(text) => {
+                println!("// re-decompiled after gcc -O{level} ({dialect}):");
+                print!("{text}");
+            }
+            Err(e) => println!("// reopt pass failed: {e}"),
+        }
+    } else {
+        print!("{}", emit_c_function(&fb, stub, false));
+    }
+    true
+}
+
 fn translate_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
     use vmpx_disasm::{FollowOptions, resolve_dispatch_oracle};
     use vmpx_vm::{
@@ -1022,10 +1062,16 @@ fn translate_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
                 }
                 (_, Ok(c)) => c, // proven succeeded but was incomplete; still usable
                 (Some(Err(e2)), Err(e1)) => {
+                    if try_follower_emit(pe, data, stub, 0) {
+                        return;
+                    }
                     println!("// translate: VM CFG recovery failed (proven: {e1:?}; follower-fed: {e2:?})");
                     return;
                 }
                 (None, Err(e1)) => {
+                    if try_follower_emit(pe, data, stub, 0) {
+                        return;
+                    }
                     println!("// translate: VM CFG recovery failed: {e1:?} (follower found no dispatch edges)");
                     return;
                 }
@@ -1041,9 +1087,34 @@ fn translate_entry(pe: &PeImage<'_>, data: &[u8], stub: u32) {
         dump_vm_cfg(&cfg, &path);
         println!("// dumped recovered VM CFG to {path}");
     }
+    // Translate-first degradation: when the static walk gets essentially nowhere
+    // (one stalled block, incomplete) the VM is one whose per-handler static
+    // extractor can't spec the handler forms (e.g. voices38's conditional /
+    // polymorphic-decode handlers). Fall back to the FOLLOWER's observed program:
+    // it threads every handler by execution and emits the whole executed path
+    // (far more than the stalled block's few ops). VMPX_REOPT runs the gcc -O
+    // round-trip on it; VMPX_NO_FOLLOWER_FALLBACK forces the static-only output.
+    // "Got nowhere" = the walk decoded essentially no VM instructions (a lone
+    // stalled/empty block, which the completeness flag can still mislabel as
+    // complete) OR stalled outright.
+    let static_vm_ops: usize = cfg.blocks.values().map(|b| b.instructions.len()).sum();
+    let static_inadequate =
+        static_vm_ops < 4 || (!cfg.is_complete() && cfg.blocks.len() <= 1);
+    if static_inadequate && try_follower_emit(pe, data, stub, static_vm_ops) {
+        return;
+    }
     let func = match vmpx_vmlift::translate_vm_cfg(&cfg) {
         Ok(f) => f,
         Err(e) => {
+            // The per-op translator only knows the hardcoded `VmHandlerSemantic`
+            // variants, so an unrecognized / mutated / fused handler refuses the
+            // whole function. Route it to the FOLLOWER's generic lift, which
+            // executes every handler's own native body symbolically (no semantic
+            // catalogue) and emits the whole function. This is the Phase-3 escape
+            // from the hardcoded-handler catalogue.
+            if try_follower_emit(pe, data, stub, 0) {
+                return;
+            }
             println!("// translate: translate-refused: {e:?}");
             return;
         }
@@ -1722,12 +1793,29 @@ fn native(o: &Options, bytes: &[u8]) -> Result<()> {
         // their recovery can attempt a multi-GB allocation that aborts the whole
         // batch. Real functions are well under this cap.
         const MAX_EXTENT: u32 = 1 << 21; // 2 MiB
-        pe.report()
+        let mut seeds: std::collections::BTreeSet<u32> = pe
+            .report()
             .exception_functions
             .iter()
             .filter(|f| f.end.0.saturating_sub(f.begin.0) <= MAX_EXTENT)
             .map(|f| f.begin.0)
-            .collect()
+            .collect();
+        // VMPX_SWEEP_SEEDS: a file of extra hex RVAs to sweep in addition to the
+        // .pdata set -- e.g. the call/branch-target functions `--emit-direct`
+        // discovers by recursive descent but that have no exception-table entry
+        // (the VM handler fragments reached by call/ret dispatch). This lets the
+        // IR-folding structured sweep cover the WHOLE discovered image, not just
+        // the exception table.
+        if let Ok(path) = std::env::var("VMPX_SWEEP_SEEDS") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                for tok in text.split_whitespace() {
+                    if let Ok(rva) = u32::from_str_radix(tok.trim_start_matches("0x"), 16) {
+                        seeds.insert(rva);
+                    }
+                }
+            }
+        }
+        seeds.into_iter().collect()
     } else {
         Vec::new()
     };

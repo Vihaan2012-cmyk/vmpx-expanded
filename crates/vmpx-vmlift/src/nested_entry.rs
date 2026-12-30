@@ -35,6 +35,21 @@ pub trait NestedEntryResolver {
     fn resolve_by_rva(&self, rva: Rva) -> Option<NestedEntry>;
 }
 
+thread_local! {
+    /// (nanoseconds, call count) spent in `resolve_by_rva`, for engine profiling.
+    static RESOLVE_STATS: std::cell::Cell<(u128, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// (nanoseconds, calls) accumulated in `resolve_by_rva` on this thread.
+#[must_use]
+pub fn nested_resolve_stats() -> (u128, u64) {
+    RESOLVE_STATS.with(std::cell::Cell::get)
+}
+
+pub fn reset_nested_resolve_stats() {
+    RESOLVE_STATS.with(|c| c.set((0, 0)));
+}
+
 /// Resolves a constant return address that is a VM entry stub of the image.
 pub struct PeNestedEntries<'a, 'b> {
     pub pe: &'a PeImage<'b>,
@@ -67,6 +82,18 @@ impl NestedEntryResolver for PeNestedEntries<'_, '_> {
     }
 
     fn resolve_by_rva(&self, rva: Rva) -> Option<NestedEntry> {
+        let _s = std::time::Instant::now();
+        let out = self.resolve_by_rva_inner(rva);
+        RESOLVE_STATS.with(|c| {
+            let (ns, calls) = c.get();
+            c.set((ns + _s.elapsed().as_nanos(), calls + 1));
+        });
+        out
+    }
+}
+
+impl PeNestedEntries<'_, '_> {
+    fn resolve_by_rva_inner(&self, rva: Rva) -> Option<NestedEntry> {
         let base = self.pe.optional.image_base;
         let (frame_entry, candidate) = nested_entry_stub(self.pe, rva)?;
         let stream = recover_entry_stream(self.pe, &candidate, self.limits).ok()?;

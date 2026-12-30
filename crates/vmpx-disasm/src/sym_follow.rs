@@ -1845,8 +1845,16 @@ fn recover_output_domain(rep: &FollowReport) -> OutputDomain {
 #[must_use]
 pub fn summarize_function(pe: &PeImage<'_>, data: &[u8], fn_rva: u32, opts: &FollowOptions) -> FunctionSummary {
     let rep = follow(pe, data, fn_rva, opts);
+    summarize_report(fn_rva, &rep)
+}
+
+/// Derive a [`FunctionSummary`] from a follow report the caller already has,
+/// avoiding a second symbolic run when roles and body are both wanted for the
+/// same `fn_rva`. Identical result to [`summarize_function`] for that report.
+#[must_use]
+pub fn summarize_report(fn_rva: u32, rep: &FollowReport) -> FunctionSummary {
     let returned = is_function_return(&rep.outcome);
-    let domain = if returned { recover_output_domain(&rep) } else { OutputDomain::DidNotReturn };
+    let domain = if returned { recover_output_domain(rep) } else { OutputDomain::DidNotReturn };
     FunctionSummary { fn_rva, returned, domain, steps: rep.steps, transfers: rep.transfers }
 }
 

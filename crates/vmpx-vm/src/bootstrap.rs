@@ -1163,8 +1163,30 @@ fn recover_bootstrap_dispatch_inner(
     // consume the GUI bootstrap the proven matcher cannot.
     let mut promoted = None;
     if recovered.is_empty() && allow_follower {
-        if let Some(fb) = &follower_fb {
+        // Reach the follower-executed codec even when a handler register WAS found
+        // but no role assignment validated (voices38's additive `add handler,delta;
+        // jmp handler` dispatch -- the static matcher models no codec for it). The
+        // prepass that sets `follower_fb` only runs when the handler is unknown, so
+        // run it here too as the failure-path rescue.
+        let rescue_fb = if follower_fb.is_some() {
+            None
+        } else {
+            vmpx_disasm::follower_bootstrap_trace(pe, pe.data(), entry.rva.0, 2_000_000)
+        };
+        if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+            let fb = follower_fb.as_ref().or(rescue_fb.as_ref());
+            eprintln!(
+                "[rescue] handler={handler:?} fb={} dispatch_log={} trace_len={}",
+                fb.is_some(),
+                fb.map_or(0, |f| f.dispatch_log.len()),
+                fb.map_or(0, |f| f.full_trace.len()),
+            );
+        }
+        if let Some(fb) = follower_fb.as_ref().or(rescue_fb.as_ref()) {
             promoted = crate::semantic_bootstrap::semantic_codec_recovery(pe, fb, handler, entry);
+            if std::env::var_os("VMPX_DIAG_BOOTSTRAP").is_some() {
+                eprintln!("[rescue] semantic_codec_recovery promoted={}", promoted.is_some());
+            }
             if promoted.is_some() {
                 diagnostics
                     .push("follower-executed codec promoted to structured recovery (verified against observed handler deltas)".to_owned());

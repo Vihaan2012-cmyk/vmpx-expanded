@@ -510,21 +510,15 @@ fn discover(log: &Log, pe: &PeImage<'_>, bytes: &[u8]) -> Targets {
                 .collect()
         })
         .unwrap_or_default();
-    // Export-sourced VM entries are the application's OWN virtualized functions
-    // (an exported symbol redirected to a VM entry stub), not integrity guards.
-    let mut payloads: BTreeSet<u32> = discovery
-        .as_ref()
-        .map(|report| {
-            report
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.confidence >= 80 && entry.source == vmpx_vm::VmEntrySource::Export
-                })
-                .map(|entry| entry.rva.0)
-                .collect()
-        })
-        .unwrap_or_default();
+    // A genuine guard is a VM entry reached by a direct native branch (the
+    // protector's own code invoking its integrity/timing checks). Every OTHER
+    // high-confidence VM entry is the application's own virtualized function --
+    // and crucially that includes INTERNAL functions found by executable scan,
+    // not just export-table ones. Classifying by export source alone mislabels a
+    // plugin's ~hundreds of internal functions as guards (the systems.xpl "818
+    // guards" bug); the native-reached criterion is the sound one.
+    let native_reached: BTreeSet<u32> =
+        vmpx_vm::classify_guard_entries(pe).into_iter().map(|g| g.rva).collect();
     for rva in vm_entries.keys() {
         targets.insert(*rva);
     }
@@ -538,10 +532,12 @@ fn discover(log: &Log, pe: &PeImage<'_>, bytes: &[u8]) -> Targets {
     let (mut guards, mut natives) = (Vec::new(), Vec::new());
     for rva in targets {
         if let Some(confidence) = vm_entries.get(&rva) {
-            log.trace(
-                &format!("{rva:#x}"),
-                &format!("guard (VM entry, export-seeded, confidence {confidence})"),
-            );
+            let kind = if native_reached.contains(&rva) {
+                "guard (native-reached VM entry"
+            } else {
+                "user function (VM entry"
+            };
+            log.trace(&format!("{rva:#x}"), &format!("{kind}, confidence {confidence})"));
             guards.push(rva);
             continue;
         }
@@ -568,17 +564,34 @@ fn discover(log: &Log, pe: &PeImage<'_>, bytes: &[u8]) -> Targets {
             );
         }
     }
-    // A payload is only meaningful if it actually landed in the guard list.
-    let guard_set: BTreeSet<u32> = guards.iter().copied().collect();
-    payloads.retain(|rva| guard_set.contains(rva));
+    // Payloads = every discovered VM entry that is NOT a native-reached guard
+    // (the application's own virtualized functions, internal + exported). They
+    // devirtualize via the same worklist as guards but are named / role-recovered
+    // as user functions and are never neutralized to a pass stub.
+    let payloads: BTreeSet<u32> =
+        guards.iter().copied().filter(|rva| !native_reached.contains(rva)).collect();
+    let true_guards = guards.len().saturating_sub(payloads.len());
     log.info(&format!(
-        "reached {} protector target(s): {} guard(s) ({} export payload(s)), {} mutated native(s)",
+        "reached {} protector target(s): {} guard(s), {} user function(s), {} mutated native(s)",
         guards.len() + natives.len(),
-        guards.len(),
+        true_guards,
         payloads.len(),
         natives.len()
     ));
     Targets { guards, natives, payloads }
+}
+
+/// One target's recovered roles + body, produced off-thread and logged on the
+/// main thread (so the `!Sync` [`Log`] is never touched from a worker).
+#[derive(Default)]
+struct RoleRec {
+    rva: u32,
+    role_panicked: bool,
+    role: Option<String>,
+    nested: Option<String>,
+    body_panicked: bool,
+    body: Option<String>,
+    body_c: Option<String>,
 }
 
 /// Recover VM roles for each export payload with the symbolic computed-ret
@@ -586,6 +599,11 @@ fn discover(log: &Log, pe: &PeImage<'_>, bytes: &[u8]) -> Targets {
 /// virtual-instruction counts. This is where auto surfaces the real role
 /// assignment for the application's own virtualized functions; it is bounded and
 /// panic-caught so a pathological function degrades to a warning.
+///
+/// Each target runs the follower ONCE: roles and the return-value body are both
+/// derived from the same report. Targets are independent, so they run in parallel
+/// by default (set `VMPX_SINGLE_THREAD` to force serial); results stream back to
+/// this thread, which logs them and ticks progress (`Log` is `!Sync`).
 fn recover_vm_roles(
     log: &Log,
     pe: &PeImage<'_>,
@@ -593,79 +611,116 @@ fn recover_vm_roles(
     targets: &Targets,
     output: &std::path::Path,
 ) {
-    use std::fmt::Write as _;
     if targets.payloads.is_empty() {
         return;
     }
     log.start("Recovering VM roles (symbolic follower)");
-    let mut reconstructed = String::from(
-        "// vmpx: payload bodies reconstructed from the symbolic follower trace\n\
-         // (return value as a function of the Win64 inputs arg0-3 / farg0-3)\n\n",
-    );
-    let mut any_body = false;
-    for &rva in &targets.payloads {
-        let opts = vmpx_disasm::FollowOptions {
-            collect_roles: true,
-            max_steps: 800_000,
-            ..Default::default()
-        };
-        // Roles.
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            vmpx_disasm::follow(pe, bytes, rva, &opts)
-        })) {
+    let total = targets.payloads.len();
+    // ~20 visible progress ticks across the payload set.
+    let stride = (total / 20).max(1);
+    let mut bodies: Vec<(u32, String)> = Vec::new();
+
+    // Heavy per-target work (runs on a worker thread when parallel). One follow
+    // report feeds both the roles and the reconstructed body (summarize_report).
+    let compute = |rva: u32| -> RoleRec {
+        let opts = vmpx_disasm::FollowOptions { collect_roles: true, max_steps: 800_000, ..Default::default() };
+        let mut rec = RoleRec { rva, ..RoleRec::default() };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vmpx_disasm::follow(pe, bytes, rva, &opts))) {
             Ok(rep) => {
                 if let Some(vm) = rep.vms.first() {
-                    log.step(
-                        &format!("{rva:#x}"),
-                        &format!(
-                            "VIP={} VSP={} key={} ({} handler(s), {} virtual instr(s))",
-                            vm.vip.as_deref().unwrap_or("?"),
-                            vm.vsp.as_deref().unwrap_or("?"),
-                            vm.key.as_deref().unwrap_or("?"),
-                            vm.handlers,
-                            vm.virtual_instrs,
-                        ),
-                    );
+                    rec.role = Some(format!(
+                        "VIP={} VSP={} key={} ({} handler(s), {} virtual instr(s))",
+                        vm.vip.as_deref().unwrap_or("?"),
+                        vm.vsp.as_deref().unwrap_or("?"),
+                        vm.key.as_deref().unwrap_or("?"),
+                        vm.handlers,
+                        vm.virtual_instrs,
+                    ));
                     if rep.vms.len() > 1 {
-                        log.step(
-                            &format!("{rva:#x} nested VMs"),
-                            &format!("{} distinct role-signature(s)", rep.vms.len()),
-                        );
+                        rec.nested = Some(format!("{} distinct role-signature(s)", rep.vms.len()));
                     }
                 } else {
-                    log.step(&format!("{rva:#x}"), "no VM roles recovered");
+                    rec.role = Some("no VM roles recovered".to_owned());
+                }
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vmpx_disasm::summarize_report(rva, &rep))) {
+                    Ok(summary) => {
+                        let (tag, body) = match &summary.domain {
+                            vmpx_disasm::OutputDomain::Constant(v) => ("constant", format!("return {v:#x};")),
+                            vmpx_disasm::OutputDomain::Boolean => ("boolean", "return /*{0,1}*/ 0;".to_owned()),
+                            vmpx_disasm::OutputDomain::Symbolic(s) => ("symbolic f(inputs)", format!("return {s};")),
+                            vmpx_disasm::OutputDomain::DidNotReturn => ("did-not-return", String::new()),
+                        };
+                        rec.body = Some(format!("{tag} ({} steps)", summary.steps));
+                        if !body.is_empty() {
+                            rec.body_c = Some(format!(
+                                "// payload @ {rva:#x}  [{tag}]\nu64 payload_{rva:x}(void) {{\n    {body}\n}}\n\n"
+                            ));
+                        }
+                    }
+                    Err(_) => rec.body_panicked = true,
                 }
             }
-            Err(_) => log.warn(&format!("{rva:#x}: role follower panicked (skipped)")),
+            Err(_) => rec.role_panicked = true,
         }
-        // Body: reconstruct the return value as f(inputs) from the follower trace.
-        let sum = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            vmpx_disasm::summarize_function(pe, bytes, rva, &opts)
-        }));
-        match sum {
-            Ok(summary) => {
-                let (tag, body) = match &summary.domain {
-                    vmpx_disasm::OutputDomain::Constant(v) => ("constant", format!("return {v:#x};")),
-                    vmpx_disasm::OutputDomain::Boolean => ("boolean", "return /*{0,1}*/ 0;".to_owned()),
-                    vmpx_disasm::OutputDomain::Symbolic(s) => ("symbolic f(inputs)", format!("return {s};")),
-                    vmpx_disasm::OutputDomain::DidNotReturn => ("did-not-return", String::new()),
-                };
-                log.step(
-                    &format!("{rva:#x} body"),
-                    &format!("{tag} ({} steps)", summary.steps),
-                );
-                if !body.is_empty() {
-                    any_body = true;
-                    let _ = write!(
-                        reconstructed,
-                        "// payload @ {rva:#x}  [{tag}]\nu64 payload_{rva:x}(void) {{\n    {body}\n}}\n\n"
-                    );
-                }
+        rec
+    };
+
+    // Log one completed target and tick progress (main thread only).
+    let mut emit = |rec: &RoleRec, done: usize| {
+        if rec.role_panicked {
+            log.warn(&format!("{:#x}: role follower panicked (skipped)", rec.rva));
+        } else {
+            if let Some(m) = &rec.role {
+                log.step(&format!("{:#x}", rec.rva), m);
             }
-            Err(_) => log.warn(&format!("{rva:#x}: body reconstruction panicked (skipped)")),
+            if let Some(m) = &rec.nested {
+                log.step(&format!("{:#x} nested VMs", rec.rva), m);
+            }
         }
+        if rec.body_panicked {
+            log.warn(&format!("{:#x}: body reconstruction panicked (skipped)", rec.rva));
+        } else if let Some(m) = &rec.body {
+            log.step(&format!("{:#x} body", rec.rva), m);
+        }
+        if let Some(c) = &rec.body_c {
+            bodies.push((rec.rva, c.clone()));
+        }
+        if done % stride == 0 || done == total {
+            log.info(&format!("roles {done}/{total}"));
+        }
+    };
+
+    if std::env::var_os("VMPX_SINGLE_THREAD").is_some() {
+        for (i, &rva) in targets.payloads.iter().enumerate() {
+            let rec = compute(rva);
+            emit(&rec, i + 1);
+        }
+    } else {
+        use rayon::prelude::*;
+        let (tx, rx) = std::sync::mpsc::channel::<RoleRec>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                targets.payloads.par_iter().for_each_with(tx, |tx, &rva| {
+                    let _ = tx.send(compute(rva));
+                });
+            });
+            let mut done = 0usize;
+            for rec in rx {
+                done += 1;
+                emit(&rec, done);
+            }
+        });
     }
-    if any_body {
+
+    if !bodies.is_empty() {
+        bodies.sort_by_key(|&(rva, _)| rva);
+        let mut reconstructed = String::from(
+            "// vmpx: payload bodies reconstructed from the symbolic follower trace\n\
+             // (return value as a function of the Win64 inputs arg0-3 / farg0-3)\n\n",
+        );
+        for (_, c) in &bodies {
+            reconstructed.push_str(c);
+        }
         let path = output.with_extension("reconstructed.c");
         if std::fs::write(&path, reconstructed).is_ok() {
             log.step("reconstructed bodies", &format!("written to {}", path.display()));
@@ -698,15 +753,16 @@ fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets,
     /// How much of each target's code to shape-analyse for static facts.
     const STATIC_WINDOW: usize = 1024;
 
-    // A payload export (the application's own virtualized function) is deep and is
-    // the thing worth recovering as C, so it gets a far larger step budget; the
-    // symbolic fold is what collapses the opaque-predicate / flag mutation to
-    // f(inputs). VMPX_GE_BUDGET overrides.
+    // A payload export (the application's own virtualized function) is deep, so it
+    // gets a larger step budget: the symbolic fold is what collapses the
+    // opaque-predicate / flag mutation to f(inputs). Kept moderate by default so
+    // this additive pass stays fast (the follower already recovered the bodies);
+    // raise VMPX_GE_BUDGET for deeper folds.
     let ge_payload_budget: usize = std::env::var("VMPX_GE_BUDGET")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or(2_000_000);
+        .unwrap_or(300_000);
 
     let base = pe.optional.image_base.0;
     // Payloads FIRST so the MAX_TARGETS cap never drops the functions that matter.
@@ -729,7 +785,13 @@ fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets,
 
     let (mut roles_full, mut roles_any, mut recoverable) = (0usize, 0usize, 0usize);
     let (mut ge_resolved, mut ge_attempted) = (0usize, 0usize);
-    let analysed = all.len().min(MAX_TARGETS);
+    let total = all.len().min(MAX_TARGETS);
+    // Hard wall-clock bound for this additive pass so a few deep payloads can't
+    // stall auto (VMPX_GE_DEADLINE_SECS, 0 = unlimited); ~20 progress ticks.
+    let deadline = std::env::var("VMPX_GE_DEADLINE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(45);
+    let ge_started = std::time::Instant::now();
+    let stride = (total / 20).max(1);
+    let mut processed = 0usize;
 
     // Emitted artifacts: the relation-engine findings, and vmpx-ge's recovered C
     // for every target it resolves -- auto's concrete *use* of the engines.
@@ -740,6 +802,12 @@ fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets,
     let mut recovered_c = String::from("// vmpx-ge: statically recovered targets (auto)\n\n");
 
     for &(rva, kind) in all.iter().take(MAX_TARGETS) {
+        if deadline != 0 && ge_started.elapsed().as_secs() >= deadline {
+            log.info(&format!(
+                "vmpx-ge: {deadline}s deadline reached -- stopping after {processed}/{total} (additive pass)"
+            ));
+            break;
+        }
         // Static-fact-seeded role discovery (no run).
         let facts = pe.rva_to_file_offset(Rva(rva)).ok().and_then(|off| {
             let from = off.0 as usize;
@@ -783,10 +851,14 @@ fn engine_analysis(log: &Log, pe: &PeImage<'_>, bytes: &[u8], targets: &Targets,
                 eng.render(&trace, &format!("fn_{rva:x}"))
             );
         }
+        processed += 1;
+        if processed % stride == 0 || processed == total {
+            log.info(&format!("ge {processed}/{total}"));
+        }
     }
 
     log.info(&format!(
-        "relation engine: {analysed} target(s) analysed -- {roles_full} with all three roles, \
+        "relation engine: {processed} target(s) analysed -- {roles_full} with all three roles, \
          {roles_any} with at least one, {recoverable} statically-recoverable dispatch"
     ));
     log.info(&format!(
@@ -1814,11 +1886,17 @@ pub fn run(o: Options) -> Result<(), String> {
         if !unlifted_payloads.is_empty() {
             residual_guards.retain(|rva| !targets.payloads.contains(rva));
             for rva in &unlifted_payloads {
-                log.warn(&format!(
-                    "{rva:#x}: export payload did not devirtualize within budget -- left \
-                     virtualized (NOT stubbed); raise VMPX_WALL_SECS/VMPX_CFG_DEADLINE_SECS"
-                ));
+                // Per-payload detail -> log file only (verbose on terminal); a single
+                // summary below keeps the concise terminal readable.
+                log.trace(
+                    &format!("{rva:#x}"),
+                    "export payload did not devirtualize within budget -- left virtualized (NOT stubbed)",
+                );
             }
+            log.warn(&format!(
+                "{} export payload(s) left virtualized (budget) -- raise VMPX_WALL_SECS/VMPX_CFG_DEADLINE_SECS; see log for the list",
+                unlifted_payloads.len()
+            ));
         }
     }
 
@@ -2971,75 +3049,110 @@ fn devirt_guards(
     // default. Show it only in verbose (`--log`) mode or when explicitly asked
     // via VMPX_GUARD_PROGRESS (e.g. VMPX_GUARD_THREADS=1 to pin the culprit).
     let guard_progress = log.verbose() || std::env::var_os("VMPX_GUARD_PROGRESS").is_some();
-    // Per-entry wall budget for a payload export: at least 600s, or a larger
-    // VMPX_WALL_SECS if the user set one.
-    let payload_wall = std::env::var("VMPX_WALL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|s| *s >= 1)
-        .unwrap_or(0)
-        .max(600);
     // Coarse heartbeat so the long guard phase is not a silent black hole in the
     // concise default: ~20 progress lines over the whole batch, to stderr.
     let guard_total = guards.len();
     let guard_step = (guard_total / 20).max(1);
     let guard_done = std::sync::atomic::AtomicUsize::new(0);
-    let functions: Vec<(usize, u32, Result<vmpx_recompile::Function, String>)> = pool.install(|| {
+
+    // One function's devirt, with the per-guard escalation ladder. `wall` bounds a
+    // payload export's wall-clock (None = natural budget); non-payload guards
+    // ignore it and keep their tight default. A panic is caught -> residual.
+    let run_one = |rva: u32, wall: Option<u64>| -> Result<vmpx_recompile::Function, String> {
+        let is_payload = payloads.contains(&rva);
+        let build = |limit: usize| {
+            let run = || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::devirt_cmd::build_one_function(intact, rva, limit)
+                }))
+                .unwrap_or_else(|_| Err("guard build panicked".to_owned()))
+            };
+            match wall {
+                Some(w) if is_payload => crate::decoded_splice::with_wall_secs_override(Some(w), run),
+                _ => run(),
+            }
+        };
+        // Escalate only on a TotalInstructions/budget bound: memory/wall/visits
+        // re-fail sooner at a higher budget, so escalating them wastes wall-clock.
+        let mut result = build(instruction_limit);
+        let mut used = instruction_limit;
+        while let Err(reason) = &result {
+            let budget_bound = reason.contains("Some(TotalInstructions)")
+                || reason.contains("budget exhausted");
+            if !budget_bound || used >= 65536 {
+                break;
+            }
+            used *= 2;
+            result = build(used);
+        }
+        // Fold failed -> fall back to the TRANSLATE lane. It degrades per-branch
+        // (unresolved dispatch becomes a faithful indirect jump) instead of
+        // refusing the whole function, so most fold-residuals still come out.
+        if result.is_err() {
+            let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::devirt_cmd::translate_one_function(intact, rva, instruction_limit)
+            }))
+            .unwrap_or_else(|_| Err("translate panicked".to_owned()));
+            if translated.is_ok() {
+                result = translated;
+            }
+        }
+        // IR optimize the recovered function before placement: DCE the dead EFLAGS
+        // computations and fold the VM dispatch/stack-machine overhead away, so the
+        // PLACED native code is the real work, not the interpreter scaffolding. This
+        // is the Function->Function optimizer the decompile path reports as
+        // "optimise: ops N->M"; a true gcc round-trip can't feed placement (its
+        // output is C text, not a recompile `Function`). Fails open -- if optimize
+        // refuses, the unoptimized (but correct) function is placed. VMPX_NO_OPTIMIZE
+        // forces the unoptimized placement.
+        if std::env::var_os("VMPX_NO_OPTIMIZE").is_none()
+            && let Ok(func) = &result
+            && let Ok((opt, _stats)) = vmpx_vmlift::optimize_function(func)
+        {
+            return Ok(opt);
+        }
+        result
+    };
+
+    // --- Phase 1: FAST parallel pass. A short per-function wall recovers the easy
+    // bulk quickly across all cores; functions that stall near their wall no longer
+    // dominate (they are retried in phase 2). VMPX_FAST_WALL_SECS overrides it.
+    let fast_wall = std::env::var("VMPX_FAST_WALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s >= 1)
+        .unwrap_or(45);
+    // HARD total wall for the whole devirt stage (both phases): once it passes,
+    // remaining functions are skipped (left as sound residuals) instead of grinding
+    // for many more minutes. 0 disables. VMPX_DEVIRT_WALL_SECS overrides.
+    let devirt_wall = std::env::var("VMPX_DEVIRT_WALL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(360);
+    let devirt_deadline =
+        (devirt_wall > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(devirt_wall));
+    if devirt_deadline.is_some() {
+        log.step("time budget", &format!("{devirt_wall}s total (VMPX_DEVIRT_WALL_SECS=0 to disable)"));
+    }
+    let mut functions: Vec<(usize, u32, Result<vmpx_recompile::Function, String>)> = pool.install(|| {
         guards
             .par_iter()
             .enumerate()
             .map(|(index, &rva)| {
+                if devirt_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                    return (index, rva, Err("devirt time budget reached (skipped)".to_owned()));
+                }
                 if guard_progress {
                     eprintln!("[guard {}/{}] {rva:#x} start", index + 1, guards.len());
                 }
-                // Escalate a guard's budget only when more budget can actually
-                // help (CFG building exhausted its budget); a structural stall
-                // returns the same result at any budget, so retrying only burns
-                // time. A single guard must not take the whole batch down: a
-                // panic is caught and turned into a residual; an allocation abort
-                // still cannot be caught, which is why the budgets bound memory.
-                // A payload export (the binary's own virtualized function) gets a
-                // large per-entry wall budget -- it is the thing worth recovering,
-                // is never stubbed, and there are few. ~58s was measured for a
-                // complexity-20 FP routine; 600s leaves headroom. A larger
-                // VMPX_WALL_SECS still wins. Guards keep the tight default.
-                let is_payload = payloads.contains(&rva);
-                let build = |limit| {
-                    let run = || {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::devirt_cmd::build_one_function(intact, rva, limit)
-                        }))
-                        .unwrap_or_else(|_| Err("guard build panicked".to_owned()))
-                    };
-                    if is_payload {
-                        crate::decoded_splice::with_wall_secs_override(Some(payload_wall), run)
-                    } else {
-                        run()
-                    }
-                };
                 let t0 = std::time::Instant::now();
-                let mut result = build(instruction_limit);
-                let mut used = instruction_limit;
-                while let Err(reason) = &result {
-                    // Only a TotalInstructions limit is relieved by more
-                    // instruction budget. Memory / WallClock / Visits / Blocks
-                    // re-fail at a higher budget -- sooner, and a WallClock retry
-                    // burns the whole wall budget again -- so escalating them is
-                    // pure wasted wall-clock with no coverage to gain.
-                    let budget_bound = reason.contains("Some(TotalInstructions)")
-                        || reason.contains("budget exhausted");
-                    if !budget_bound || used >= 65536 {
-                        break;
-                    }
-                    used *= 2;
-                    result = build(used);
-                }
+                let result = run_one(rva, Some(fast_wall));
                 let ms = t0.elapsed().as_millis();
                 if guard_progress {
                     match &result {
-                        Ok(_) => eprintln!("[guard {}/{}] {rva:#x} built {ms}ms used={used}", index + 1, guards.len()),
+                        Ok(_) => eprintln!("[guard {}/{}] {rva:#x} built {ms}ms", index + 1, guards.len()),
                         Err(reason) => eprintln!(
-                            "[guard {}/{}] {rva:#x} fail {ms}ms used={used}: {}",
+                            "[guard {}/{}] {rva:#x} fail {ms}ms: {}",
                             index + 1,
                             guards.len(),
                             reason.lines().next().unwrap_or(reason)
@@ -3048,12 +3161,116 @@ fn devirt_guards(
                 }
                 let n = guard_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if !guard_progress && (n == guard_total || n % guard_step == 0) {
-                    eprintln!("[guards] {n}/{guard_total} devirtualized");
+                    eprintln!("[guards] {n}/{guard_total} devirtualized (fast pass)");
                 }
                 (index, rva, result)
             })
             .collect()
     });
+
+    // --- Phase 2: retry only the failures MORE RESOURCES can actually fix, in
+    // PARALLEL under a hard time budget. Structural stalls (no exit path, visit/
+    // block/transition ceilings) re-fail at any budget or wall, so retrying them is
+    // the single biggest waste -- they are skipped. The rest get a longer per-
+    // function wall and run across all cores, stopping when the global devirt
+    // deadline (or VMPX_RETRY_TOTAL_SECS) passes. Memory-skipped functions that
+    // need the whole cap to themselves: re-run with VMPX_RETRY_MEM_CAP_GB raised
+    // (and VMPX_GUARD_THREADS=1) for a deep pass.
+    let is_structural = |reason: &str| {
+        reason.contains("no exit path")
+            || reason.contains("Visits")
+            || reason.contains("Blocks")
+            || reason.contains("TransitionBudget")
+            || reason.contains("time budget reached")
+    };
+    let errored = functions.iter().filter(|(_, _, r)| r.is_err()).count();
+    let failed: Vec<usize> = functions
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, r))| r.as_ref().err().is_some_and(|reason| !is_structural(reason)))
+        .map(|(k, _)| k)
+        .collect();
+    if !failed.is_empty() {
+        let retry_wall = std::env::var("VMPX_RETRY_WALL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= 1)
+            .unwrap_or(120);
+        // Phase 2 ends at the global devirt deadline, or sooner via a dedicated cap.
+        let retry_total = std::env::var("VMPX_RETRY_TOTAL_SECS").ok().and_then(|v| v.parse::<u64>().ok());
+        let retry_deadline = [
+            devirt_deadline,
+            retry_total.map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let nfail = failed.len();
+        // The failures are overwhelmingly MEMORY-bound: at the phase-1 thread count
+        // the per-process cap is split N ways, so a function needing more than its
+        // 1/N slice is skipped. Retrying at that same width recovers NOTHING (it
+        // re-hits the same wall). So the retry runs FEW threads -- each function
+        // gets a real share of the cap -- defaulting to 4 (VMPX_RETRY_THREADS), and
+        // VMPX_RETRY_MEM_CAP_GB can raise the whole cap for the pass if there is RAM.
+        let retry_threads = std::env::var("VMPX_RETRY_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n >= 1)
+            .unwrap_or(4)
+            .min(thread_count);
+        log.step(
+            "retry",
+            &format!(
+                "{nfail} retryable ({} structural skipped) -- {retry_threads} thread(s) (full memory share/fn), {retry_wall}s/fn",
+                errored - nfail
+            ),
+        );
+        let orig_cap_gb = std::env::var("VMPX_MEM_CAP_GB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6);
+        let retry_cap = std::env::var("VMPX_RETRY_MEM_CAP_GB").ok().and_then(|v| v.parse::<usize>().ok());
+        if let Some(c) = retry_cap {
+            vmpx_capalloc::set_cap_gb(c);
+        }
+        let retry_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(retry_threads)
+            .stack_size(1 << 30)
+            .build()
+            .map_err(|e| format!("retry thread pool: {e}"))?;
+        let retry_done = std::sync::atomic::AtomicUsize::new(0);
+        let rt0 = std::time::Instant::now();
+        let retried: Vec<(usize, Option<Result<vmpx_recompile::Function, String>>)> = retry_pool.install(|| {
+            failed
+                .par_iter()
+                .map(|&k| {
+                    if retry_deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                        return (k, None); // out of budget -- keep the phase-1 residual
+                    }
+                    let rva = functions[k].1;
+                    let r = run_one(rva, Some(retry_wall));
+                    let n = retry_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    eprintln!("[guards] retry {n}/{nfail}");
+                    (k, Some(r))
+                })
+                .collect()
+        });
+        if retry_cap.is_some() {
+            vmpx_capalloc::set_cap_gb(orig_cap_gb);
+        }
+        let (mut recovered, mut skipped) = (0usize, 0usize);
+        for (k, r) in retried {
+            match r {
+                Some(r) if r.is_ok() => {
+                    recovered += 1;
+                    functions[k].2 = r;
+                }
+                None => skipped += 1,
+                Some(_) => {}
+            }
+        }
+        log.step(
+            "retry complete",
+            &format!("{recovered}/{nfail} recovered, {skipped} left to budget, in {:.0}s", rt0.elapsed().as_secs_f64()),
+        );
+    }
 
     // Compact placement. A guard compiled at its final VA may be a few bytes
     // longer or shorter than one compiled elsewhere (an absolute tail jump is 5
@@ -3070,8 +3287,11 @@ fn devirt_guards(
                 .into_par_iter()
                 .map(|(index, rva, result)| {
                     let outcome = result.and_then(|function| {
-                        crate::devirt_cmd::compile_one(&function, sizing_va)
-                            .map(|bytes| (function, u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::devirt_cmd::compile_one(&function, sizing_va)
+                        }))
+                        .unwrap_or_else(|_| Err("compile panicked (skipped)".to_owned()))
+                        .map(|bytes| (function, u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
                     });
                     (index, rva, outcome)
                 })
@@ -3092,9 +3312,16 @@ fn devirt_guards(
             }
             Err(reason) => {
                 residual.push(rva);
-                log.warn(&format!("{rva:#x}: {}", reason.lines().next().unwrap_or(&reason)));
+                // Per-residual reason -> log file only; summarized once below.
+                log.trace(&format!("{rva:#x}"), reason.lines().next().unwrap_or(&reason));
             }
         }
+    }
+    if !residual.is_empty() {
+        log.warn(&format!(
+            "{} guard(s) could not be devirtualized -- neutralized to pass path (see log for reasons)",
+            residual.len()
+        ));
     }
     by_index.sort_by_key(|(index, ..)| *index);
     // Assign each survivor its packed RVA from the running offset.
@@ -3110,7 +3337,10 @@ fn devirt_guards(
         layout
             .into_par_iter()
             .map(|(rva, new_rva, function, reserved)| {
-                let bytes = crate::devirt_cmd::compile_one(&function, base + u64::from(new_rva));
+                let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::devirt_cmd::compile_one(&function, base + u64::from(new_rva))
+                }))
+                .unwrap_or_else(|_| Err("compile panicked (skipped)".to_owned()));
                 (rva, new_rva, reserved, bytes)
             })
             .collect()
@@ -3138,14 +3368,14 @@ fn devirt_guards(
                 // Final compile outgrew its reserved headroom -- drop rather than
                 // overlap the next guard. This should not happen in practice.
                 residual.push(rva);
-                log.warn(&format!(
-                    "{rva:#x}: {} byte body outgrew its {reserved:#x} reserved slot",
-                    bytes.len()
-                ));
+                log.trace(
+                    &format!("{rva:#x}"),
+                    &format!("{} byte body outgrew its {reserved:#x} reserved slot", bytes.len()),
+                );
             }
             Err(reason) => {
                 residual.push(rva);
-                log.warn(&format!("{rva:#x}: {}", reason.lines().next().unwrap_or(&reason)));
+                log.trace(&format!("{rva:#x}"), reason.lines().next().unwrap_or(&reason));
             }
         }
     }

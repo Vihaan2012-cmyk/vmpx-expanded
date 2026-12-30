@@ -45,6 +45,7 @@ pub use sym_follow::{
     FollowOptions, FollowOutcome, FollowReport, FollowerBootstrap, FunctionSummary, OutputDomain,
     VmInstance, enumerate_functions, follow, follow_enumerate, follow_with_summaries,
     follower_bootstrap_trace, render_native_cse, resolve_dispatch_oracle, summarize_function,
+    summarize_report,
 };
 pub use trace::{
     DirectJumpFragment, DirectJumpTrace, DirectJumpTraceLimits, DirectJumpTraceStop,
