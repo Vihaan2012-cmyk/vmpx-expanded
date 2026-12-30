@@ -139,6 +139,106 @@ impl LenDecoder {
             16 + bit_tree_decode(dec, &mut self.high, 8)
         }
     }
+
+    /// Reset probabilities to the initial state without reallocating.
+    fn reset(&mut self) {
+        self.choice = K_BIT_MODEL_TOTAL / 2;
+        self.choice2 = K_BIT_MODEL_TOTAL / 2;
+        self.low.fill(K_BIT_MODEL_TOTAL / 2);
+        self.mid.fill(K_BIT_MODEL_TOTAL / 2);
+        self.high.fill(K_BIT_MODEL_TOTAL / 2);
+    }
+}
+
+/// Reusable decode buffers: the per-stream probability tables and the output
+/// buffer. Enumeration probes hundreds of thousands of candidate offsets, almost
+/// all of which fault within a few KiB; reusing these buffers across probes avoids
+/// an allocation (and ~15 KiB of table init plus a throwaway output `Vec`) on every
+/// single probe, which is what lets the multithreaded scan actually scale.
+pub struct LzmaScratch {
+    is_match: Vec<Prob>,
+    is_rep: Vec<Prob>,
+    is_rep_g0: Vec<Prob>,
+    is_rep_g1: Vec<Prob>,
+    is_rep_g2: Vec<Prob>,
+    is_rep0_long: Vec<Prob>,
+    pos_slot: Vec<Prob>,
+    spec_pos: Vec<Prob>,
+    align: Vec<Prob>,
+    literal: Vec<Prob>,
+    len_coder: LenDecoder,
+    rep_len_coder: LenDecoder,
+    out: Vec<u8>,
+    lit_bits: u32, // lc+lp the `literal` table is currently sized for (u32::MAX = unsized)
+}
+
+impl LzmaScratch {
+    fn new() -> Self {
+        LzmaScratch {
+            is_match: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES << K_NUM_POS_BITS_MAX],
+            is_rep: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES],
+            is_rep_g0: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES],
+            is_rep_g1: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES],
+            is_rep_g2: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES],
+            is_rep0_long: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES << K_NUM_POS_BITS_MAX],
+            pos_slot: vec![K_BIT_MODEL_TOTAL / 2; K_NUM_LEN_TO_POS_STATES * 64],
+            spec_pos: vec![K_BIT_MODEL_TOTAL / 2; 1 + K_NUM_FULL_DISTANCES - K_END_POS_MODEL_INDEX],
+            align: vec![K_BIT_MODEL_TOTAL / 2; 1 << K_NUM_ALIGN_BITS],
+            literal: Vec::new(),
+            len_coder: LenDecoder::new(),
+            rep_len_coder: LenDecoder::new(),
+            out: Vec::new(),
+            lit_bits: u32::MAX,
+        }
+    }
+
+    /// Reset all probabilities and clear the output buffer, reusing the backing
+    /// allocations. The `literal` table is only reallocated when `lc+lp` changes.
+    fn prep(&mut self, lc: u32, lp: u32) {
+        let lit_len = 0x300usize << (lc + lp);
+        if self.lit_bits != lc + lp {
+            self.literal = vec![K_BIT_MODEL_TOTAL / 2; lit_len];
+            self.lit_bits = lc + lp;
+        } else {
+            self.literal.fill(K_BIT_MODEL_TOTAL / 2);
+        }
+        self.is_match.fill(K_BIT_MODEL_TOTAL / 2);
+        self.is_rep.fill(K_BIT_MODEL_TOTAL / 2);
+        self.is_rep_g0.fill(K_BIT_MODEL_TOTAL / 2);
+        self.is_rep_g1.fill(K_BIT_MODEL_TOTAL / 2);
+        self.is_rep_g2.fill(K_BIT_MODEL_TOTAL / 2);
+        self.is_rep0_long.fill(K_BIT_MODEL_TOTAL / 2);
+        self.pos_slot.fill(K_BIT_MODEL_TOTAL / 2);
+        self.spec_pos.fill(K_BIT_MODEL_TOTAL / 2);
+        self.align.fill(K_BIT_MODEL_TOTAL / 2);
+        self.len_coder.reset();
+        self.rep_len_coder.reset();
+        self.out.clear();
+    }
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<LzmaScratch> = std::cell::RefCell::new(LzmaScratch::new());
+}
+
+/// Decode a raw LZMA1 stream into a thread-local reusable buffer and hand the
+/// decoded bytes (as a borrow, no copy) plus the consumed input length to `f`.
+/// This is the allocation-free path the enumeration probes use. Returns whatever
+/// `f` returns. On a decode fault `f` receives `Err`.
+pub fn with_decode<R>(
+    input: &[u8],
+    cap: usize,
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    f: impl FnOnce(Result<(&[u8], usize), &'static str>) -> R,
+) -> R {
+    SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.prep(lc, lp);
+        let r = decode_into(&mut s, input, cap, lc, lp, pb);
+        f(r.map(|consumed| (s.out.as_slice(), consumed)))
+    })
 }
 
 /// Decode one raw LZMA1 stream. Stops at the EOS marker or when `cap` output
@@ -150,26 +250,39 @@ pub fn decode_lzma1(
     lp: u32,
     pb: u32,
 ) -> Result<(Vec<u8>, usize), &'static str> {
+    with_decode(input, cap, lc, lp, pb, |r| r.map(|(out, consumed)| (out.to_vec(), consumed)))
+}
+
+/// Decode into the scratch's reusable buffers. On success the output is in
+/// `s.out`; returns the number of compressed input bytes consumed.
+fn decode_into(
+    s: &mut LzmaScratch,
+    input: &[u8],
+    cap: usize,
+    lc: u32,
+    lp: u32,
+    pb: u32,
+) -> Result<usize, &'static str> {
     let Some(mut dec) = RangeDecoder::new(input) else {
         return Err("stream too short");
     };
     let pos_mask = (1usize << pb) - 1;
     let lit_pos_mask = (1usize << lp) - 1;
 
-    let mut is_match = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES << K_NUM_POS_BITS_MAX];
-    let mut is_rep = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES];
-    let mut is_rep_g0 = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES];
-    let mut is_rep_g1 = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES];
-    let mut is_rep_g2 = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES];
-    let mut is_rep0_long = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_STATES << K_NUM_POS_BITS_MAX];
-    let mut pos_slot = vec![K_BIT_MODEL_TOTAL / 2; K_NUM_LEN_TO_POS_STATES * 64];
-    let mut spec_pos = vec![K_BIT_MODEL_TOTAL / 2; 1 + K_NUM_FULL_DISTANCES - K_END_POS_MODEL_INDEX];
-    let mut align = vec![K_BIT_MODEL_TOTAL / 2; 1 << K_NUM_ALIGN_BITS];
-    let mut literal = vec![K_BIT_MODEL_TOTAL / 2; 0x300usize << (lc + lp)];
-    let mut len_coder = LenDecoder::new();
-    let mut rep_len_coder = LenDecoder::new();
+    let is_match = &mut s.is_match;
+    let is_rep = &mut s.is_rep;
+    let is_rep_g0 = &mut s.is_rep_g0;
+    let is_rep_g1 = &mut s.is_rep_g1;
+    let is_rep_g2 = &mut s.is_rep_g2;
+    let is_rep0_long = &mut s.is_rep0_long;
+    let pos_slot = &mut s.pos_slot;
+    let spec_pos = &mut s.spec_pos;
+    let align = &mut s.align;
+    let literal = &mut s.literal;
+    let len_coder = &mut s.len_coder;
+    let rep_len_coder = &mut s.rep_len_coder;
+    let out = &mut s.out;
 
-    let mut out: Vec<u8> = Vec::new();
     let (mut state, mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0u32, 0u32, 0u32, 0u32);
 
     while out.len() < cap {
@@ -274,13 +387,13 @@ pub fn decode_lzma1(
                     ) as u32;
                 } else {
                     dist += dec.decode_direct_bits(num_direct - K_NUM_ALIGN_BITS) << K_NUM_ALIGN_BITS;
-                    dist += bit_tree_reverse_decode(&mut dec, &mut align, K_NUM_ALIGN_BITS) as u32;
+                    dist += bit_tree_reverse_decode(&mut dec, &mut align[..], K_NUM_ALIGN_BITS) as u32;
                 }
                 rep0 = dist;
             }
             if rep0 == 0xFFFF_FFFF {
                 // EOS marker.
-                return Ok((out, dec.pos));
+                return Ok(dec.pos);
             }
         }
         if rep0 as usize + 1 > out.len() {
@@ -294,7 +407,7 @@ pub fn decode_lzma1(
             }
         }
     }
-    Ok((out, dec.pos))
+    Ok(dec.pos)
 }
 
 // --- Stock-layout state export / resume ----------------------------------

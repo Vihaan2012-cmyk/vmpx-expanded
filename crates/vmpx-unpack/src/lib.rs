@@ -59,6 +59,7 @@ use vmpx_pe::{FileOffset, PeError, PeImage, Rva, Section};
 mod lzma_decode;
 pub use lzma_decode::{
     LzmaState, decode_lzma1, decode_lzma1_snapshot, decode_lzma1_snapshot_at_input, resume_lzma1,
+    with_decode,
 };
 
 pub mod crc_forge;
@@ -71,6 +72,67 @@ fn decode_native(properties: [u8; 5], payload: &[u8], cap: usize) -> Result<Vec<
     decode_lzma1(payload, cap, lc, lp, pb)
         .map(|(out, _consumed)| out)
         .map_err(str::to_string)
+}
+
+/// Full decode of a *promoted* candidate using lzma-rust2's optimised range
+/// decoder, which is materially faster than the crate's own decoder on large
+/// streams. This is called only for candidates that already passed the cheap
+/// custom-decoder prefix probe (i.e. genuine streams), so the per-call
+/// dictionary allocation is paid roughly once per real stream, never per probe
+/// -- the 64 MiB-dict-per-call cost that rules lzma-rust2 out of the probe scan
+/// is a non-issue for the handful of final decodes.
+///
+/// Decodes a raw header-less LZMA1 stream to its EOS marker. Returns the
+/// decompressed bytes and the number of compressed input bytes consumed (tight
+/// to the stream's end, lookahead removed), or `None` on any fault or on an
+/// output that runs past `max` with no marker (i.e. not a bounded section
+/// stream). Byte-for-byte equivalent to [`decode_lzma1`] on genuine streams.
+fn decode_full_fast(
+    payload: &[u8],
+    max: usize,
+    lc: u32,
+    lp: u32,
+    pb: u32,
+) -> Option<(Vec<u8>, usize)> {
+    use lzma_rust2::{Action, LzmaStream, Status};
+    // A back-reference can never point past the output produced so far, and the
+    // output is bounded by `max`, so a window of `max` decodes correctly while
+    // avoiding the protector's full 64 MiB dictionary allocation on smaller
+    // sections. (Capped at the protector's real 64 MiB dict.)
+    let dict = u32::try_from(max.min(0x0400_0000))
+        .unwrap_or(0x0400_0000)
+        .max(1 << 12);
+    // The uncompressed size is unknown during locate, so decode to the EOS
+    // marker (u64::MAX = size unknown).
+    let mut stream = LzmaStream::new(u64::MAX, lc, lp, pb, dict, None).ok()?;
+    let full_cap = max.saturating_add(LZMA_PACKET_SLACK);
+    let mut out: Vec<u8> = Vec::new();
+    let mut scratch = [0u8; 256 * 1024];
+    let mut in_pos = 0usize;
+    loop {
+        // The full remaining payload is always available, so `Finish` is
+        // truthful; the output buffer is what bounds each pass.
+        let r = stream
+            .process(&payload[in_pos..], &mut scratch, Action::Finish)
+            .ok()?;
+        in_pos += r.bytes_consumed;
+        out.extend_from_slice(&scratch[..r.bytes_produced]);
+        if out.len() > full_cap {
+            return None; // ran past the bound with no EOS -> not a section stream
+        }
+        match r.status {
+            Status::StreamEnd => break,
+            // No progress and not finished: malformed, or needs input we don't
+            // have (the payload is already the whole remainder).
+            Status::Ok if r.bytes_consumed == 0 && r.bytes_produced == 0 => return None,
+            Status::Ok => {}
+        }
+    }
+    // The range coder reads a few bytes of lookahead past the real end; trim
+    // them so the consumed length is tight to the stream boundary (the fast
+    // scan's stream-to-stream chaining keys off this).
+    let consumed = in_pos.saturating_sub(stream.unused_input().len());
+    Some((out, consumed))
 }
 
 /// Encode `data` as a raw header-less VMProtect LZMA1 stream at reference ratio
@@ -490,24 +552,120 @@ fn decode_measured(
 /// LZMA1 stream ending in an end-of-stream marker at a `file_alignment`-multiple
 /// length within `max`. The compressed extent lets the enumerator skip the
 /// stream's interior (whose every zero byte is a non-starting candidate).
+/// Cheap prefilter window: a non-stream almost always faults (an LZ distance
+/// exceeds the dictionary) within a few KiB of range-decoding, so a short probe
+/// rejects the overwhelming majority at a fraction of a full section-sized decode.
+const PROBE_PREFIX_DEFAULT: usize = 16 * 1024;
+
+fn probe_prefix() -> usize {
+    use std::sync::OnceLock;
+    static P: OnceLock<usize> = OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VMPX_PROBE_PREFIX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(PROBE_PREFIX_DEFAULT)
+    })
+}
+
+/// Minimum high-entropy bytes (>= 0x80) required in the first 32 of a candidate
+/// for the fast-path entropy pre-filter. Default 8; tunable for sweeps.
+fn min_high_bytes() -> usize {
+    use std::sync::OnceLock;
+    static M: OnceLock<usize> = OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("VMPX_MIN_HIGH")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8)
+    })
+}
+
 fn stream_at(payload: &[u8], file_alignment: usize, max: usize) -> Option<(usize, usize)> {
-    if payload.first() != Some(&0) || file_alignment == 0 {
+    // The exhaustive scan is the sound fallback, so it never applies the entropy
+    // heuristic -- it must be able to recover a genuine stream the fast path's
+    // heuristic skipped.
+    stream_at_full(payload, file_alignment, max, false).map(|(length, consumed, _)| (length, consumed))
+}
+
+/// Like [`stream_at`], but also returns the decoded bytes so the caller can cache
+/// them and avoid a second decode in the placement phase. `heuristic` enables the
+/// entropy pre-filter (fast path only); the exhaustive fallback passes `false`.
+fn stream_at_full(
+    payload: &[u8],
+    file_alignment: usize,
+    max: usize,
+    heuristic: bool,
+) -> Option<(usize, usize, Vec<u8>)> {
+    if payload.first() != Some(&0) || file_alignment == 0 || payload.len() < 5 {
         return None;
     }
+    // Free structural pre-check (no decode): an LZMA1 stream's *first* operation is
+    // always a literal -- a match is impossible with empty output history -- so the
+    // first `is_match` bit must decode to 0. With the initial range (0xFFFF_FFFF)
+    // and probability (K_BIT_MODEL_TOTAL/2 = 1024), that bit is 0 iff the initial
+    // range-coder code (payload[1..5], big-endian) is below the bound
+    // (0xFFFF_FFFF >> 11) * 1024 = 0x7FFF_FC00. This rejects ~half of all zero-byte
+    // candidates (any with the code's top bit effectively set) with a 4-byte
+    // compare, cutting the dominant gap-scan decode cost in half. It is sound: a
+    // genuine stream always passes.
+    const FIRST_LITERAL_BOUND: u32 = (0xFFFF_FFFFu32 >> 11) * 1024;
+    let code = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    if code >= FIRST_LITERAL_BOUND {
+        return None;
+    }
+    // Entropy pre-check (no decode): a genuine LZMA1 compressed stream is
+    // high-entropy -- roughly half of its bytes have the top bit set. The dominant
+    // scan cost is candidates that sit in the protector's inter-stream gaps, which
+    // are low-entropy string / symbol tables (ASCII, top bit clear); decoded as
+    // LZMA they produce ~2 KiB of plausible literals before faulting. Requiring a
+    // minimum count of high bytes in the first window rejects those for a 32-byte
+    // scan instead of a multi-KiB decode. Real streams clear it comfortably
+    // (observed >= 11 here); this is a heuristic, so the exhaustive fallback still
+    // recovers any genuine stream it skips.
+    const ENTROPY_WINDOW: usize = 32;
+    if heuristic && payload.len() >= 1 + ENTROPY_WINDOW {
+        let highs = payload[1..=ENTROPY_WINDOW].iter().filter(|&&b| b >= 0x80).count();
+        if highs < min_high_bytes() {
+            return None;
+        }
+    }
     let (lc, lp, pb) = lzma_lclppb(VMPROTECT_LZMA_PROPERTIES);
-    // ONE decode with the crate's own LZMA1 decoder, which writes incrementally and
-    // stops AT the end-of-stream marker, returning the decompressed bytes and the
-    // compressed input it consumed. (lzma-rs buffers internally and reports neither
-    // on the EOS error, which is why the old path binary-searched the length.)
-    // A real section stream ends in an EOS marker at `length <= max`; a non-stream
-    // either faults (Err) or runs to the `cap` with no marker (`length > max`).
-    let (out, consumed) = decode_lzma1(payload, max.saturating_add(LZMA_PACKET_SLACK), lc, lp, pb).ok()?;
-    let length = out.len();
-    (length > 0
-        && length <= max
-        && length % file_alignment == 0
-        && section_stream_matches(VMPROTECT_LZMA_PROPERTIES, payload, length))
-    .then_some((length, consumed))
+    let full_cap = max.saturating_add(LZMA_PACKET_SLACK);
+    // The crate's own LZMA1 decoder writes incrementally and *returns at the EOS
+    // marker* with the decompressed bytes and the compressed input consumed, so a
+    // single decode yields the stream's exact length: it stops below `cap` only on
+    // EOS (a non-stream faults, or runs to `cap` with no marker -> `length > max`).
+    // That makes the old double-decode EOS-pin (`section_stream_matches`, needed
+    // only for `lzma-rs`'s buffering) redundant.
+    //
+    // Prefilter: probe a short prefix first. A bad-distance fault rejects cheaply;
+    // a short real stream hits its EOS inside the prefix and is validated here (no
+    // re-decode); a longer candidate reaches the prefix cap and is promoted to the
+    // full decode below. Crucially both probes decode into a thread-local reusable
+    // buffer (`with_decode`): a rejected candidate allocates nothing, and only an
+    // accepted stream copies its bytes out. The enumeration fires hundreds of
+    // thousands of probes, so this is what lets the scan actually parallelize.
+    let prefix = probe_prefix().min(full_cap);
+    let valid = |length: usize| length > 0 && length <= max && length % file_alignment == 0;
+    let decided = with_decode(payload, prefix, lc, lp, pb, |r| match r {
+        // EOS inside the prefix: the whole (short) stream decoded here.
+        Ok((out, consumed)) if out.len() < prefix => {
+            Some(valid(out.len()).then(|| (out.len(), consumed, out.to_vec())))
+        }
+        Ok(_) => None,              // reached the prefix cap with no EOS -> promote
+        Err(_) => Some(None),       // faulted -> not a stream start
+    });
+    if let Some(result) = decided {
+        return result;
+    }
+    // Promoted to a full decode: this candidate is a genuine stream (it passed
+    // the prefix probe without faulting). Decode it with lzma-rust2's faster
+    // range decoder -- the dictionary allocation here is paid only for real
+    // streams, not probes.
+    decode_full_fast(payload, max, lc, lp, pb)
+        .and_then(|(out, consumed)| valid(out.len()).then_some((out.len(), consumed, out)))
 }
 
 /// Structural test: does `payload` begin a raw LZMA1 stream whose EOS marker
@@ -592,9 +750,115 @@ fn destination_capacity(pe: &PeImage<'_>, section: &Section) -> Option<u32> {
 }
 
 
+/// Fast enumeration: VMProtect concatenates all streams back-to-back in one
+/// high-entropy raw section. Probe that container *first* (ranges ordered by
+/// ascending zero-density, so the compressed blob precedes zero-padded sections
+/// like `.rdata`/`.data`), chain each stream to the next by its consumed extent,
+/// and stop the instant `expected` streams are found. The zero-flood in
+/// uncompressed sections is never probed because early-termination fires first.
+///
+/// Returns `None` if the fast path does not yield exactly `expected` streams, so
+/// the caller falls back to the exhaustive scan — correctness is never traded for
+/// speed.
+fn enumerate_fast(
+    pe: &PeImage<'_>,
+    file_alignment: usize,
+    max: usize,
+    expected: usize,
+) -> Option<Vec<(usize, u32, Vec<u8>)>> {
+    use rayon::prelude::*;
+    if expected == 0 {
+        return None;
+    }
+    let data = pe.data();
+    // Pick the packed container: the raw section with the lowest zero-density
+    // (random compressed bytes, ~1/256 zeros) sorts before zero-padded
+    // uncompressed sections. VMProtect concatenates every stream in this one
+    // section, so all `expected` streams live inside it.
+    let mut ranges = raw_data_ranges(pe);
+    ranges.sort_by_key(|&(start, end)| {
+        let span = end.saturating_sub(start);
+        if span == 0 {
+            return u64::MAX;
+        }
+        let zeros = data[start..end].iter().filter(|&&b| b == 0).count() as u64;
+        zeros.saturating_mul(1_000_000) / span as u64
+    });
+    let (c_start, c_end) = *ranges.first()?;
+    let span = c_end.saturating_sub(c_start);
+    if span == 0 {
+        return None;
+    }
+
+    // Multithreaded container-split: each thread owns a chunk and finds every
+    // stream whose START falls in its chunk, chaining stream-to-stream and
+    // decoding each exactly once. A thread that begins mid-stream scans forward
+    // (cheap prefilter rejects) to the first clean start in its chunk; a straddling
+    // stream is owned by the chunk its start lies in, so there is no double-claim.
+    let threads = std::env::var("VMPX_UNPACK_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| rayon::current_num_threads())
+        .max(1);
+    let chunk = span.div_ceil(threads).max(1);
+    let probe_count = std::sync::atomic::AtomicUsize::new(0);
+    let mut streams: Vec<(usize, u32, usize, Vec<u8>)> = (0..threads)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let cs = c_start + i * chunk;
+            let ce = (cs + chunk).min(c_end);
+            let mut local: Vec<(usize, u32, usize, Vec<u8>)> = Vec::new();
+            let mut probes = 0usize;
+            if cs >= c_end {
+                return local.into_iter();
+            }
+            let mut off = cs;
+            while off < ce {
+                if data[off] != 0 {
+                    off += 1;
+                    continue;
+                }
+                probes += 1;
+                match stream_at_full(&data[off..], file_alignment, max, true) {
+                    Some((length, consumed, bytes)) => {
+                        if let Ok(len32) = u32::try_from(length) {
+                            local.push((off, len32, consumed, bytes));
+                        }
+                        // Chain past this stream's compressed interior; a small
+                        // margin guards the range coder's few-byte lookahead, so the
+                        // scan re-finds the abutting next stream's leading zero.
+                        off = off
+                            .saturating_add(consumed.saturating_sub(file_alignment))
+                            .max(off + 1);
+                    }
+                    None => off += 1,
+                }
+            }
+            probe_count.fetch_add(probes, std::sync::atomic::Ordering::Relaxed);
+            local.into_iter()
+        })
+        .collect();
+
+    streams.sort_by_key(|&(off, _, _, _)| off);
+    streams.dedup_by_key(|&mut (off, _, _, _)| off);
+
+    if std::env::var_os("VMPX_PROFILE_UNPACK").is_some() {
+        let probes = probe_count.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[unpack] enumerate_fast: {threads} threads, {probes} probes over container [{c_start:#X},{c_end:#X}) -> {} streams (expected {expected})",
+            streams.len()
+        );
+    }
+
+    let streams: Vec<(usize, u32, Vec<u8>)> =
+        streams.into_iter().map(|(o, l, _, b)| (o, l, b)).collect();
+    (streams.len() == expected).then_some(streams)
+}
+
 /// Enumerates every genuine EOS-terminated raw LZMA1 stream (with its exact
 /// decompressed length) in the protector's raw-data sections.
-fn enumerate_streams(
+fn enumerate_exhaustive(
     pe: &PeImage<'_>,
     file_alignment: usize,
     max: usize,
@@ -810,6 +1074,18 @@ pub fn locate_packer_table(
     pe: &PeImage<'_>,
     limits: UnpackLimits,
 ) -> Result<(Vec<Section>, PackerTable, Vec<String>), UnpackError> {
+    locate_with_cache(pe, limits).map(|(destinations, table, warnings, _)| (destinations, table, warnings))
+}
+
+/// Like [`locate_packer_table`], but also returns a cache of each stream's decoded
+/// bytes keyed by its source file offset. The fast (multithreaded) path decodes
+/// every stream while finding it, so placement reuses those bytes instead of
+/// decoding a second time; the exhaustive fallback returns an empty cache and
+/// placement decodes as before.
+fn locate_with_cache(
+    pe: &PeImage<'_>,
+    limits: UnpackLimits,
+) -> Result<(Vec<Section>, PackerTable, Vec<String>, HashMap<usize, Vec<u8>>), UnpackError> {
     let destinations = packed_sections(pe, limits.max_packed_sections)?;
     let file_alignment = pe.optional.file_alignment;
 
@@ -852,8 +1128,35 @@ pub fn locate_packer_table(
     // A stream can be as large as a destination's capacity (raw padding past
     // VirtualSize), so the enumeration ceiling is the max capacity, not max
     // rounded size.
-    let streams = enumerate_streams(pe, file_alignment, max_stream)?;
-    let (entries, warnings) = bind_streams(pe, &destinations, &targets, &caps, &streams)?;
+    //
+    // Fast path first (container-first chaining + early-termination); it only
+    // returns a set of exactly `expected` streams, and `bind_streams` is the
+    // acceptance gate. On any miss (wrong count, a destination with no fitting
+    // stream, a stray false positive) fall back to the exhaustive scan, which
+    // preserves the original behavior and error messages exactly.
+    let exhaustive = |()| -> Result<_, UnpackError> {
+        let streams = enumerate_exhaustive(pe, file_alignment, max_stream)?;
+        let (entries, warnings) = bind_streams(pe, &destinations, &targets, &caps, &streams)?;
+        Ok((entries, warnings, HashMap::new()))
+    };
+    let (entries, warnings, stream_cache) =
+        match enumerate_fast(pe, file_alignment, max_stream, destinations.len()) {
+            Some(found) => {
+                let streams: Vec<(usize, u32)> =
+                    found.iter().map(|&(off, len, _)| (off, len)).collect();
+                match bind_streams(pe, &destinations, &targets, &caps, &streams) {
+                    Ok((entries, warnings)) => {
+                        let cache: HashMap<usize, Vec<u8>> =
+                            found.into_iter().map(|(off, _, bytes)| (off, bytes)).collect();
+                        (entries, warnings, cache)
+                    }
+                    // Fast set did not bind (false positive / wrong pairing): fall
+                    // back to the exhaustive scan, preserving original behavior.
+                    Err(_) => exhaustive(())?,
+                }
+            }
+            None => exhaustive(())?,
+        };
 
     let file_offset = entries
         .iter()
@@ -867,7 +1170,7 @@ pub fn locate_packer_table(
         lzma_properties: VMPROTECT_LZMA_PROPERTIES,
         entries,
     };
-    Ok((destinations, table, warnings))
+    Ok((destinations, table, warnings, stream_cache))
 }
 
 /// Restores packed initialized sections into an explicit RVA-layout image.
@@ -903,7 +1206,7 @@ pub fn unpack_to_mapped_image(
             "SizeOfHeaders {header_size:#X} exceeds input or output bounds"
         )));
     }
-    let (packed, table, mut warnings) = locate_packer_table(&pe, limits)?;
+    let (packed, table, mut warnings, mut stream_cache) = locate_with_cache(&pe, limits)?;
     let t_locate = t0.elapsed();
     let mut output = vec![0_u8; image_size];
     output[..header_size].copy_from_slice(&input[..header_size]);
@@ -1019,20 +1322,32 @@ pub fn unpack_to_mapped_image(
             .ok_or_else(|| {
                 UnpackError::Reconstruct(format!("block {block_index} destination exceeds image"))
             })?;
-        let decoded = decode_native(table.lzma_properties, &input[source..], expected).map_err(
-            |message| UnpackError::Decompress {
-                block: block_index,
-                section: section.name.clone(),
-                message,
-            },
-        )?;
-        if decoded.len() != expected {
-            return Err(UnpackError::Decompress {
-                block: block_index,
-                section: section.name.clone(),
-                message: format!("decoded {:#X} bytes, expected {expected:#X}", decoded.len()),
-            });
-        }
+        // Fast path: the multithreaded locate already decoded this stream while
+        // finding it, so reuse those bytes instead of decoding a second time. Only
+        // decode here on a cache miss (the exhaustive fallback leaves the cache
+        // empty) or if the cached length somehow disagrees with the bound size.
+        let decoded = match stream_cache.remove(&source) {
+            Some(bytes) if bytes.len() == expected => bytes,
+            _ => {
+                let decoded = decode_native(table.lzma_properties, &input[source..], expected)
+                    .map_err(|message| UnpackError::Decompress {
+                        block: block_index,
+                        section: section.name.clone(),
+                        message,
+                    })?;
+                if decoded.len() != expected {
+                    return Err(UnpackError::Decompress {
+                        block: block_index,
+                        section: section.name.clone(),
+                        message: format!(
+                            "decoded {:#X} bytes, expected {expected:#X}",
+                            decoded.len()
+                        ),
+                    });
+                }
+                decoded
+            }
+        };
         destination_bytes.copy_from_slice(&decoded);
         blocks.push(UnpackedBlock {
             section_index: section.index,
