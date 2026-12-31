@@ -224,6 +224,65 @@ pub fn bind_slots(
     Ok(image)
 }
 
+/// Reference exports used to name recovered imports: an explicit static export
+/// catalog when `VMPX_EXPORT_CATALOG` points at one (host-independent -- no host
+/// DLLs, no execution), otherwise the host's System32. The catalog lets import
+/// naming work when analysing a Windows binary on a non-Windows host, or when the
+/// host lacks the target's DLLs.
+fn reference_exports(log: &Log) -> Vec<(String, BTreeSet<String>)> {
+    if let Some(path) = std::env::var_os("VMPX_EXPORT_CATALOG") {
+        match std::fs::read(Path::new(&path)).map_err(|e| e.to_string()).and_then(|d| parse_export_catalog(&d)) {
+            Ok(catalog) if !catalog.is_empty() => {
+                log.trace("imports", &format!("export catalog: {} modules", catalog.len()));
+                return catalog;
+            }
+            Ok(_) => log.warn("VMPX_EXPORT_CATALOG is empty; falling back to host System32"),
+            Err(error) => {
+                log.warn(&format!("VMPX_EXPORT_CATALOG load failed ({error}); falling back to host System32"));
+            }
+        }
+    }
+    system_dll_exports()
+}
+
+/// Parse an export catalog JSON. Accepts either a flat `{ "dll": ["Sym", ...] }`
+/// map or the richer `{ "modules": { "dll": { "exports": [ { "name": "Sym" } ] } } }`
+/// shape (so an unthemidator-style catalog can be reused directly). A `<guid>_`
+/// prefix some catalogs put on apiset module keys is stripped.
+fn parse_export_catalog(data: &[u8]) -> Result<Vec<(String, BTreeSet<String>)>, String> {
+    let value: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+    let modules = value.get("modules").unwrap_or(&value);
+    let object = modules.as_object().ok_or("catalog is not a JSON object")?;
+    let mut out = Vec::new();
+    for (key, entry) in object {
+        let mut names = BTreeSet::new();
+        if let Some(array) = entry.as_array() {
+            names.extend(array.iter().filter_map(|n| n.as_str().map(str::to_owned)));
+        } else if let Some(exports) = entry.get("exports").and_then(serde_json::Value::as_array) {
+            names.extend(
+                exports
+                    .iter()
+                    .filter_map(|e| e.get("name").and_then(serde_json::Value::as_str).map(str::to_owned)),
+            );
+        }
+        if !names.is_empty() {
+            out.push((catalog_module_name(key), names));
+        }
+    }
+    Ok(out)
+}
+
+/// Strip a leading `<guid>_` prefix some catalogs put on apiset module keys,
+/// leaving the real DLL name.
+fn catalog_module_name(key: &str) -> String {
+    if let Some((prefix, rest)) = key.split_once('_') {
+        if prefix.len() == 36 && prefix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return rest.to_owned();
+        }
+    }
+    key.to_owned()
+}
+
 /// Load on-disk export tables for the common System32 DLLs (static reference
 /// data; no execution). A DLL that cannot be read or parsed is skipped.
 fn system_dll_exports() -> Vec<(String, BTreeSet<String>)> {
@@ -261,7 +320,7 @@ pub fn emit_static_imports(
     if names.is_empty() {
         return None;
     }
-    let exports = system_dll_exports();
+    let exports = reference_exports(log);
     if exports.is_empty() {
         log.warn("no reference DLLs available to bind imports; skipping static import emit");
         return None;
@@ -294,8 +353,30 @@ pub fn emit_static_imports(
 
 #[cfg(test)]
 mod tests {
-    use super::import_target;
+    use super::{import_target, parse_export_catalog};
     use vmpx_rebuild::ImportTarget;
+
+    #[test]
+    fn export_catalog_parses_flat_and_rich_schemas() {
+        // Flat `{ dll: [names] }`.
+        let flat = br#"{ "kernel32.dll": ["ExitProcess", "GetProcAddress"] }"#;
+        let parsed = parse_export_catalog(flat).expect("flat catalog parses");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "kernel32.dll");
+        assert!(parsed[0].1.contains("ExitProcess"));
+
+        // Rich `{ modules: { dll: { exports: [ { name } ] } } }` with a guid-prefixed key.
+        let rich = br#"{ "modules": {
+            "user32.dll": { "exports": [ { "name": "MessageBoxW", "ordinal": 1 } ] },
+            "07409496-a423-4a3e-b620-2cfb01a9318d_hyperv-computenetwork.dll": { "exports": [ { "name": "HcnOpenNetwork" } ] }
+        } }"#;
+        let parsed = parse_export_catalog(rich).expect("rich catalog parses");
+        let by_module: std::collections::BTreeMap<_, _> =
+            parsed.iter().map(|(m, s)| (m.as_str(), s)).collect();
+        assert!(by_module["user32.dll"].contains("MessageBoxW"));
+        // The guid prefix is stripped, leaving the real DLL name.
+        assert!(by_module["hyperv-computenetwork.dll"].contains("HcnOpenNetwork"));
+    }
 
     #[test]
     fn ordinal_sentinel_becomes_a_by_ordinal_import() {

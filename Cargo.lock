@@ -2934,6 +2934,7 @@ dependencies = [
  "vmpx-disasm",
  "vmpx-mutation",
  "vmpx-pe",
+ "vmpx-solvers",
  "vmpx-verify",
  "vmpx-vm",
  "vmpx-vmlift",

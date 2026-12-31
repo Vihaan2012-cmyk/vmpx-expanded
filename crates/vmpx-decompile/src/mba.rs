@@ -23,7 +23,71 @@
 use std::collections::HashMap;
 
 use vmpx_mutation::general_mba::simplify_general;
+use vmpx_mutation::{Ctx, Problem, ProblemClass};
+use vmpx_solvers::{Solver, synthesis::SynthesisSolver};
+use vmpx_verify::input_testing::InputTester;
 use vmpx_vm::{Expr, ExprKind};
+
+/// Opt-in: run the program synthesizer on residual nonlinear MBA that the
+/// algebraic rewriters leave behind (e.g. `x*y` hidden in bitwise soup). Default
+/// OFF -- the synthesizer is *inductive* (observational equivalence), so unlike
+/// the theorem-grade rewriters it is only adopted behind the independent
+/// [`InputTester`] gate below, and kept off the default faithful path. Set
+/// `VMPX_MBA_SYNTH` to enable.
+fn synth_enabled() -> bool {
+    std::env::var_os("VMPX_MBA_SYNTH").is_some()
+}
+
+/// Collect the free register (input) names an expression reads.
+fn free_registers(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    if let ExprKind::Register { name } = &expr.kind {
+        out.insert(name.clone());
+    }
+    for child in children_of(expr) {
+        free_registers(&child, out);
+    }
+}
+
+/// The synthesizer handles only pure arithmetic over a couple of variables, and
+/// the [`InputTester`] gate can only fold expressions that reduce to constants.
+/// A `Load`/`Intrinsic` makes both pointless, so skip those nodes outright.
+fn synthesizable(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Load { .. } | ExprKind::Intrinsic { .. } => false,
+        _ => children_of(expr).iter().all(synthesizable),
+    }
+}
+
+/// Try to recover a smaller equivalent for a residual MBA node via the Syntia/
+/// Xyntia-style program synthesizer. Returns a candidate ONLY when it both reads
+/// cheaper by [`cost`] and survives the independent input-test equivalence gate
+/// (agreement on every conclusive input, no divergence). This is the sound gate
+/// that lets an inductive solver feed the faithful decompiler. Env-gated by the
+/// caller; this core is always testable.
+fn synthesize_candidate(expr: &Expr) -> Option<Expr> {
+    if !synthesizable(expr) {
+        return None;
+    }
+    let mut vars = std::collections::BTreeSet::new();
+    free_registers(expr, &mut vars);
+    // The synthesizer caps at two variables; skip the enumeration otherwise.
+    if vars.is_empty() || vars.len() > 2 {
+        return None;
+    }
+    let problem = Problem::new(
+        expr.clone(),
+        ProblemClass::NonlinearMba,
+        Ctx { width: expr.width },
+    );
+    let candidate = SynthesisSolver.solve(&problem)?.expr;
+    if cost(&candidate) >= cost(expr) {
+        return None;
+    }
+    // Independent of the synthesizer's own samples: adopt only on full
+    // agreement with no divergence (the project's eligibility bar).
+    let report = InputTester::default().test(expr, &candidate);
+    (report.divergence.is_none() && report.equal > 0).then_some(candidate)
+}
 
 /// Node budget for one simplification attempt. MBA simplification (the general
 /// solver) is superlinear -- a single ~500-node expression takes seconds -- and
@@ -267,6 +331,16 @@ fn attempt(expr: &Expr) -> Expr {
             best_cost = candidate_cost;
         }
     }
+    // Last resort for residual nonlinear MBA the algebraic rewriters cannot
+    // touch: the program synthesizer, behind the independent equivalence gate.
+    // Opt-in and only worth its cost once the cheap passes have stalled.
+    if synth_enabled() && best_cost >= 6 {
+        if let Some(synth) = synthesize_candidate(&best) {
+            if cost(&synth) < best_cost {
+                best = synth;
+            }
+        }
+    }
     best
 }
 
@@ -399,6 +473,40 @@ mod tests {
 
     fn bin(op: BinaryOp, a: Expr, b: Expr) -> Expr {
         Expr::binary(op, a, b).expect("binary")
+    }
+
+    #[test]
+    fn synthesizer_recovers_sum_from_and_or_identity() {
+        // `(x | y) + (x & y) == x + y`: an identity the algebraic rewriters do
+        // not reduce. The synthesizer should recover the sum, and it is adopted
+        // only because the input-test gate confirms the equivalence.
+        let (x, y) = (reg("x"), reg("y"));
+        let e = bin(
+            BinaryOp::Add,
+            bin(BinaryOp::Or, x.clone(), y.clone()),
+            bin(BinaryOp::And, x, y),
+        );
+        let got = synthesize_candidate(&e).expect("synthesizer recovers an equivalent");
+        assert!(cost(&got) < cost(&e), "synth result must read cheaper");
+        let report = InputTester::default().test(&e, &got);
+        assert!(
+            report.divergence.is_none() && report.equal > 0,
+            "synth result must agree on every tested input"
+        );
+    }
+
+    #[test]
+    fn synthesizer_skips_memory_and_many_variable_nodes() {
+        // A load is not pure arithmetic -> never a synthesis target.
+        let loaded = Expr::load(BitWidth::W32, reg("p"));
+        assert!(synthesize_candidate(&loaded).is_none());
+        // More than two free variables is outside the synthesizer's reach.
+        let wide = bin(
+            BinaryOp::Add,
+            bin(BinaryOp::Xor, reg("a"), reg("b")),
+            bin(BinaryOp::And, reg("c"), reg("d")),
+        );
+        assert!(synthesize_candidate(&wide).is_none());
     }
 
     #[test]

@@ -919,14 +919,19 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         let mut clean = true;
         let mut frame = false;
         match inst.memory_base() {
-            Register::None | Register::RIP => {}
-            base if base.is_gpr64() => {
-                sym = Some(self.read_reg(base)?);
-                clean &= !self.derived_reg(base);
+            Register::None | Register::RIP | Register::EIP => {}
+            // Accept 32-bit bases (x86, or a `0x67` override): read the full
+            // 64-bit container so address arithmetic stays uniformly W64. A
+            // 32-bit process's pointers are below 4 GiB, so no 32-bit wrap is
+            // lost in practice.
+            base if base.is_gpr64() || base.is_gpr32() => {
+                let reg = if base.is_gpr32() { base.full_register() } else { base };
+                sym = Some(self.read_reg(reg)?);
+                clean &= !self.derived_reg(reg);
                 // A base tracked as `rsp_in + k` (rsp itself, or a frame
                 // pointer such as rbp) resolves to an entry-relative frame
                 // slot, so locals spilled to `[rbp-N]` forward like `[rsp+N]`.
-                if let Some(off) = self.reg_frame_off(base) {
+                if let Some(off) = self.reg_frame_off(reg) {
                     sym = Some(self.stack_base.clone());
                     disp = disp.wrapping_add(off);
                     frame = inst.memory_index() == Register::None;
@@ -936,9 +941,10 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         }
         match inst.memory_index() {
             Register::None => {}
-            index if index.is_gpr64() => {
-                let mut value = self.read_reg(index)?;
-                clean &= !self.derived_reg(index);
+            index if index.is_gpr64() || index.is_gpr32() => {
+                let reg = if index.is_gpr32() { index.full_register() } else { index };
+                let mut value = self.read_reg(reg)?;
+                clean &= !self.derived_reg(reg);
                 let scale = inst.memory_index_scale();
                 if scale != 1 {
                     value = self.bin(BinOp::Mul, value, self.k(Width::W64, u64::from(scale)))?;
@@ -1116,8 +1122,10 @@ impl<'a, A: Algebra> Lifter<'a, A> {
         if (inc < 0) != push {
             return unsupported("unexpected stack pointer direction");
         }
+        // W64 for x64, W32 for x86 (long mode never pushes 32-bit, so widening
+        // this does not change 64-bit lifting), W16 for an operand-size prefix.
         match Width::from_bytes(inc.unsigned_abs() as usize) {
-            Some(width @ (Width::W16 | Width::W64)) => Ok(width),
+            Some(width @ (Width::W16 | Width::W32 | Width::W64)) => Ok(width),
             _ => unsupported(format!("stack operand size {inc}")),
         }
     }

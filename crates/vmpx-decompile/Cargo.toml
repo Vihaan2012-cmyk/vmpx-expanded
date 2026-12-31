@@ -10,6 +10,7 @@ iced-x86.workspace = true
 vmpx-disasm = { path = "../vmpx-disasm" }
 vmpx-mutation = { path = "../vmpx-mutation" }
 vmpx-pe = { path = "../vmpx-pe" }
+vmpx-solvers = { path = "../vmpx-solvers" }
 vmpx-vm = { path = "../vmpx-vm" }
 vmpx-vmlift = { path = "../vmpx-vmlift" }
 vmpx-verify = { path = "../vmpx-verify" }
